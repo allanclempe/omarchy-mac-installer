@@ -240,9 +240,9 @@ def kernel_series(version):
 
 
 def refuse_untested_boot_pair(chosen, lane):
-    """An edge set must not pair linux-aurora AURA_KERNEL or newer with m1n1-aurora. rc and
-    stable are left alone: they change only through promotion, which holds the 7.3 set back."""
-    if lane != 'edge':
+    """An edge or rc set must not pair linux-aurora AURA_KERNEL or newer with m1n1-aurora.
+    stable is left alone until it promotes to the 7.3 set."""
+    if lane not in ('edge', 'rc'):
         return
     versions = {entry['NAME'][0]: entry['VERSION'][0] for _, group, entry in chosen if group == 'boot'}
     kernel = versions.get('linux-aurora')
@@ -251,7 +251,7 @@ def refuse_untested_boot_pair(chosen, lane):
     # A pkgver with no major.minor is refused too: it cannot be shown to be older.
     series = kernel_series(kernel)
     require(series is not None and series < kernel_series(AURA_KERNEL),
-            f'edge pairs linux-aurora {kernel} with m1n1-aurora; m1n1-aurora is not qualified for edge '
+            f'{lane} pairs linux-aurora {kernel} with m1n1-aurora; m1n1-aurora is not qualified for {lane} '
             f'images with linux-aurora {AURA_KERNEL} or newer (that kernel boots through aura, '
             'omacom/omarchy-pkgs#3025)')
 

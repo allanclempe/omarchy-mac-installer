@@ -964,7 +964,22 @@ template_archive "$order_set/asahi" settings.pkg \
 refusal=$(candidate_order "$order_set/asahi" 2>&1) && fail "a candidate set whose template names [asahi-alarm] builds: $refusal"
 [[ $refusal == *"pacman-edge.conf names [asahi-alarm], which no inputs record pins any more"* ]] ||
   fail "a candidate set whose template names [asahi-alarm] is refused by name: $refusal"
-pass "a candidate set builds with its runtime's installed template order, legacy paths included, else the pinned order; never with [asahi-alarm]"
+mkdir -p "$order_set/asahi-drop"
+printf '{"packages":[{"name":"omarchy-settings","filename":"settings.pkg"},{"name":"omarchy-mac","filename":"omarchy-mac.pkg"}]}\n' >"$order_set/asahi-drop/import.json"
+cp "$order_set/asahi/settings.pkg" "$order_set/asahi-drop/settings.pkg"
+mkdir -p "$order_set/asahi-drop/tree-mac/usr/bin"
+printf '#!/bin/bash\n' >"$order_set/asahi-drop/tree-mac/usr/bin/omarchy-mac-drop-asahi-alarm"
+chmod 0755 "$order_set/asahi-drop/tree-mac/usr/bin/omarchy-mac-drop-asahi-alarm"
+bsdtar -czf "$order_set/asahi-drop/omarchy-mac.pkg" -C "$order_set/asahi-drop/tree-mac" usr/bin/omarchy-mac-drop-asahi-alarm
+[[ $(candidate_order "$order_set/asahi-drop") == "omarchy core extra alarm aur" ]] ||
+  fail "a candidate set whose omarchy-mac ships omarchy-mac-drop-asahi-alarm strips [asahi-alarm]: $(candidate_order "$order_set/asahi-drop")"
+chmod 0644 "$order_set/asahi-drop/tree-mac/usr/bin/omarchy-mac-drop-asahi-alarm"
+bsdtar -czf "$order_set/asahi-drop/omarchy-mac.pkg" -C "$order_set/asahi-drop/tree-mac" usr/bin/omarchy-mac-drop-asahi-alarm
+refusal=$(candidate_order "$order_set/asahi-drop" 2>&1) &&
+  fail "a non-executable omarchy-mac-drop-asahi-alarm must not strip [asahi-alarm]: $refusal"
+[[ $refusal == *"pacman-edge.conf names [asahi-alarm]"* ]] ||
+  fail "a non-executable drop helper refuses [asahi-alarm] by name: $refusal"
+pass "a candidate set builds with its runtime's installed template order, legacy paths included, else the pinned order; [asahi-alarm] is refused unless omarchy-mac carries its drop helper"
 
 # The Apple tools are always the aurora builds: a runtime list naming asahi-alarm's names gets them.
 [[ $(candidates=$order_set/none; qualified asahi-scripts asahi-fwextract aurora-scripts | paste -sd' ' -) == "aurora-scripts aurora-fwextract aurora-scripts" ]] ||
@@ -1000,10 +1015,59 @@ runtime_template "$RUNTIME_TEMPLATE"$'[omarchy-aarch64]\nServer = https://exampl
 refused_order "not the pinned" "a template with a repository the record does not pin"
 runtime_template "$RUNTIME_TEMPLATE"$'[asahi-alarm]\nServer = https://github.com/asahi-alarm/asahi-alarm/releases/download/aarch64\n'
 refused_order "names the repositories omarchy core extra alarm aur asahi-alarm, not the pinned" "a template that still names [asahi-alarm]"
+# When the set's omarchy-mac ships omarchy-mac-drop-asahi-alarm (0.2.8+), the retired
+# [asahi-alarm] stanza is stripped from both the build's repository order and /etc/pacman.conf.
+drop_tree=$scratch/drop-asahi-mac
+mkdir -p "$drop_tree/usr/bin"
+printf '#!/bin/bash\n' >"$drop_tree/usr/bin/omarchy-mac-drop-asahi-alarm"
+chmod 0644 "$drop_tree/usr/bin/omarchy-mac-drop-asahi-alarm"
+bsdtar -czf "$channel/candidates/m.pkg.tar.zst" -C "$drop_tree" usr/bin/omarchy-mac-drop-asahi-alarm
+refused_order "names the repositories omarchy core extra alarm aur asahi-alarm, not the pinned" "a non-executable drop helper"
+chmod 0755 "$drop_tree/usr/bin/omarchy-mac-drop-asahi-alarm"
+bsdtar -czf "$channel/candidates/m.pkg.tar.zst" -C "$drop_tree" usr/bin/omarchy-mac-drop-asahi-alarm
+(
+  candidates=$channel/candidates
+  field() { sed -n "s/^$1=//p" "$channel/inputs"; }
+  fail() { builder_fail "$@"; }
+  read_repository_order
+  [[ ${repository_order[*]} == "omarchy core extra alarm aur" ]] ||
+    fail "a set whose omarchy-mac drops asahi-alarm strips [asahi-alarm] from its order: ${repository_order[*]}"
+)
+(
+  candidates=$channel/candidates
+  inputs_file=$channel/inputs
+  target=$scratch/drop-asahi-target
+  work=$scratch/drop-asahi-work
+  rm -rf "$target" "$work"
+  mkdir -p "$target/usr/share/omarchy/default/pacman/aarch64-apple" "$target/usr/bin" "$target/etc" "$work"
+  printf '%s\n[asahi-alarm]\nServer = https://github.com/asahi-alarm/asahi-alarm/releases/download/aarch64\n\n[core]\nInclude = /etc/pacman.d/mirrorlist\n' \
+    $'[options]\nArchitecture = auto\n\n[omarchy]\nServer = https://pkgs.omarchy.org/rc/$arch' \
+    >"$target/usr/share/omarchy/default/pacman/aarch64-apple/pacman-edge.conf"
+  printf 'Server = https://arm-rc-mirror.omarchy.org/$arch/$repo\n' \
+    >"$target/usr/share/omarchy/default/pacman/aarch64-apple/mirrorlist-edge"
+  printf '#!/bin/bash\n' >"$target/usr/bin/omarchy-mac-drop-asahi-alarm"
+  chmod 0755 "$target/usr/bin/omarchy-mac-drop-asahi-alarm"
+  field() { sed -n "s/^$1=//p" "$inputs_file"; }
+  fail() { builder_fail "$@"; }
+  write_installed_config
+  ! grep -q 'asahi-alarm' "$target/etc/pacman.conf" ||
+    fail "write_installed_config left [asahi-alarm] in /etc/pacman.conf"
+  grep -q '^\[omarchy\]$' "$target/etc/pacman.conf" && grep -q '^\[core\]$' "$target/etc/pacman.conf" ||
+    fail "write_installed_config dropped surrounding sections from /etc/pacman.conf"
+  chmod 0644 "$target/usr/bin/omarchy-mac-drop-asahi-alarm"
+  write_installed_config
+  grep -q '^\[asahi-alarm\]$' "$target/etc/pacman.conf" ||
+    fail "write_installed_config stripped [asahi-alarm] when the installed drop helper is not executable"
+  rm -f "$target/usr/bin/omarchy-mac-drop-asahi-alarm"
+  write_installed_config
+  grep -q '^\[asahi-alarm\]$' "$target/etc/pacman.conf" ||
+    fail "write_installed_config stripped [asahi-alarm] without the installed drop helper"
+)
+rm -f "$channel/candidates/m.pkg.tar.zst"
 runtime_template ""
 refused_order "the runtime ships no Apple pacman template for the channel" "a runtime without the template"
 runtime_template "$RUNTIME_TEMPLATE"
-pass "a runtime template that names other repositories than the pinned ones, or none, stops the build"
+pass "a runtime template that names other repositories than the pinned ones, or none, stops the build; retired [asahi-alarm] is stripped when omarchy-mac carries its drop helper"
 
 # The resolution itself, where pacman exists (CI runs it in an Arch Linux
 # container): a package both [omarchy] and Arch Linux ARM carry comes from
