@@ -277,13 +277,13 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
           collector.record(event)
         },
         previouslyPrepared: lock.withLock { reusableAssets },
-        includePayload: false
+        includePayload: false,
+        onCatalogValidated: { try catalogStore.store($0) }
       )
     lock.withLock {
       reusableAssets = release.assets
       selectedLane = channel.rawValue
     }
-    try catalogStore.store(release.assets.catalogIdentity)
     // The payload is pinned by the verified catalog and does not depend on the
     // plan, so it downloads while the engine checks the Mac and the owner picks
     // a size. The session cancels it if this preparation fails.

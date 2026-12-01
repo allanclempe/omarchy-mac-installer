@@ -133,7 +133,8 @@
       _ request: InstallerAssetPreparationRequest,
       progress: ArtifactStagingProgressHandler? = nil,
       previouslyPrepared: PreparedInstallerAssets? = nil,
-      includePayload: Bool = true
+      includePayload: Bool = true,
+      onCatalogValidated: (@Sendable (AcceptedCatalogIdentity) throws -> Void)? = nil
     ) async throws -> PreparedInstallerAssets {
       let deviceIdentifier = try validateHost(request.host)
 
@@ -145,6 +146,7 @@
         expectedChannel: request.expectedChannel,
         previouslyAccepted: request.previouslyAcceptedCatalog
       )
+      try onCatalogValidated?(catalog.acceptedIdentity)
       if let compatibility = catalog.installerCompatibility,
         let current = request.installerVersion,
         !compatibility.accepts(current)

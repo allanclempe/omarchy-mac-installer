@@ -606,7 +606,23 @@ class CatalogReleaseTests(ReleaseTestCase):
             "catalog": base64.b64encode(relabelled.read_bytes()).decode(),
             "signature": base64.b64encode(signature).decode(),
         })
-        self.assert_refused(publish("stable", envelope), "stable does not offer apple,j604")
+        self.assert_refused(publish("stable", envelope), "apple,j604 has only qualified for edge")
+        # A signed subset omitting Macs stable offers is refused at publish time too.
+        subset_doc = dict(
+            document,
+            channel="stable",
+            models=[{k: v for k, v in model.items() if k != "previewNote"}
+                    for model in document["models"] if model["deviceIdentifier"] == "apple,j274"],
+        )
+        subset = self.directory / "subset.json"
+        subset.write_text(json.dumps(subset_doc))
+        subset_sig = release.openssl_sign(OPENSSL, release.decode_private_key(self.key.encode(), "key", raw_allowed=False), subset)
+        subset_envelope = self.write("subset.signed.json", {
+            "schema_version": 1,
+            "catalog": base64.b64encode(subset.read_bytes()).decode(),
+            "signature": base64.b64encode(subset_sig).decode(),
+        })
+        self.assert_refused(publish("stable", subset_envelope), "every Mac qualified for stable must be enabled; missing")
         self.assertFalse(scratch.exists() and any(scratch.iterdir()))
 
     def test_a_catalog_that_repeats_a_key_is_refused_before_it_is_signed(self) -> None:

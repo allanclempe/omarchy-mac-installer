@@ -1486,7 +1486,7 @@ def command_publish(arguments) -> None:
     document = verify_envelope(data, trust_root, openssl)
     if document.get("channel") != channel:
         raise Refusal(f"the catalog is signed for {document.get('channel')!r}, not the {channel} it would be published to")
-    errors = supported_models.destination_errors(document, channel)
+    errors = supported_models.catalog_errors(document, channel)
     if errors:
         raise Refusal(f"{channel} may not serve this catalog: " + "; ".join(errors))
     # Every host is checked before any is written, so a refusal on the

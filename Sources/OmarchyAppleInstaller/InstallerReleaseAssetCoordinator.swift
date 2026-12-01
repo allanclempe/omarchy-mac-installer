@@ -56,9 +56,14 @@
 
     public func prepare(
       _ request: InstallerReleasePreparationRequest,
-      progress: ArtifactStagingProgressHandler? = nil
+      progress: ArtifactStagingProgressHandler? = nil,
+      onCatalogValidated: (@Sendable (AcceptedCatalogIdentity) throws -> Void)? = nil
     ) async throws -> PreparedInstallerAssets {
-      try await prepareRelease(request, progress: progress).assets
+      try await prepareRelease(
+        request,
+        progress: progress,
+        onCatalogValidated: onCatalogValidated
+      ).assets
     }
 
     /// The device identifiers the channel's signed catalog admits, for
@@ -88,7 +93,8 @@
       _ request: InstallerReleasePreparationRequest,
       progress: ArtifactStagingProgressHandler? = nil,
       previouslyPrepared: PreparedInstallerAssets? = nil,
-      includePayload: Bool = true
+      includePayload: Bool = true,
+      onCatalogValidated: (@Sendable (AcceptedCatalogIdentity) throws -> Void)? = nil
     ) async throws -> PreparedInstallerRelease {
       _ = try assetPreparer.validateHost(request.host)
       let catalog = try await catalogFetcher.fetch(
@@ -109,7 +115,8 @@
         ),
         progress: progress,
         previouslyPrepared: previouslyPrepared,
-        includePayload: includePayload
+        includePayload: includePayload,
+        onCatalogValidated: onCatalogValidated
       )
       return PreparedInstallerRelease(
         assets: assets,
