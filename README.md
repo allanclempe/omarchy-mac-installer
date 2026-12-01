@@ -2,7 +2,7 @@
 
 A macOS app that installs [Omarchy](https://github.com/omacom/omarchy) on an Apple Silicon Mac, next to macOS. The app is named **Omarchy Installer** and uses the `org.omarchy.installer` identifiers (`Packaging/identity.conf`). It was extracted from [maralcbr/omarchy-mx-mac](https://github.com/maralcbr/omarchy-mx-mac) into [omacom/omarchy-mac-installer](https://github.com/omacom/omarchy-mac-installer); the Git history and attribution are preserved (see [extraction provenance](docs/extraction.md)).
 
-Status: every published installer release is a GitHub pre-release; the current notarized app is [Omarchy Installer 2.3.16](https://github.com/omacom/omarchy-mac-installer/releases/tag/v2.3.16); newer ones appear on the [releases page](https://github.com/omacom/omarchy-mac-installer/releases). Since installer 2.3.14 the app opens on the stable channel by default, which offers Omarchy 4.5. See [Release channels](#release-channels).
+Status: every published installer release is a GitHub pre-release; the current notarized app is [Omarchy Installer 2.3.17](https://github.com/omacom/omarchy-mac-installer/releases/tag/v2.3.17); it is the version the signed stable catalog offers. Newer releases on the [releases page](https://github.com/omacom/omarchy-mac-installer/releases) may be edge-only builds that stable hasn't promoted yet. Since installer 2.3.14 the app opens on the stable channel by default, which offers Omarchy 4.5. See [Release channels](#release-channels).
 
 Installing Omarchy changes the partition layout of your Mac's internal disk and its boot policy. Read [Before you install](#before-you-install) first.
 
@@ -64,18 +64,18 @@ The simplest way is [Homebrew](https://brew.sh):
 brew install omacom/mac/omarchy
 ```
 
-This installs **Omarchy Installer** into `/Applications` and opens it; continue at step 4 below. Homebrew prints a deprecation warning about `postflight`, which is expected. The [omacom/homebrew-mac](https://github.com/omacom/homebrew-mac) tap picks up new installer releases automatically.
+This installs **Omarchy Installer** into `/Applications` and opens it; continue at step 4 below. Homebrew prints a deprecation warning about `postflight`, which is expected. The [omacom/homebrew-mac](https://github.com/omacom/homebrew-mac) tap moves to a new installer automatically once the stable catalog offers it, as does the download on [omarchy.org](https://omarchy.org/).
 
 To install from the disk image instead:
 
-1. Download [`Omarchy-Mac-Installer-2.3.16.dmg`](https://github.com/omacom/omarchy-mac-installer/releases/download/v2.3.16/Omarchy-Mac-Installer-2.3.16.dmg) and [`Omarchy-Mac-Installer-2.3.16.dmg.sha256`](https://github.com/omacom/omarchy-mac-installer/releases/download/v2.3.16/Omarchy-Mac-Installer-2.3.16.dmg.sha256) from the [2.3.16 release](https://github.com/omacom/omarchy-mac-installer/releases/tag/v2.3.16). If a newer `Omarchy Installer <version>` release is on the [releases page](https://github.com/omacom/omarchy-mac-installer/releases), use that instead. Ignore the `catalog-*` and `engine-*` pre-releases: they hold data the app reads, not the app.
+1. Download [`Omarchy-Mac-Installer-2.3.17.dmg`](https://github.com/omacom/omarchy-mac-installer/releases/download/v2.3.17/Omarchy-Mac-Installer-2.3.17.dmg) and [`Omarchy-Mac-Installer-2.3.17.dmg.sha256`](https://github.com/omacom/omarchy-mac-installer/releases/download/v2.3.17/Omarchy-Mac-Installer-2.3.17.dmg.sha256) from the [2.3.17 release](https://github.com/omacom/omarchy-mac-installer/releases/tag/v2.3.17). This is the version the stable catalog offers, the same one [omarchy.org](https://omarchy.org/) and Homebrew install. A newer `Omarchy Installer <version>` release on the [releases page](https://github.com/omacom/omarchy-mac-installer/releases) may be an edge-only build; take it only to test edge. Ignore the `catalog-*` and `engine-*` pre-releases: they hold data the app reads, not the app.
 2. Check the download. From the folder that holds both files:
 
    ```sh
-   shasum -a 256 -c Omarchy-Mac-Installer-2.3.16.dmg.sha256
+   shasum -a 256 -c Omarchy-Mac-Installer-2.3.17.dmg.sha256
    ```
 
-   Each release's notes also give the digest; for 2.3.16 it is `0b70717b0bfa3277f41159b5de4a0cab9f75dda9ba64f13d4b4a02a7860dd027`.
+   Each release's notes also give the digest; for 2.3.17 it is `ab1bc9f90c0b314393ff8e7fb36b22df5f83245a98d992e9355847b502018f47`.
 3. Open the disk image and move **Omarchy Installer** to `/Applications`. The disk image holds the app and an `/Applications` link.
 4. Open the app. It checks the Mac model, macOS version, power, FileVault and free disk space, then shows the plan. Choose the disk size, tick the backup box, click **Install**, and enter your macOS administrator account and password when asked. Allow the app to add its helper if macOS asks. The helper shows up under Login Items in System Settings.
 5. Keep the Mac awake and plugged in until the app says the first stage is done. Then follow the on-screen **Finish setup** steps in Recovery (see [What the installer does](#what-the-installer-does)).
@@ -113,7 +113,7 @@ The helper is a root launchd daemon registered through `SMJobBless`; the app and
 
 ## Update, remove and recover
 
-**Update the installer app.** If you installed with Homebrew, run `brew upgrade omarchy`. Otherwise download the newer dmg from the releases page and replace the app in `/Applications`. A catalog can set a minimum app version; an older app is told to update (the app has a **Download the installer** action).
+**Update the installer app.** If you installed with Homebrew, run `brew upgrade omarchy`. Otherwise download the dmg [omarchy.org](https://omarchy.org/) offers, which is the stable catalog's version, and replace the app in `/Applications`. A catalog can set a minimum app version; an older app is told to update (the app has a **Download the installer** action).
 
 **Update Omarchy after installing.** This repository does not cover it. See [Omarchy's manual](https://omarchy.org/manual/) and the [Mac manual](https://github.com/omacom/omarchy-mac-pkgs/tree/main/mac-manual).
 

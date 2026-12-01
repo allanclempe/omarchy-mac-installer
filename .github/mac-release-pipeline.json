@@ -4,7 +4,7 @@
   },
   "installer": {
     "minimumVersion": "2.3.9",
-    "latestVersion": "2.3.16",
-    "downloadURL": "https://mac.omarchy.org/v1/installer/2.3.16/Omarchy-Mac-Installer-2.3.16.dmg"
+    "latestVersion": "2.3.17",
+    "downloadURL": "https://mac.omarchy.org/v1/installer/2.3.17/Omarchy-Mac-Installer-2.3.17.dmg"
   }
 }
