@@ -99,9 +99,9 @@ permissions: {}
 
 env:
   HARNESS_REPOSITORY: omacom/omarchy-mac-pkgs
-  # omarchy-mac-pkgs main, 2026-11-22 (the merge of pull request #180). Bump by hand
+  # omarchy-mac-pkgs main, 2026-12-01 (the merge of pull request #232). Bump by hand
   # after the harness changes; the evidence record names it.
-  HARNESS_COMMIT: 9c6ebe252ff53444c3f5b86a8c7dd5a06d98ce98
+  HARNESS_COMMIT: e53c7a619892e070160ce5e8c81bd5ce7bd92c02
 
 defaults:
   run:
