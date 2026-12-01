@@ -115,6 +115,7 @@ class Triggers(unittest.TestCase):
         "mac-upload.yml": {"workflow_call", "workflow_dispatch"},
         "mac-catalog.yml": {"workflow_call", "workflow_dispatch"},
         "edge-dispatch.yml": {"repository_dispatch"},
+        "release-dispatch.yml": {"repository_dispatch"},
         "mac-mirror.yml": {"workflow_dispatch"},
         "mac-pipeline-pins.yml": {"release", "workflow_dispatch"},
     }
@@ -388,7 +389,7 @@ class Secrets(unittest.TestCase):
 
 class Hardening(unittest.TestCase):
     PIPELINE_FILES = ("mac-release-pipeline.yml", "mac-acceptance.yml", "mac-image.yml", "recovery-app.yml",
-                      "mac-upload.yml", "mac-catalog.yml", "edge-dispatch.yml", "mac-mirror.yml")
+                      "mac-upload.yml", "mac-catalog.yml", "edge-dispatch.yml", "release-dispatch.yml", "mac-mirror.yml")
 
     def test_every_action_is_pinned_to_a_commit(self):
         for workflow in sorted(WORKFLOWS.glob("*.yml")):
@@ -405,7 +406,7 @@ class Hardening(unittest.TestCase):
 
     def test_permissions_start_from_nothing_and_every_job_names_its_own(self):
         self.assertIn("\npermissions:\n  contents: read\n", text(WORKFLOWS / "mac-image.yml"))
-        for name in ("mac-upload.yml", "mac-catalog.yml", "edge-dispatch.yml"):
+        for name in ("mac-upload.yml", "mac-catalog.yml", "edge-dispatch.yml", "release-dispatch.yml"):
             self.assertIn("\npermissions: {}\n", text(WORKFLOWS / name))
         for name in ("mac-release-pipeline.yml", "mac-acceptance.yml"):
             with self.subTest(name):

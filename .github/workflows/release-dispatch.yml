@@ -1,0 +1,131 @@
+name: Release publish trigger
+
+# omacom/omarchy-pkgs' release-rc and promote workflows send
+# repository_dispatch release-mac-published after publishing a matching
+# omarchy + omarchy-settings pair into rc/aarch64 or stable/aarch64.
+#
+# Two-job privilege split:
+#   verify  (contents: read only) reads $GITHUB_EVENT_PATH directly with
+#           strict JSON parsing, fetches the live channel omarchy.db past the
+#           CDN cache, and verifies the archive in memory against the image
+#           trust policy (scripts/release_dispatch.py -> channel_set.py).
+#   start   (actions: write) runs only when verify outputs dispatch=true and
+#           starts mac-release-pipeline.yml (dry-run=false) on the default
+#           branch with the validated tag and final-tag-on-rc flag. The catalog
+#           signature still waits for the owner's approval in catalog-release.
+#
+# Kept separate from edge-dispatch.yml so edge auto-dispatch can stay enabled
+# or disabled independently of rc and stable releases.
+#
+# A repository_dispatch run always uses the default branch's workflow and
+# code, so a payload can never choose what runs. The payload is read only
+# from the event file, never interpolated into a script.
+
+on:
+  repository_dispatch:
+    types: [release-mac-published]
+
+permissions: {}
+
+# Deliberately no concurrency group: concurrent rc and stable publishes must
+# not drop one another. The pipeline itself serializes the builds.
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  verify:
+    name: Verify published release
+    if: github.repository == 'omacom/omarchy-mac-installer'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      dispatch: ${{ steps.decide.outputs.dispatch }}
+      release-tag: ${{ steps.payload.outputs.release_tag }}
+      final-tag-on-rc: ${{ steps.payload.outputs.final_tag_on_rc }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+
+      - name: Read and validate the payload
+        id: payload
+        run: |
+          set -euo pipefail
+          WORK=$RUNNER_TEMP/release-dispatch
+          echo "WORK=$WORK" >>"$GITHUB_ENV"
+          mkdir -p "$WORK"
+          python3 -I scripts/release_dispatch.py validate-payload \
+            --event-file "$GITHUB_EVENT_PATH" \
+            --write-payload "$WORK/payload.json" | tee -a "$GITHUB_OUTPUT"
+
+      - name: Fetch the live channel database
+        env:
+          CHANNEL: ${{ steps.payload.outputs.channel }}
+          WANT_SHA: ${{ steps.payload.outputs.database_sha256 }}
+        run: |
+          set -euo pipefail
+          # Read past the CDN cache and retry until the database matches the
+          # publish's reported sha256.
+          for attempt in 1 2 3 4 5 6; do
+            curl -fsSL --proto '=https' --retry 3 -H 'Cache-Control: no-cache' -o "$WORK/omarchy.db" \
+              "https://pkgs.omarchy.org/$CHANNEL/aarch64/omarchy.db?$(date +%s)"
+            have=$(sha256sum "$WORK/omarchy.db" | cut -d' ' -f1)
+            [[ $have == "$WANT_SHA" ]] && break
+            echo "$CHANNEL/aarch64/omarchy.db is $have, the publish reported $WANT_SHA (attempt $attempt)"
+            sleep 10
+          done
+
+      - name: Verify live database against channel policy
+        id: decide
+        run: |
+          set -euo pipefail
+          python3 -I scripts/release_dispatch.py decide --payload "$WORK/payload.json" --db "$WORK/omarchy.db" >"$WORK/decision.json"
+          cat "$WORK/decision.json"
+          dispatch=$(jq -r .dispatch "$WORK/decision.json")
+          echo "dispatch=$dispatch" >>"$GITHUB_OUTPUT"
+          {
+            echo "### Release publish ($(jq -r '.channel' "$WORK/decision.json") $(jq -r '.release_tag' "$WORK/decision.json")): $( [[ $dispatch == true ]] && echo 'starting Mac release pipeline' || echo 'skipped' )"
+            echo
+            echo "- reason: $(jq -r '.reason' "$WORK/decision.json")"
+            echo "- final_tag_on_rc: $(jq -r '.final_tag_on_rc' "$WORK/decision.json")"
+            echo "- live runtime: omarchy $(jq -r '.live_omarchy // "missing"' "$WORK/decision.json"), omarchy-settings $(jq -r '.live_omarchy_settings // "missing"' "$WORK/decision.json")"
+            echo "- channel omarchy.db: $(jq -r '.database_sha256' "$WORK/decision.json") (publish reported $(jq -r '.payload_database_sha256' "$WORK/decision.json"))"
+          } >>"$GITHUB_STEP_SUMMARY"
+
+  start:
+    name: Start the Mac release pipeline
+    needs: verify
+    if: github.repository == 'omacom/omarchy-mac-installer' && needs.verify.outputs.dispatch == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: write # gh workflow run mac-release-pipeline.yml
+    steps:
+      - name: Start the Mac release pipeline
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          RELEASE_TAG: ${{ needs.verify.outputs.release-tag }}
+          FINAL_TAG_ON_RC: ${{ needs.verify.outputs.final-tag-on-rc }}
+        run: |
+          set -euo pipefail
+          # Until the pipeline lands on the default branch there is nothing to
+          # start. Only a 404 means that; any other failure fails this run.
+          if ! error=$(gh api "repos/$REPOSITORY/contents/.github/workflows/mac-release-pipeline.yml?ref=$DEFAULT_BRANCH" --silent 2>&1); then
+            if [[ $error == *"HTTP 404"* ]]; then
+              echo "::notice::mac-release-pipeline.yml is not on $DEFAULT_BRANCH yet; nothing started"
+              exit 0
+            fi
+            echo "::error::could not check for mac-release-pipeline.yml: $error"
+            exit 1
+          fi
+          args=(-f dry-run=false -f "release-tag=$RELEASE_TAG")
+          [[ $FINAL_TAG_ON_RC != true ]] || args+=(-f final-tag-on-rc=true)
+          gh workflow run mac-release-pipeline.yml --repo "$REPOSITORY" --ref "$DEFAULT_BRANCH" "${args[@]}"
+          echo "Started mac-release-pipeline.yml (${args[*]}) on $DEFAULT_BRANCH" | tee -a "$GITHUB_STEP_SUMMARY"
