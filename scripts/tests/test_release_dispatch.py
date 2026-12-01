@@ -275,6 +275,12 @@ class DecideTests(unittest.TestCase):
         with self.assertRaisesRegex(dispatch.Refusal, "malformed or truncated"):
             dispatch.read_database_safe(truncated_tar)
 
+        # Standard tar EOF requires two consecutive 512-byte zero blocks (1024 bytes).
+        one_zero_block = self.tmp / "one-zero-block.db"
+        one_zero_block.write_bytes(good_tar.getvalue()[:1024] + b"\x00" * 512)
+        with self.assertRaisesRegex(dispatch.Refusal, "malformed or truncated"):
+            dispatch.read_database_safe(one_zero_block)
+
     def test_cli_validate_payload_from_event_file_prints_github_output_lines(self) -> None:
         event_path = self.tmp / "event.json"
         written = self.tmp / "written.json"
@@ -318,6 +324,12 @@ class WorkflowTests(unittest.TestCase):
         self.assertIn("needs.verify.outputs.dispatch == 'true'", wf_jobs["start"])
         for job_name in ("verify", "start"):
             self.assertIn("github.repository == 'omacom/omarchy-mac-installer'", wf_jobs[job_name])
+
+        # Downstream mac-release-pipeline.yml separates concurrency per lane so rc, stable and edge
+        # never cancel each other's pending runs.
+        pipeline_text = (ROOT / ".github" / "workflows" / "mac-release-pipeline.yml").read_text()
+        self.assertIn("group: mac-release-pipeline-${{", pipeline_text)
+        self.assertIn("inputs.final-tag-on-rc && 'rc'", pipeline_text)
 
 
 if __name__ == "__main__":

@@ -245,7 +245,7 @@ def read_database_safe(db_path: Path) -> tuple[str, dict[str, dict[str, list[str
         except tarfile.TarError as error:
             raise Refusal(f"the channel database is not a valid tar archive: {error}") from error
         trailer = tar_bytes[archive.offset:]
-        if len(trailer) < 512 or any(trailer):
+        if len(trailer) < 1024 or any(trailer):
             raise Refusal("the channel database has malformed or truncated trailing tar data")
         for member in members:
             normalized = member.name.removeprefix("./").rstrip("/")
