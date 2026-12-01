@@ -164,16 +164,7 @@ def published_channels(live=None, trust_root=None) -> dict[str, dict]:
 # "Lane holds" table: the exact engine digest an owner keeps on a channel.
 # Retire a row only after a real run re-signs the lane's catalog on the
 # locked engine and every host serving it reads the new catalog back.
-LANE_HOLDS = {
-    "rc": {
-        "digest": "sha256:5fea6b561e6fb82260f573bae099c70ba2e9998df56d38cf285987432320d4b5",
-        "engine": "v0.9.2-omarchy.20261022.31425f17fb9b",
-        # The owner of record, from identity.conf: the release owner holds this lane.
-        "owner": catalog.identity()["INSTALLER_GITHUB_RELEASE_LOGIN"],
-        "since": "2026-11-20",
-        "reason": "Owner decision; stable carries the fix",
-    },
-}
+LANE_HOLDS: dict[str, dict[str, str]] = {}
 
 def check_published(config: dict, version: str, live=None, trust_root=None) -> None:
     """Every published channel catalog must pin the archive
