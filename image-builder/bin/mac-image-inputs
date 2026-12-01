@@ -347,7 +347,7 @@ esac
 positionals=()
 cache="" candidates="" channel_mode="" channel=edge omarchy_server=""
 alarm_server="" release_tag="" mac_revision=""
-recovery_app=""
+recovery_app="" record_format="" asahi_alarm_server="" asahi_alarm_db=""
 while (($#)); do
   case $1 in
     --cache|--candidates|--channel|--recovery-app|--omarchy-server|--alarm-server|--release-tag|--mac-revision)

@@ -295,7 +295,7 @@ def check_packages(verification: Verification, root: Path, runtime_packages: fro
         else "missing packages: " + ", ".join(missing),
     )
     legacy = sorted(({"linux-asahi", "omarchy-apple-boot", "omarchy-first-boot", "omarchy-dev",
-                      "omarchy-settings-dev"} - runtime_packages) & installed)
+                      "omarchy-settings-dev", "asahi-alarm-keyring"} - runtime_packages) & installed)
     verification.record("packages-no-legacy", not legacy,
                         "no legacy or development package" if not legacy else "installed: " + ", ".join(legacy))
     versions = []

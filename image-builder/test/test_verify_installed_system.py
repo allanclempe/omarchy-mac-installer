@@ -44,7 +44,7 @@ class CheckPacmanTest(unittest.TestCase):
 
 
 class CheckPackagesTest(unittest.TestCase):
-    def required_present(self, names):
+    def checked(self, names, check):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             for name in names:
@@ -53,7 +53,10 @@ class CheckPackagesTest(unittest.TestCase):
                 (entry / "desc").write_text(f"%NAME%\n{name}\n\n%VERSION%\n1-1\n\n")
             result = Verification()
             check_packages(result, root)
-            return result.checks["packages-required-present"]
+            return result.checks[check]
+
+    def required_present(self, names):
+        return self.checked(names, "packages-required-present")
 
     def test_every_required_package_passes(self):
         self.assertEqual(self.required_present(REQUIRED_PACKAGES)["result"], "passed")
@@ -65,6 +68,11 @@ class CheckPackagesTest(unittest.TestCase):
     def test_an_older_image_carries_asahi_fwextract(self):
         names = tuple(n for n in REQUIRED_PACKAGES if n != "aurora-fwextract") + ("asahi-fwextract",)
         self.assertEqual(self.required_present(names)["result"], "passed")
+
+    def test_the_asahi_alarm_keyring_is_a_legacy_package(self):
+        self.assertEqual(self.checked(REQUIRED_PACKAGES, "packages-no-legacy")["result"], "passed")
+        check = self.checked(REQUIRED_PACKAGES + ("asahi-alarm-keyring",), "packages-no-legacy")
+        self.assertEqual(check, {"result": "failed", "detail": "installed: asahi-alarm-keyring"})
 
 
 if __name__ == "__main__":

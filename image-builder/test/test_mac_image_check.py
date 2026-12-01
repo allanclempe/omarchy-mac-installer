@@ -132,7 +132,8 @@ def build(out: Path, packages=PACKAGES, candidates=PACKAGES[:2], inspection="pas
     (out / "PROVENANCE").write_text("\n".join(lines) + "\n")
     digests = check.check_payload(lane, zip_path, out / "installer_data.json", "lab" if name == LAB_NAME else "release")
     image = ["format=2", f"lane={lane}", "platform=apple-silicon", "builder_commit=" + builder_commit, "builder_tree_clean=true",
-             *[f"{k}={v}" for k, v in inputs.items()],
+             # write_image's image_inputs: a format 2 record's asahi-alarm pins stay in inputs and PROVENANCE.
+             *[f"{k}={v}" for k, v in inputs.items() if not k.startswith("asahi_alarm_")],
              "hardware_setup=build", *([] if pin is None else [f"test_image_pin={pin}"]), *profile,
              f"package_set_sha256={package_set(packages)}",
              *([] if legacy else [f"built={BUILT}"]),

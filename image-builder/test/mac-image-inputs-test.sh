@@ -170,6 +170,8 @@ sed -e 's/^omarchy_channel=edge$/omarchy_channel=rc/' -e 's|pkgs.omarchy.org/edg
   -e 's|^omarchy_db_sha256=.*|&\nrelease_tag=v4.5.0-rc2\nmac_revision=1|' \
   -e 's|^alarm_server=.*|alarm_server=https://arm-rc-mirror.omarchy.org/$arch/$repo|' "$work/inputs" >"$work/rc-inputs"
 "$BASH" "$inputs" check "$work/rc-inputs" | cmp -s - "$work/rc-inputs" || fail "check prints a canonical rc record"
+asahi_alarm_server='https://pkgs.omarchy.org/edge/$arch' "$BASH" "$inputs" check "$work/rc-inputs" >/dev/null ||
+  fail "an asahi_alarm_server in the environment reaches a format 3 rc record's server check"
 pass "a canonical rc record checks"
 refuse "an rc record without its tag" sed '/^release_tag=/d' "$work/rc-inputs"
 refuse "an rc record without its revision" sed '/^mac_revision=/d' "$work/rc-inputs"
