@@ -73,6 +73,10 @@
           "omarchy-settings": "omarchy-settings",
           "omarchy-mac": "omarchy-mac",
           "omarchy-mac-boot": "omarchy-mac-boot"
+        },
+        "boot_loader": {
+          "stage2": "aura",
+          "stage1": "m1n1-aurora"
         }
       },
       "stable": {

@@ -137,6 +137,17 @@ class Candidates:
             self._listings[name] = [p.removeprefix("./") for p in output.splitlines() if not p.endswith("/")]
         return self._listings[name]
 
+    def drops_asahi_alarm(self) -> bool:
+        """Whether the set's omarchy-mac ships an executable omarchy-mac-drop-asahi-alarm (0.2.8+)."""
+        name = self.roles.get("omarchy-mac")
+        if name is None or name not in self.installed:
+            return False
+        probe = subprocess.run(
+            ["bsdtar", "--no-recursion", "-tvf", str(self.archive(name)), "usr/bin/omarchy-mac-drop-asahi-alarm"],
+            capture_output=True, text=True,
+        )
+        return probe.returncode == 0 and bool(re.match(r"^-[r-][w-]x", probe.stdout))
+
     def kernel_release(self) -> str:
         kernels = [p for p in self.listing(KERNEL) if PurePosixPath(p).match("usr/lib/modules/*/vmlinuz")]
         require(len(kernels) == 1, "the candidate kernel carries no single vmlinuz")
@@ -775,12 +786,23 @@ def check_pacman_config(root: Path, channel: str, candidates: Candidates) -> str
     mirrors = "aarch64-apple" if mirrorlist.parent.name == "aarch64-apple" else "aarch64"
     require(template.is_file(), f"the image ships no Apple Silicon pacman configuration for {channel}")
     pinned = test_image_pin.pinned(candidates.summary)
-    require((root / "etc/pacman.conf").read_bytes() == test_image_pin.render(limine.regular(template), pinned),
+    raw = limine.regular(template)
+    drop_helper = root / "usr/bin/omarchy-mac-drop-asahi-alarm"
+    drop_repositories: tuple[str, ...] = ()
+    stripped_asahi = False
+    if (candidates.drops_asahi_alarm() and drop_helper.is_file() and not drop_helper.is_symlink()
+            and bool(drop_helper.stat().st_mode & stat.S_IXUSR)):
+        drop_repositories = ("asahi-alarm",)
+        stripped_asahi = test_image_pin.drop_repository(raw, "asahi-alarm") != raw
+    require((root / "etc/pacman.conf").read_bytes() == test_image_pin.render(raw, pinned, drop_repositories),
             f"/etc/pacman.conf is not {kind} {channel} configuration"
+            + (" without retired [asahi-alarm]" if stripped_asahi else "")
             + (" with the test image's pin" if pinned else ""))
     require((root / "etc/pacman.d/mirrorlist").read_bytes() == limine.regular(mirrorlist),
             f"/etc/pacman.d/mirrorlist is not the runtime's {mirrors} {channel} mirror list")
-    return (f"{kind} {channel} pacman.conf and the runtime's {mirrors} mirror list"
+    return (f"{kind} {channel} pacman.conf"
+            + (" (retired [asahi-alarm] stripped)" if stripped_asahi else "")
+            + f" and the runtime's {mirrors} mirror list"
             + (f"; test image pin: IgnorePkg = {' '.join(pinned)}" if pinned else ""))
 
 

@@ -450,6 +450,19 @@ repositories() {
   done
 }
 
+# Whether the set's omarchy-mac already moves Macs off [asahi-alarm] (0.2.8+):
+# if so, the channel carries the imported Apple packages and drops [asahi-alarm]
+# on boot, so a runtime template that still names [asahi-alarm] (e.g. 4.6.0-rc2)
+# builds without asahi-alarm and installs /etc/pacman.conf with [asahi-alarm]
+# stripped. Pre-import sets (4.5) lack this helper and stay refused.
+set_drops_asahi_alarm() {
+  local archive
+  archive=$(jq -r '.packages[] | select((.role // .name) == "omarchy-mac") | .filename' \
+    "$candidates/import.json" 2>/dev/null | head -n 1)
+  [[ -n $archive && -f $candidates/$archive ]] || return 1
+  [[ $(bsdtar --no-recursion -tvf "$candidates/$archive" usr/bin/omarchy-mac-drop-asahi-alarm 2>/dev/null) == -[r-][w-]x* ]]
+}
+
 # A channel image searches the repositories in the order its runtime's Apple
 # template for the channel names them (default/pacman/aarch64-apple/
 # pacman-<channel>.conf, [omarchy] first on aarch64), read from the archive
@@ -459,6 +472,9 @@ repositories() {
 # repository the image took it from, and its first update swaps nothing. The
 # template must name exactly the pinned repositories; its servers are not
 # used, and it may leave out [aur], which carries none of Omarchy's packages.
+# When the set's omarchy-mac carries omarchy-mac-drop-asahi-alarm, a retired
+# [asahi-alarm] stanza in the template is stripped here and in
+# write_installed_config.
 # A candidate set takes its order from its runtime's template too, more loosely
 # (candidate_repository_order).
 read_repository_order() {
@@ -472,6 +488,10 @@ read_repository_order() {
   [[ $(bsdtar -tvf "$archive" "$template" 2>/dev/null) == -* ]] ||
     fail "the runtime ships no Apple pacman template for the channel ($template)"
   text=$(bsdtar -xOf "$archive" "$template") || fail "could not read the runtime's ${template##*/}"
+  if set_drops_asahi_alarm; then
+    text=$(python3 "$ROOT/builder/test_image_pin.py" drop-repository asahi-alarm <<<"$text") ||
+      fail "could not strip [asahi-alarm] from the runtime's ${template##*/}"
+  fi
   mapfile -t order < <(pacman_repositories <(printf '%s\n' "$text"))
   named=$(printf '%s\n' "${order[@]}" | LC_ALL=C sort | paste -sd' ' -)
   pinned=$(printf '%s\n' "${repository_order[@]}" | LC_ALL=C sort | paste -sd' ' -)
@@ -488,7 +508,8 @@ read_repository_order() {
 # after those it names, and names the record does not pin are ignored, but for
 # [asahi-alarm]: no record pins its database any more, which the installed
 # /etc/pacman.conf would need, so a template naming it is refused before the
-# build. A set whose archives ship no template keeps the pinned order.
+# build unless the set's omarchy-mac already ships omarchy-mac-drop-asahi-alarm.
+# A set whose archives ship no template keeps the pinned order.
 candidate_repository_order() {
   local channel dir archive text="" repository order=() named=()
   channel=$(field omarchy_channel)
@@ -502,6 +523,10 @@ candidate_repository_order() {
     done < <(jq -r '.packages[].filename' "$candidates/import.json")
   done
   [[ -n $text ]] || return 0
+  if set_drops_asahi_alarm; then
+    text=$(python3 "$ROOT/builder/test_image_pin.py" drop-repository asahi-alarm <<<"$text") ||
+      fail "could not strip [asahi-alarm] from $dir/pacman-$channel.conf"
+  fi
   mapfile -t named < <(pacman_repositories <(printf '%s\n' "$text"))
   [[ " ${named[*]} " != *" asahi-alarm "* ]] ||
     fail "the runtime's $dir/pacman-$channel.conf names [asahi-alarm], which no inputs record pins any more"
@@ -1097,7 +1122,7 @@ release_build_pacman_config() {
 # source commit, which keeps a pacman -Syu from replacing them
 # (builder/test_image_pin.py).
 write_installed_config() {
-  local channel templates=$target/usr/share/omarchy/default/pacman repositories mirrorlist
+  local channel templates=$target/usr/share/omarchy/default/pacman repositories mirrorlist drop_args=()
   channel=$(field omarchy_channel)
   repositories=$templates/aarch64-apple
   [[ -f $repositories/pacman-$channel.conf ]] || repositories=$target/usr/share/omarchy-mac/pacman
@@ -1108,7 +1133,12 @@ write_installed_config() {
   [[ -f $mirrorlist ]] || mirrorlist=$templates/mirrorlist-aarch64
   [[ -f $repositories/pacman-$channel.conf ]] || fail "the image ships no Apple Silicon pacman configuration for $channel"
   [[ -f $mirrorlist ]] || fail "the runtime ships no aarch64 mirror list for $channel"
-  python3 "$ROOT/builder/test_image_pin.py" render "$repositories/pacman-$channel.conf" "$candidates/import.json" \
+  if set_drops_asahi_alarm &&
+    [[ -f $target/usr/bin/omarchy-mac-drop-asahi-alarm && -x $target/usr/bin/omarchy-mac-drop-asahi-alarm && ! -L $target/usr/bin/omarchy-mac-drop-asahi-alarm ]]; then
+    drop_args=(--drop-repository asahi-alarm)
+  fi
+  python3 "$ROOT/builder/test_image_pin.py" render ${drop_args[@]+"${drop_args[@]}"} \
+    "$repositories/pacman-$channel.conf" "$candidates/import.json" \
     >"$work/pacman.conf" || fail "could not write the test image's pacman configuration"
   install -m 0644 "$work/pacman.conf" "$target/etc/pacman.conf"
   mkdir -p "$target/etc/pacman.d"
