@@ -29,7 +29,8 @@ name: Mac image
 # builder-ref builds with an earlier image-builder from main instead of this
 # one: a 4.5 rc or stable respin, whose runtime's Apple template still names
 # [asahi-alarm], takes the last builder that pins it (format 2 inputs
-# records), the commit before omacom/omarchy-mac-installer#225 merged.
+# records), the commit before omacom/omarchy-mac-installer#225 merged. An edge
+# image always builds with this one.
 
 on:
   workflow_call:
@@ -47,7 +48,7 @@ on:
         type: string
         default: ''
       builder-ref:
-        description: A main commit (full sha) whose image-builder builds the image; empty for this checkout's
+        description: An rc or stable respin's main commit (full sha) whose image-builder builds the image; empty for this checkout's
         type: string
         default: ''
     outputs:
@@ -76,7 +77,7 @@ on:
         type: string
         default: ''
       builder-ref:
-        description: A main commit (full sha) whose image-builder builds the image; empty for this checkout's
+        description: An rc or stable respin's main commit (full sha) whose image-builder builds the image; empty for this checkout's
         type: string
         default: ''
 
@@ -92,8 +93,34 @@ defaults:
     shell: bash
 
 jobs:
+  check:
+    name: Check the lane and builder
+    # The build's own condition: nothing is built for a run that builds no image.
+    if: >-
+      github.repository == 'omacom/omarchy-mac-installer' &&
+      github.event_name != 'pull_request' &&
+      github.event_name != 'pull_request_target' &&
+      github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: Refuse a lane or builder the build would refuse
+        env:
+          LANE: ${{ inputs.lane || 'edge' }}
+          BUILDER_REF: ${{ inputs.builder-ref }}
+        run: |
+          set -euo pipefail
+          # Before the Recovery app's macOS job, which takes up to 15 minutes.
+          [[ $LANE == edge || $LANE == rc || $LANE == stable ]] || { echo "::error::the lane must be edge, rc or stable, not $LANE"; exit 1; }
+          if [[ -n $BUILDER_REF ]]; then
+            [[ $BUILDER_REF =~ ^[0-9a-f]{40}$ ]] || { echo "::error::builder-ref must be a full commit sha, not $BUILDER_REF"; exit 1; }
+            [[ $LANE != edge ]] || { echo "::error::builder-ref builds an rc or stable respin only; an edge image builds with main's builder"; exit 1; }
+          fi
+
   recovery:
     name: Native Recovery app
+    needs: check
     # The build's own condition: nothing is built for a run that builds no image.
     if: >-
       github.repository == 'omacom/omarchy-mac-installer' &&
@@ -139,9 +166,11 @@ jobs:
       - name: Check the builder
         run: |
           set -euo pipefail
-          # Every builder this job runs is on main: an earlier one, never a branch's.
+          # Every builder this job runs is on main: an earlier one, never a branch's,
+          # and for an rc or stable respin only.
           if [[ -n $BUILDER_REF ]]; then
             [[ $BUILDER_REF =~ ^[0-9a-f]{40}$ ]] || { echo "::error::builder-ref must be a full commit sha, not $BUILDER_REF"; exit 1; }
+            [[ $LANE == rc || $LANE == stable ]] || { echo "::error::builder-ref builds an rc or stable respin only, not $LANE"; exit 1; }
             [[ $(git rev-parse HEAD) == "$BUILDER_REF" ]] && git merge-base --is-ancestor HEAD origin/main ||
               { echo "::error::builder-ref $BUILDER_REF is not a commit on main"; exit 1; }
           fi
