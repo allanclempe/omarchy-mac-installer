@@ -8,7 +8,8 @@ name: Mac release pipeline
 #   plan        refuses any run off main (the image builds only from main, so
 #               a dry run elsewhere would skip every job and pass) or for a
 #               pull request, and names the lane: rc or stable for a release
-#               tag (with its Mac revision, default 1), else edge
+#               tag (with its Mac revision, default 1), else edge; a
+#               builder-ref is a full sha, for an rc or stable run only
 #   build       mac-image.yml: builds and attests the image for the lane (no
 #               secrets)
 #   acceptance  mac-acceptance.yml: the VM harness's fresh-install scenarios
@@ -81,6 +82,10 @@ on:
         description: Build a final tag (v4.5.0) from the rc channel for catalog-rc, before rc is promoted to stable
         type: boolean
         default: false
+      builder-ref:
+        description: An rc or stable respin's main commit (full sha) whose image-builder builds the image (mac-image.yml); empty for this run's
+        type: string
+        default: ''
 
 permissions: {}
 
@@ -114,6 +119,7 @@ jobs:
           RELEASE_TAG: ${{ inputs.release-tag }}
           MAC_REVISION: ${{ inputs.mac-revision }}
           FINAL_TAG_ON_RC: ${{ inputs.final-tag-on-rc }}
+          BUILDER_REF: ${{ inputs.builder-ref }}
         run: |
           set -euo pipefail
           if [[ $EVENT == pull_request || $EVENT == pull_request_target ]]; then
@@ -153,6 +159,15 @@ jobs:
             echo "::error::a Mac revision needs a release tag"
             exit 1
           fi
+          # mac-image.yml checks builder-ref is on main; these fail before its macOS job.
+          if [[ -n $BUILDER_REF && ! $BUILDER_REF =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::builder-ref must be a full commit sha, not $BUILDER_REF"
+            exit 1
+          fi
+          if [[ -n $BUILDER_REF && $lane == edge ]]; then
+            echo "::error::builder-ref builds an rc or stable respin only; an edge image builds with main's builder"
+            exit 1
+          fi
           {
             echo "lane=$lane"
             echo "release-tag=$RELEASE_TAG"
@@ -172,6 +187,7 @@ jobs:
       lane: ${{ needs.plan.outputs.lane }}
       release-tag: ${{ needs.plan.outputs.release-tag }}
       mac-revision: ${{ needs.plan.outputs.mac-revision }}
+      builder-ref: ${{ inputs.builder-ref }}
 
   acceptance:
     name: Acceptance
