@@ -15,7 +15,7 @@
       let begin = try XCTUnwrap(body.range(of: "beginPayloadPrefetch(release.assets.payload)"))
       let inspection = try XCTUnwrap(body.range(of: "EngineInspectionRunner().inspect("))
       let store = try XCTUnwrap(
-        body.range(of: "try catalogStore.store(release.assets.catalogIdentity)"))
+        body.range(of: "onCatalogValidated: { try catalogStore.store($0) }"))
       let sample = try XCTUnwrap(
         body.range(of: "prefetch.bytesOnDisk(for: release.assets.payload)"))
       XCTAssertLessThan(store.lowerBound, begin.lowerBound)
