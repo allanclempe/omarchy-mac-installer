@@ -2832,8 +2832,11 @@ class InstalledMacosWiFiTests(unittest.TestCase):
                 raise error
 
         @contextmanager
-        def collectors(stub, upstream, machine):
-            calls.append(("collectors", stub is fake_stub, upstream, machine))
+        def collectors(stub, upstream, machine, **kwargs):
+            entry = ("collectors", stub is fake_stub, upstream, machine)
+            if "read_board" in kwargs:
+                entry += (kwargs["read_board"](),)
+            calls.append(entry)
             yield SimpleNamespace(require=require)
 
         fake_stub = SimpleNamespace(StubInstaller=Stub, WiFiFWCollection=object, BluetoothFWCollection=object,
@@ -2855,6 +2858,21 @@ class InstalledMacosWiFiTests(unittest.TestCase):
 
     def test_without_upstream_wifi_nothing_is_rebound(self):
         self.assertEqual(self.collect("j314sap", SimpleNamespace()), [("collect", "pkg")])
+
+    def test_neo_keeps_wifi_collectors_without_broadcom_board_lookup(self):
+        # J700's MediaTek MT7932 radios are collected by _collect_neo_radios,
+        # while its ADT wlan node still carries wlan-pcie,bcm4387 beside
+        # module-instance izuba. Keep omarchy_wifi.collectors active for
+        # Recovery's dangling-alias handling, with read_board returning None.
+        with patch("omarchy_asahi._neo_peripheral_collectors", return_value=contextmanager(lambda: (yield))()), \
+                patch("omarchy_asahi._collect_neo_radios"), \
+                patch("omarchy_asahi._collect_neo_touch_id"), \
+                patch("omarchy_asahi._validate_neo_firmware_package"):
+            calls = self.collect("j700ap", SimpleNamespace(wifi="upstream wifi"))
+        self.assertEqual(
+            calls,
+            [("collectors", True, "upstream wifi", "j700", None), ("collect", "pkg"), ("require",)],
+        )
 
 
 if __name__ == "__main__":
