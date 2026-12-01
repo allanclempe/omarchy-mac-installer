@@ -1,29 +1,6 @@
 #if os(macOS)
   import Foundation
   import IOKit.pwr_mgt
-  import Network
-
-  public struct InstallerNetworkPathSnapshot: Equatable, Sendable {
-    public let isSatisfied: Bool
-    public let isExpensive: Bool
-    public let isConstrained: Bool
-
-    public init(isSatisfied: Bool, isExpensive: Bool, isConstrained: Bool) {
-      self.isSatisfied = isSatisfied
-      self.isExpensive = isExpensive
-      self.isConstrained = isConstrained
-    }
-
-    /// Wi-Fi/Ethernet only: cellular and Low Data Mode pause the prefetch.
-    public var allowsPrefetch: Bool {
-      isSatisfied && !isExpensive && !isConstrained
-    }
-  }
-
-  public protocol InstallerNetworkPathObserving: Sendable {
-    func current() -> InstallerNetworkPathSnapshot
-    func updates() -> AsyncStream<InstallerNetworkPathSnapshot>
-  }
 
   public protocol InstallerFreeSpaceChecking: Sendable {
     func availableBytes() throws -> UInt64
@@ -41,7 +18,6 @@
   }
 
   public enum PayloadPrefetchError: Error, Equatable, Sendable {
-    case meteredNetwork
     case insufficientSpace(requiredBytes: UInt64, availableBytes: UInt64)
     case cancelled
     case failed(String)
@@ -85,8 +61,6 @@
       case PayloadPrefetchError.insufficientSpace(let required, let available):
         return "Not enough free space: the download needs \(bytes(required)) and "
           + "\(bytes(available)) is free."
-      case PayloadPrefetchError.meteredNetwork:
-        return "The download needs Wi-Fi or Ethernet without Low Data Mode."
       case PayloadPrefetchError.cancelled:
         return "The download was stopped."
       case ArtifactStageError.digestMismatch(let expected, let actual):
@@ -116,7 +90,6 @@
 
   public enum PayloadPrefetchState: Equatable, Sendable {
     case idle
-    case waitingForUnmeteredNetwork
     case downloading(completed: UInt64, total: UInt64)
     case paused(completed: UInt64, total: UInt64)
     case verifying
@@ -126,21 +99,21 @@
   }
 
   /// Downloads and verifies the selected channel while the disk-size screen is
-  /// up. Metered or constrained paths pause; quitting cancels.
+  /// up using whatever internet connection is available; quitting cancels.
   public actor PayloadPrefetchController {
-    private let network: any InstallerNetworkPathObserving
     private let requiresNetwork: Bool
     private let freeSpace: any InstallerFreeSpaceChecking
     private let keepAwake: any InstallerKeepAwakeHolding
     private let onState: @Sendable (PayloadPrefetchState) -> Void
     private var state: PayloadPrefetchState = .idle
+    private var runID = UUID()
     private var runTask: Task<Void, Error>?
     private var waiters: [CheckedContinuation<Void, Error>] = []
     private let retryDelays: [Duration]
     private let sleep: @Sendable (Duration) async throws -> Void
     private let retainedBytes: (@Sendable () -> UInt64)?
 
-    /// A multi-gigabyte download on Wi-Fi meets dropped connections and stalls.
+    /// A multi-gigabyte download meets dropped connections and stalls.
     /// Each is retried after these delays; the count starts again once a retry
     /// gets further than the one before.
     public static let defaultRetryDelays: [Duration] = [
@@ -148,7 +121,6 @@
     ]
 
     public init(
-      network: any InstallerNetworkPathObserving,
       freeSpace: any InstallerFreeSpaceChecking,
       keepAwake: any InstallerKeepAwakeHolding,
       retryDelays: [Duration] = PayloadPrefetchController.defaultRetryDelays,
@@ -159,7 +131,6 @@
       requiresNetwork: Bool = true,
       onState: @escaping @Sendable (PayloadPrefetchState) -> Void = { _ in }
     ) {
-      self.network = network
       self.requiresNetwork = requiresNetwork
       self.freeSpace = freeSpace
       self.keepAwake = keepAwake
@@ -177,13 +148,34 @@
       requiredBytes: UInt64,
       downloader: any PayloadPrefetchDownloading
     ) {
-      start(requiredBytes: requiredBytes) {
-        try await downloader.download { completed, total in
-          Task { [weak self] in
-            await self?.reportDownload(completed: completed, total: total)
+      guard state != .cancelled else {
+        return
+      }
+      let nextRunID = UUID()
+      runID = nextRunID
+      state = .idle
+      runTask?.cancel()
+      runTask = Task {
+        try await self.drive(runID: nextRunID, requiredBytes: requiredBytes) {
+          let (progressStream, progressContinuation) = AsyncStream<(UInt64, UInt64)>.makeStream()
+          let forwarder = Task { [weak self] in
+            for await (completed, total) in progressStream {
+              await self?.reportDownload(completed: completed, total: total, for: nextRunID)
+            }
           }
+          do {
+            try await downloader.download { completed, total in
+              progressContinuation.yield((completed, total))
+            }
+          } catch {
+            progressContinuation.finish()
+            await forwarder.value
+            throw error
+          }
+          progressContinuation.finish()
+          await forwarder.value
+          await self.reportVerifying(for: nextRunID)
         }
-        await self.reportVerifying()
       }
     }
 
@@ -191,8 +183,16 @@
       requiredBytes: UInt64,
       work: @escaping @Sendable () async throws -> Void
     ) {
+      guard state != .cancelled else {
+        return
+      }
+      let nextRunID = UUID()
+      runID = nextRunID
+      state = .idle
       runTask?.cancel()
-      runTask = Task { try await self.drive(requiredBytes: requiredBytes, work: work) }
+      runTask = Task {
+        try await self.drive(runID: nextRunID, requiredBytes: requiredBytes, work: work)
+      }
     }
 
     public func reportDownload(completed: UInt64, total: UInt64) {
@@ -211,7 +211,22 @@
       setState(.verifying)
     }
 
+    private func reportDownload(completed: UInt64, total: UInt64, for runID: UUID) {
+      guard self.runID == runID else {
+        return
+      }
+      reportDownload(completed: completed, total: total)
+    }
+
+    private func reportVerifying(for runID: UUID) {
+      guard self.runID == runID else {
+        return
+      }
+      reportVerifying()
+    }
+
     public func cancel() {
+      runID = UUID()
       setState(.cancelled)
       runTask?.cancel()
       failWaiters(PayloadPrefetchError.cancelled)
@@ -234,6 +249,7 @@
     }
 
     private func drive(
+      runID: UUID,
       requiredBytes: UInt64,
       work: @escaping @Sendable () async throws -> Void
     ) async throws {
@@ -242,6 +258,9 @@
       var transientFailures = 0
       var furthestFailure: UInt64 = 0
       while !Task.isCancelled {
+        guard self.runID == runID else {
+          return
+        }
         if case .cancelled = state {
           return
         }
@@ -251,16 +270,6 @@
         } else if case .downloading(let current, let knownTotal) = state {
           completed = current
           total = knownTotal
-        }
-        let path = network.current()
-        if requiresNetwork && !path.allowsPrefetch {
-          if completed > 0 {
-            setState(.paused(completed: completed, total: total))
-          } else {
-            setState(.waitingForUnmeteredNetwork)
-          }
-          await waitForUnmeteredPath()
-          continue
         }
         do {
           let available = try freeSpace.availableBytes()
@@ -287,32 +296,38 @@
         do {
           keepAwake.acquire()
           defer { keepAwake.release() }
-          try await runInterruptible(work: work)
+          try await work()
+          try Task.checkCancellation()
+          guard self.runID == runID, state != .cancelled else {
+            return
+          }
           setState(.verified)
           resumeWaiters()
           return
         } catch is CancellationError {
+          guard self.runID == runID else {
+            return
+          }
           if case .cancelled = state {
             return
           }
-          if case .downloading(let current, let knownTotal) = state {
-            completed = current
-            total = knownTotal
-          }
-          setState(.paused(completed: completed, total: total))
-          await waitForUnmeteredPath()
-        } catch PayloadPrefetchError.meteredNetwork {
-          if case .downloading(let current, let knownTotal) = state {
-            completed = current
-            total = knownTotal
-          }
-          setState(.paused(completed: completed, total: total))
-          await waitForUnmeteredPath()
+          setState(.cancelled)
+          failWaiters(PayloadPrefetchError.cancelled)
+          return
         } catch PayloadPrefetchError.cancelled {
+          guard self.runID == runID else {
+            return
+          }
+          if case .cancelled = state {
+            return
+          }
           setState(.cancelled)
           failWaiters(PayloadPrefetchError.cancelled)
           return
         } catch {
+          guard self.runID == runID else {
+            return
+          }
           if case .cancelled = state {
             return
           }
@@ -342,62 +357,14 @@
           return
         }
       }
+      guard self.runID == runID else {
+        return
+      }
+      if case .cancelled = state {
+        return
+      }
       setState(.cancelled)
       failWaiters(PayloadPrefetchError.cancelled)
-    }
-
-    private func runInterruptible(
-      work: @escaping @Sendable () async throws -> Void
-    ) async throws {
-      guard requiresNetwork else {
-        try await work()
-        return
-      }
-      let stream = network.updates()
-      try await withThrowingTaskGroup(of: Bool.self) { group in
-        group.addTask {
-          try await work()
-          try Task.checkCancellation()
-          return true
-        }
-        group.addTask {
-          for await path in stream {
-            if Task.isCancelled {
-              return false
-            }
-            if !path.allowsPrefetch {
-              throw PayloadPrefetchError.meteredNetwork
-            }
-          }
-          return false
-        }
-        do {
-          // A stopped path observer is not proof that the file was staged.
-          // Only the work task can establish successful verification.
-          while let workFinished = try await group.next() {
-            if workFinished { break }
-          }
-          try Task.checkCancellation()
-          group.cancelAll()
-        } catch {
-          group.cancelAll()
-          throw error
-        }
-      }
-    }
-
-    private func waitForUnmeteredPath() async {
-      if network.current().allowsPrefetch {
-        return
-      }
-      for await path in network.updates() {
-        if Task.isCancelled {
-          return
-        }
-        if path.allowsPrefetch {
-          return
-        }
-      }
     }
 
     private func setState(_ next: PayloadPrefetchState) {
@@ -418,66 +385,6 @@
       waiters.removeAll()
       for waiter in pending {
         waiter.resume(throwing: error)
-      }
-    }
-  }
-
-  public final class NWInstallerNetworkPathObserver:
-    InstallerNetworkPathObserving, @unchecked Sendable
-  {
-    private let monitor = NWPathMonitor()
-    private let lock = NSLock()
-    private var last = InstallerNetworkPathSnapshot(
-      isSatisfied: false,
-      isExpensive: true,
-      isConstrained: true
-    )
-    private var continuations: [UUID: AsyncStream<InstallerNetworkPathSnapshot>.Continuation] = [:]
-
-    public init() {
-      monitor.pathUpdateHandler = { [weak self] path in
-        self?.publish(
-          InstallerNetworkPathSnapshot(
-            isSatisfied: path.status == .satisfied,
-            isExpensive: path.isExpensive,
-            isConstrained: path.isConstrained
-          )
-        )
-      }
-      monitor.start(queue: DispatchQueue(label: "omarchy.installer.prefetch.network"))
-    }
-
-    deinit {
-      monitor.cancel()
-    }
-
-    public func current() -> InstallerNetworkPathSnapshot {
-      lock.withLock { last }
-    }
-
-    public func updates() -> AsyncStream<InstallerNetworkPathSnapshot> {
-      AsyncStream { continuation in
-        let id = UUID()
-        lock.lock()
-        continuations[id] = continuation
-        let snapshot = last
-        lock.unlock()
-        continuation.yield(snapshot)
-        continuation.onTermination = { [weak self] _ in
-          self?.lock.lock()
-          self?.continuations[id] = nil
-          self?.lock.unlock()
-        }
-      }
-    }
-
-    private func publish(_ snapshot: InstallerNetworkPathSnapshot) {
-      lock.lock()
-      last = snapshot
-      let pending = Array(continuations.values)
-      lock.unlock()
-      for continuation in pending {
-        continuation.yield(snapshot)
       }
     }
   }
@@ -541,7 +448,6 @@
       ) async throws -> StagedInstallerArtifact
 
     private let lock = NSLock()
-    private let makeNetwork: @Sendable () -> any InstallerNetworkPathObserving
     private let makeKeepAwake: @Sendable () -> any InstallerKeepAwakeHolding
     private let makeFreeSpace: @Sendable (URL) -> any InstallerFreeSpaceChecking
     private let matchesPinned: @Sendable (PinnedInstallerArtifact, URL) -> Bool
@@ -564,7 +470,6 @@
 
     public convenience init() {
       self.init(
-        makeNetwork: { NWInstallerNetworkPathObserver() },
         makeKeepAwake: { IOPMInstallerKeepAwake() },
         makeFreeSpace: { StagingVolumeFreeSpace(directory: $0) },
         matchesPinned: { VerifiedArtifactStager().matches($0, at: $1) },
@@ -578,7 +483,6 @@
     }
 
     public init(
-      makeNetwork: @escaping @Sendable () -> any InstallerNetworkPathObserving,
       makeKeepAwake: @escaping @Sendable () -> any InstallerKeepAwakeHolding,
       makeFreeSpace: @escaping @Sendable (URL) -> any InstallerFreeSpaceChecking,
       matchesPinned: @escaping @Sendable (PinnedInstallerArtifact, URL) -> Bool,
@@ -586,7 +490,6 @@
       requiresNetwork: @escaping @Sendable (PinnedInstallerArtifact) -> Bool = { _ in true },
       stage: @escaping StageHandler
     ) {
-      self.makeNetwork = makeNetwork
       self.makeKeepAwake = makeKeepAwake
       self.makeFreeSpace = makeFreeSpace
       self.matchesPinned = matchesPinned
@@ -682,7 +585,6 @@
         }
 
         let controller = PayloadPrefetchController(
-          network: self.makeNetwork(),
           freeSpace: self.makeFreeSpace(work),
           keepAwake: self.makeKeepAwake(),
           retainedBytes: { Self.regularFileBytes(in: work) },

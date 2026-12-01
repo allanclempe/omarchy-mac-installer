@@ -865,6 +865,18 @@ extension ArtifactDownloading {
   }
 }
 
+extension URLSessionConfiguration {
+  /// Ephemeral session configuration that uses whatever internet connection is
+  /// available, including hotspots, cellular tethering, VPNs, and Low Data Mode.
+  static func installerEphemeral() -> URLSessionConfiguration {
+    let configuration = URLSessionConfiguration.ephemeral
+    configuration.allowsCellularAccess = true
+    configuration.allowsExpensiveNetworkAccess = true
+    configuration.allowsConstrainedNetworkAccess = true
+    return configuration
+  }
+}
+
 /// Downloads one artifact per call over an ephemeral session, reporting
 /// throttled byte counts and cancelling any transfer that exceeds the pinned
 /// size.
@@ -875,7 +887,7 @@ final class ProgressReportingArtifactDownloader: NSObject, ArtifactDownloading,
   private static let reportByteInterval: UInt64 = 16 * 1_048_576
   private let configuration: URLSessionConfiguration
 
-  init(configuration: URLSessionConfiguration = .ephemeral) {
+  init(configuration: URLSessionConfiguration = .installerEphemeral()) {
     self.configuration = configuration
     super.init()
   }
@@ -1106,7 +1118,7 @@ final class RangedArtifactDownloader: NSObject, ArtifactDownloading, URLSessionD
   private var transfers = [ObjectIdentifier: Transfer]()
 
   init(
-    configuration: URLSessionConfiguration = .ephemeral,
+    configuration: URLSessionConfiguration = .installerEphemeral(),
     tuning: Tuning = Tuning(),
     fallback: (any ArtifactDownloading)? = nil
   ) {
