@@ -742,7 +742,16 @@ refusal=$( (for tool in docker curl gpg python3 bsdtar sha256sum; do eval "$tool
   fail "a format 2 record builds"
 [[ $refusal == *"is a format 2 inputs record, which pins asahi-alarm: build it with the builder that resolved it"* ]] ||
   fail "a format 2 record is refused with its replay path: $refusal"
-pass "a format 2 record checks, and the builder sends it to the builder that resolved it"
+# The container refuses one too, whatever reached /inputs.
+in_container() { # in_container <record>: build_payload's stop, reading RECORD as /inputs
+  (prepare_toolchain() { :; }; bash() { :; }; read_repository_order() { fail "past the format check"; }
+    field() { sed -n "s/^$1=//p" "$record"; }; fail() { builder_fail "$@"; }; build_payload) 2>&1 >/dev/null
+}
+refusal=$(record=$scratch/inputs-v2 in_container) && fail "a format 2 record builds in the container"
+[[ $refusal == *"/inputs is a format 2 inputs record, which pins asahi-alarm: build it with the builder that resolved it"* ]] ||
+  fail "the container refuses a format 2 record with its replay path: $refusal"
+[[ $(record=$channel/inputs in_container) == *"past the format check"* ]] || fail "the container takes a format 3 record"
+pass "a format 2 record checks, and the builder and its container send it to the builder that resolved it"
 cat >"$channel/candidates/import.json" <<'EOF2'
 {"kind": "channel", "candidate_only": false, "packages": [
   {"name": "omarchy-dev", "role": "omarchy", "version": "4.0.0.r6971.g492b883-1", "filename": "d.pkg.tar.zst", "group": "runtime"},
@@ -930,26 +939,32 @@ template_archive() { # template_archive <set dir> <archive> <path:sections>...: 
   (cd "$tree" && bsdtar -czf "$set/$archive" -- *)
 }
 order_set=$scratch/candidate-order
-mkdir -p "$order_set/historical" "$order_set/current" "$order_set/both" "$order_set/none"
+mkdir -p "$order_set/historical" "$order_set/current" "$order_set/both" "$order_set/none" "$order_set/asahi"
 printf '{"packages":[{"name":"omarchy-mac","filename":"omarchy-mac.pkg"}]}\n' >"$order_set/historical/import.json"
-template_archive "$order_set/historical" omarchy-mac.pkg "usr/share/omarchy-mac/pacman/pacman-edge.conf:options asahi-alarm core extra alarm omarchy"
+template_archive "$order_set/historical" omarchy-mac.pkg "usr/share/omarchy-mac/pacman/pacman-edge.conf:options core extra alarm omarchy"
 [[ $(candidate_order "$order_set/historical") == "core extra alarm omarchy aur" ]] ||
   fail "an [omarchy]-last runtime template builds [omarchy] last: $(candidate_order "$order_set/historical")"
 printf '{"packages":[{"name":"omarchy-settings","filename":"settings.pkg"}]}\n' >"$order_set/current/import.json"
 template_archive "$order_set/current" settings.pkg \
-  "usr/share/omarchy/default/pacman/aarch64-apple/pacman-edge.conf:options omarchy omarchy-aarch64 asahi-alarm core extra alarm aur"
+  "usr/share/omarchy/default/pacman/aarch64-apple/pacman-edge.conf:options omarchy omarchy-aarch64 core extra alarm aur"
 [[ $(candidate_order "$order_set/current") == "omarchy core extra alarm aur" ]] ||
   fail "an [omarchy]-first template builds [omarchy] first, ignoring unpinned names: $(candidate_order "$order_set/current")"
 printf '{"packages":[{"name":"omarchy","filename":"omarchy.pkg"},{"name":"omarchy-settings","filename":"settings.pkg"}]}\n' >"$order_set/both/import.json"
 template_archive "$order_set/both" omarchy.pkg "usr/share/omarchy/default/pacman/apple-silicon/pacman-edge.conf:asahi-alarm core extra alarm aur omarchy"
-template_archive "$order_set/both" settings.pkg "usr/share/omarchy/default/pacman/aarch64-apple/pacman-edge.conf:omarchy asahi-alarm core extra alarm aur"
+template_archive "$order_set/both" settings.pkg "usr/share/omarchy/default/pacman/aarch64-apple/pacman-edge.conf:omarchy core extra alarm aur"
 [[ $(candidate_order "$order_set/both") == "omarchy core extra alarm aur" ]] ||
   fail "the aarch64-apple template wins over the legacy apple-silicon one, as write_installed_config's lookup: $(candidate_order "$order_set/both")"
 printf '{"packages":[{"name":"omarchy","filename":"omarchy.pkg"}]}\n' >"$order_set/none/import.json"
 template_archive "$order_set/none" omarchy.pkg "usr/share/omarchy/default/pacman/aarch64-apple/pacman-stable.conf:aur omarchy"
 [[ $(candidate_order "$order_set/none") == "omarchy core extra alarm aur" ]] ||
   fail "a set with no template for its channel keeps the pinned order: $(candidate_order "$order_set/none")"
-pass "a candidate set builds with its runtime's installed template order, legacy paths included, else the pinned order"
+printf '{"packages":[{"name":"omarchy-settings","filename":"settings.pkg"}]}\n' >"$order_set/asahi/import.json"
+template_archive "$order_set/asahi" settings.pkg \
+  "usr/share/omarchy/default/pacman/aarch64-apple/pacman-edge.conf:options omarchy asahi-alarm core extra alarm aur"
+refusal=$(candidate_order "$order_set/asahi" 2>&1) && fail "a candidate set whose template names [asahi-alarm] builds: $refusal"
+[[ $refusal == *"pacman-edge.conf names [asahi-alarm], which no inputs record pins any more"* ]] ||
+  fail "a candidate set whose template names [asahi-alarm] is refused by name: $refusal"
+pass "a candidate set builds with its runtime's installed template order, legacy paths included, else the pinned order; never with [asahi-alarm]"
 
 # The Apple tools are always the aurora builds: a runtime list naming asahi-alarm's names gets them.
 [[ $(candidates=$order_set/none; qualified asahi-scripts asahi-fwextract aurora-scripts | paste -sd' ' -) == "aurora-scripts aurora-fwextract aurora-scripts" ]] ||

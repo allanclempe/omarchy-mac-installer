@@ -485,10 +485,12 @@ read_repository_order() {
 # /etc/pacman.conf (write_installed_config's lookup, legacy paths included), so
 # the image builds with the preference it boots with, whatever the runtime's
 # age. Pinned repositories the template leaves out keep their pinned place
-# after those it names, and names the record does not pin are ignored. A set
-# whose archives ship no template keeps the pinned order.
+# after those it names, and names the record does not pin are ignored, but for
+# [asahi-alarm]: no record pins its database any more, which the installed
+# /etc/pacman.conf would need, so a template naming it is refused before the
+# build. A set whose archives ship no template keeps the pinned order.
 candidate_repository_order() {
-  local channel dir archive text="" repository order=()
+  local channel dir archive text="" repository order=() named=()
   channel=$(field omarchy_channel)
   for dir in usr/share/omarchy/default/pacman/aarch64-apple usr/share/omarchy-mac/pacman \
     usr/share/omarchy/default/pacman/apple-silicon usr/share/omarchy/default/pacman/aarch64; do
@@ -500,9 +502,12 @@ candidate_repository_order() {
     done < <(jq -r '.packages[].filename' "$candidates/import.json")
   done
   [[ -n $text ]] || return 0
-  while read -r repository; do
+  mapfile -t named < <(pacman_repositories <(printf '%s\n' "$text"))
+  [[ " ${named[*]} " != *" asahi-alarm "* ]] ||
+    fail "the runtime's $dir/pacman-$channel.conf names [asahi-alarm], which no inputs record pins any more"
+  for repository in "${named[@]}"; do
     [[ " ${repository_order[*]} " == *" $repository "* && " ${order[*]} " != *" $repository "* ]] && order+=("$repository")
-  done < <(pacman_repositories <(printf '%s\n' "$text"))
+  done
   for repository in "${repository_order[@]}"; do
     [[ " ${order[*]} " == *" $repository "* ]] || order+=("$repository")
   done
@@ -1907,6 +1912,8 @@ build_payload() {
   # The host checked /inputs before starting the container; checking again needs
   # the toolchain's python3 (channel_set.py lane), so it waits for it.
   bash "$ROOT/bin/mac-image-inputs" check /inputs >/dev/null || fail "/inputs is not the checked inputs record"
+  [[ $(field format) == 3 ]] ||
+    fail "/inputs is a format 2 inputs record, which pins asahi-alarm: build it with the builder that resolved it (its IMAGE's builder_commit, or mac-image.yml's builder-ref), or resolve a new record"
   step "publishing $(set_name) as [omarchy-candidates]"
   read_repository_order
   step "repository order: omarchy-candidates ${repository_order[*]}"
