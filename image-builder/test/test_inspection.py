@@ -1451,6 +1451,82 @@ class RcChannelImageInspectionTest(unittest.TestCase):
         self.assertFails("lane-channel", "the rc image installs edge's omarchy-dev")
         self.assertFails("installed-system", "packages-no-legacy")
 
+    def test_rc_boots_aura_behind_m1n1_auroras_neo_stage1(self):
+        report = self.inspect()
+        self.assertEqual(report["installed_versions"]["aura"], fixtures.AURA_VERSION)
+        self.assertIsNone(report["installed_versions"]["m1n1-aurora"])
+        self.assertIn("Stage 2 from aura, the MacBook Neo's raw Stage 1 from m1n1-aurora",
+                      report["checks"]["boot-loader"]["detail"])
+
+    def test_retired_asahi_alarm_is_stripped_only_when_omarchy_mac_carries_the_drop_helper(self):
+        # Without usr/bin/omarchy-mac-drop-asahi-alarm in the set's omarchy-mac, a template
+        # still naming [asahi-alarm] cannot pass with [asahi-alarm] stripped from /etc/pacman.conf.
+        template = self.root / "usr/share/omarchy/default/pacman/aarch64-apple/pacman-rc.conf"
+        clean = template.read_text()
+        with_asahi = clean.replace(
+            "[core]\n",
+            "[asahi-alarm]\nServer = https://github.com/asahi-alarm/asahi-alarm/releases/download/aarch64\n\n[core]\n",
+        )
+        template.write_text(with_asahi)
+        self.assertFails("pacman-config", "aarch64-apple rc configuration$")
+
+        # Even planting an untracked helper file in the root is refused unless omarchy-mac's
+        # authenticated archive carries it.
+        fixtures.write(self.root, "usr/bin/omarchy-mac-drop-asahi-alarm", "#!/bin/bash\n", 0o755)
+        self.assertFails("pacman-config", "aarch64-apple rc configuration$")
+
+        # With omarchy-mac carrying an executable usr/bin/omarchy-mac-drop-asahi-alarm,
+        # /etc/pacman.conf must match the 4.6.0-rc2 template with [asahi-alarm] stripped.
+        work = Path(tempfile.mkdtemp(dir=self.base))
+        contents = fixtures.channel_contents()
+        contents["omarchy-mac"]["usr/bin/omarchy-mac-drop-asahi-alarm"] = b"#!/bin/bash\n"
+        contents["omarchy-settings"]["usr/share/omarchy/default/pacman/aarch64-apple/pacman-rc.conf"] = (
+            with_asahi.encode()
+        )
+        versions = {
+            "omarchy": "4.6.0rc2-1",
+            "omarchy-settings": "4.6.0rc2-1",
+            "linux-aurora": "7.3.0.aurora2-2",
+            "linux-aurora-headers": "7.3.0.aurora2-2",
+        }
+        database, sha256 = fixtures.make_channel(work / "rc", self.channel, lane="rc",
+                                                 versions=versions, contents=contents)
+        channel_set = fixtures.load("channel_set", "builder/channel_set.py")
+        drop_set = work / "set"
+        drop_summary = channel_set.snapshot(database, sha256, "rc", work / "rc/packages", drop_set, self.trust,
+                                            release_tag="v4.6.0-rc2")
+        drop_root = work / "root"
+        fixtures.make_root(drop_root, drop_set, "e1b0e5e9b", lane="rc")
+        fixtures.write(drop_root, "var/lib/omarchy/install-receipt", fixtures.install_receipt("rc", "v4.6.0-rc2"))
+        # Restore the template extracted from the signed omarchy-settings archive (make_root overwrites it).
+        archive_template = (
+            fixtures.subprocess.check_output(
+                ["bsdtar", "-xOf", str(drop_set / next(p["filename"] for p in drop_summary["packages"]
+                                                       if p["name"] == "omarchy-settings")),
+                 "usr/share/omarchy/default/pacman/aarch64-apple/pacman-rc.conf"]
+            )
+        )
+        (drop_root / "usr/share/omarchy/default/pacman/aarch64-apple/pacman-rc.conf").write_bytes(archive_template)
+        drop_factory = work / "factory"
+        fixtures.make_factory(drop_factory, drop_root, drop_summary)
+        SUBVOLUMES.add(drop_root / ".snapshots")
+        report = inspection.inspect(drop_root, drop_set, "rc", drop_factory, trust=self.trust)
+        self.assertEqual(report["checks"]["pacman-config"]["result"], "passed", report["checks"]["pacman-config"])
+        self.assertIn("retired [asahi-alarm] stripped", report["checks"]["pacman-config"]["detail"])
+        self.assertEqual(report["result"], "passed",
+                         {k: v for k, v in report["checks"].items() if v["result"] != "passed"})
+        # A non-executable helper in the root does not qualify to strip [asahi-alarm].
+        (drop_root / "usr/bin/omarchy-mac-drop-asahi-alarm").chmod(0o644)
+        nonexec = inspection.inspect(drop_root, drop_set, "rc", drop_factory, trust=self.trust)
+        self.assertEqual(nonexec["checks"]["pacman-config"]["result"], "failed")
+        (drop_root / "usr/bin/omarchy-mac-drop-asahi-alarm").chmod(0o755)
+        # Leaving [asahi-alarm] unstripped in /etc/pacman.conf fails both pacman-config and installed-system.
+        (drop_root / "etc/pacman.conf").write_text(with_asahi)
+        bad = inspection.inspect(drop_root, drop_set, "rc", drop_factory, trust=self.trust)
+        self.assertEqual(bad["checks"]["pacman-config"]["result"], "failed")
+        self.assertIn("without retired [asahi-alarm]", bad["checks"]["pacman-config"]["detail"])
+        self.assertEqual(bad["checks"]["installed-system"]["result"], "failed")
+
 
 class TestImagePinTest(unittest.TestCase):
     TEMPLATE = b"# pacman\n\n[options]\nArchitecture = auto\n\n[core]\nInclude = /etc/pacman.d/mirrorlist\n"
@@ -1475,6 +1551,25 @@ class TestImagePinTest(unittest.TestCase):
         pin = fixtures.test_image_pin
         self.assertEqual(pin.pinned(self.summary(candidate_only=False)), [])
         self.assertEqual(pin.render(self.TEMPLATE, []), self.TEMPLATE)
+
+    def test_drop_repository_removes_only_that_section(self):
+        pin = fixtures.test_image_pin
+        with_asahi = (
+            b"[options]\nArchitecture = auto\n\n"
+            b"[omarchy]\nServer = https://pkgs.omarchy.org/rc/$arch\n\n"
+            b"[asahi-alarm]\nServer = https://github.com/asahi-alarm/asahi-alarm/releases/download/aarch64\n\n"
+            b"[core]\nInclude = /etc/pacman.d/mirrorlist\n"
+        )
+        expected = (
+            b"[options]\nArchitecture = auto\n\n"
+            b"[omarchy]\nServer = https://pkgs.omarchy.org/rc/$arch\n\n"
+            b"[core]\nInclude = /etc/pacman.d/mirrorlist\n"
+        )
+        self.assertEqual(pin.drop_repository(with_asahi, "asahi-alarm"), expected)
+        self.assertEqual(pin.drop_repository(expected, "asahi-alarm"), expected)
+        self.assertEqual(pin.render(with_asahi, [], ("asahi-alarm",)), expected)
+        with self.assertRaisesRegex(ValueError, "refusing to drop"):
+            pin.drop_repository(with_asahi, "options")
 
     def test_template_needs_one_options_section(self):
         with self.assertRaisesRegex(ValueError, "options"):
