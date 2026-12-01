@@ -89,11 +89,11 @@ on:
 
 permissions: {}
 
-# One pipeline at a time. A newer queued run replaces an older queued one,
-# which loses nothing: each build takes the edge channel as it is when it
-# starts.
+# One pipeline per lane at a time. A newer queued run on the same lane replaces
+# an older queued one on that lane, while edge, rc and stable never block or
+# cancel one another (including while one lane waits for catalog approval).
 concurrency:
-  group: mac-release-pipeline
+  group: mac-release-pipeline-${{ inputs.release-tag != '' && (inputs.final-tag-on-rc && 'rc' || (contains(inputs.release-tag, '-rc') && 'rc' || 'stable')) || 'edge' }}
   cancel-in-progress: false
 
 defaults:
