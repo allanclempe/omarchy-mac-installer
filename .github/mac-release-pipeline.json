@@ -3,7 +3,7 @@
     "downstreamRevision": "82a950c0e9196a660cb659a1a40f0971a65785c0"
   },
   "installer": {
-    "minimumVersion": "2.3.9",
+    "minimumVersion": "2.3.17",
     "latestVersion": "2.3.17",
     "downloadURL": "https://mac.omarchy.org/v1/installer/2.3.17/Omarchy-Mac-Installer-2.3.17.dmg"
   }
