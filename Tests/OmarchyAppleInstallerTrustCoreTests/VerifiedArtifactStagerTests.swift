@@ -778,6 +778,309 @@ final class VerifiedArtifactStagerTests: XCTestCase {
     XCTAssertTrue(server.rangeHeaders.contains(nil), "the fallback asks for the whole file")
   }
 
+  func testRangedDownloadWrapsExhaustedTransientRetriesOnlyWithOuterController() async throws {
+    let payload = rangeFixture(count: 200_000)
+    let server = try RangeHTTPServer(payload: payload, failAllWith: 503)
+    let url = try await server.start()
+    defer { server.stop() }
+
+    // Default (plan preparation): preserves raw underlying error for PlainLanguage.
+    let standalone = RangedArtifactDownloader(
+      tuning: .init(
+        rangeBytes: 200_000,
+        connections: 1,
+        attemptsWithoutProgress: 2,
+        retryDelay: .zero
+      ))
+    do {
+      let file = try await standalone.download(
+        from: url, expectedSizeBytes: UInt64(payload.count), onBytes: nil)
+      try? FileManager.default.removeItem(at: file)
+      XCTFail("exhausted transient retries must fail")
+    } catch let error as ArtifactStageError {
+      XCTAssertEqual(error, .unexpectedHTTPStatus(503))
+    } catch {
+      XCTFail("Expected raw ArtifactStageError, got \(error)")
+    }
+    XCTAssertEqual(server.rangeHeaders.count, 2)
+
+    // Prefetch (outer retry controller): wraps exhausted retries to prevent multiplication.
+    let prefetch = RangedArtifactDownloader(
+      tuning: .init(
+        rangeBytes: 200_000,
+        connections: 1,
+        attemptsWithoutProgress: 2,
+        retryDelay: .zero,
+        hasOuterRetryController: true
+      ))
+    do {
+      let file = try await prefetch.download(
+        from: url, expectedSizeBytes: UInt64(payload.count), onBytes: nil)
+      try? FileManager.default.removeItem(at: file)
+      XCTFail("exhausted transient retries must fail")
+    } catch let exhausted as RetryExhaustedError {
+      XCTAssertEqual(exhausted.underlying as? ArtifactStageError, .unexpectedHTTPStatus(503))
+      XCTAssertFalse(PayloadPrefetchFailure.isTransient(exhausted))
+    } catch {
+      XCTFail("Expected RetryExhaustedError, got \(error)")
+    }
+    XCTAssertEqual(server.rangeHeaders.count, 4)
+  }
+
+  func testRangedDownloadOfflinePolicyRespectsOuterRetryController() async throws {
+    let configuration = URLSessionConfiguration.installerEphemeral()
+    configuration.protocolClasses = [OfflineURLProtocol.self]
+
+    // Default (plan preparation): retries offline blips and throws raw URLError.
+    OfflineURLProtocol.reset()
+    let standalone = RangedArtifactDownloader(
+      configuration: configuration,
+      tuning: .init(
+        rangeBytes: 200_000,
+        connections: 1,
+        attemptsWithoutProgress: 3,
+        retryDelay: .zero
+      ))
+    do {
+      let file = try await standalone.download(
+        from: URL(string: "https://example.com/offline-prep.bin")!,
+        expectedSizeBytes: 200_000,
+        onBytes: nil
+      )
+      try? FileManager.default.removeItem(at: file)
+      XCTFail("offline standalone download must fail after retries")
+    } catch let error as URLError {
+      XCTAssertEqual(error.code, .notConnectedToInternet)
+    } catch {
+      XCTFail("Expected raw URLError, got \(error)")
+    }
+    XCTAssertEqual(OfflineURLProtocol.requestCount, 3)
+
+    // Prefetch (outer retry controller): hands off immediately when nothing is written yet.
+    OfflineURLProtocol.reset()
+    let prefetch = RangedArtifactDownloader(
+      configuration: configuration,
+      tuning: .init(
+        rangeBytes: 200_000,
+        connections: 1,
+        attemptsWithoutProgress: 8,
+        retryDelay: .zero,
+        hasOuterRetryController: true
+      ))
+    do {
+      let file = try await prefetch.download(
+        from: URL(string: "https://example.com/offline-prefetch.bin")!,
+        expectedSizeBytes: 200_000,
+        onBytes: nil
+      )
+      try? FileManager.default.removeItem(at: file)
+      XCTFail("offline prefetch download with no progress must fail immediately")
+    } catch let error as URLError {
+      XCTAssertEqual(error.code, .notConnectedToInternet)
+    } catch {
+      XCTFail("Expected raw URLError, got \(error)")
+    }
+    XCTAssertEqual(OfflineURLProtocol.requestCount, 1)
+  }
+
+  func testJobWriteMarksProgressImmediatelyBeforeReceivedCallback() throws {
+    let output = FileManager.default.temporaryDirectory.appendingPathComponent(
+      "omarchy-job-progress-\(UUID().uuidString.lowercased())")
+    let descriptor = Darwin.open(output.path, O_WRONLY | O_CREAT | O_EXCL, 0o600)
+    XCTAssertGreaterThanOrEqual(descriptor, 0)
+    defer {
+      Darwin.close(descriptor)
+      try? FileManager.default.removeItem(at: output)
+    }
+    XCTAssertEqual(Darwin.ftruncate(descriptor, 16), 0)
+
+    let job = RangedArtifactDownloader.Job(
+      descriptor: descriptor, sizeBytes: 16, rangeBytes: 8, onBytes: nil)
+    XCTAssertFalse(job.hasProgress)
+    XCTAssertNil(job.write(Data(), at: 0))
+    XCTAssertFalse(job.hasProgress)
+    XCTAssertNil(job.write(Data("abcd".utf8), at: 0))
+    XCTAssertTrue(job.hasProgress)
+  }
+
+  func testCancellingDownloadDuringFlightReturnsCancellationPromptly() async throws {
+    let payload = rangeFixture(count: 262_144)
+    let (rangedSeen, rangedSeenContinuation) = AsyncStream<Void>.makeStream()
+    defer { rangedSeenContinuation.finish() }
+    let rangedServer = try RangeHTTPServer(
+      payload: payload,
+      responseDelay: .seconds(10),
+      onRequest: { rangedSeenContinuation.yield(()) }
+    )
+    let rangedURL = try await rangedServer.start()
+    defer { rangedServer.stop() }
+
+    let ranged = RangedArtifactDownloader(
+      tuning: .init(rangeBytes: 65_536, connections: 2, retryDelay: .zero))
+    let rangedTask = Task {
+      let file = try await ranged.download(
+        from: rangedURL, expectedSizeBytes: UInt64(payload.count), onBytes: nil)
+      try? FileManager.default.removeItem(at: file)
+    }
+    defer { rangedTask.cancel() }
+    try await withTimeout(.seconds(2)) {
+      var iterator = rangedSeen.makeAsyncIterator()
+      guard await iterator.next() != nil else {
+        throw TestTimeoutError()
+      }
+    }
+    rangedTask.cancel()
+    do {
+      try await withTimeout(.seconds(2)) { try await rangedTask.value }
+      XCTFail("Expected CancellationError")
+    } catch is CancellationError {
+    }
+
+    let (singleSeen, singleSeenContinuation) = AsyncStream<Void>.makeStream()
+    defer { singleSeenContinuation.finish() }
+    let singleServer = try RangeHTTPServer(
+      payload: payload,
+      responseDelay: .seconds(10),
+      onRequest: { singleSeenContinuation.yield(()) }
+    )
+    let singleURL = try await singleServer.start()
+    defer { singleServer.stop() }
+
+    let single = ProgressReportingArtifactDownloader()
+    let singleTask = Task {
+      let file = try await single.download(
+        from: singleURL, expectedSizeBytes: UInt64(payload.count), onBytes: nil)
+      try? FileManager.default.removeItem(at: file)
+    }
+    defer { singleTask.cancel() }
+    try await withTimeout(.seconds(2)) {
+      var iterator = singleSeen.makeAsyncIterator()
+      guard await iterator.next() != nil else {
+        throw TestTimeoutError()
+      }
+    }
+    singleTask.cancel()
+    do {
+      try await withTimeout(.seconds(2)) { try await singleTask.value }
+      XCTFail("Expected CancellationError")
+    } catch is CancellationError {
+    }
+  }
+
+  func testPreCancelledPendingSlotReturnsCancellationImmediately() async throws {
+    let url = URL(string: "https://example.com/pending-cancel.bin")!
+
+    // Delegate is nil so URLSession can never deliver didCompleteWithError to
+    // the downloader; completion must come purely from the `.pending -> .cancelled`
+    // slot handoff.
+    let single = ProgressReportingArtifactDownloader()
+    let singleSession = URLSession(
+      configuration: .installerEphemeral(), delegate: nil, delegateQueue: nil)
+    defer { singleSession.finishTasksAndInvalidate() }
+    do {
+      try await withTimeout(.seconds(2)) {
+        let task = singleSession.downloadTask(with: url)
+        withUnsafeCurrentTask { $0?.cancel() }
+        let file = try await single.runDownloadTask(
+          task, expectedSizeBytes: 1024, onBytes: nil)
+        try? FileManager.default.removeItem(at: file)
+        XCTFail("Expected CancellationError")
+      }
+    } catch is CancellationError {
+    }
+
+    // Same delegate-less proof for RangedArtifactDownloader's `.pending -> .cancelled` path.
+    let output = FileManager.default.temporaryDirectory.appendingPathComponent(
+      "omarchy-pending-cancel-\(UUID().uuidString.lowercased())")
+    let descriptor = Darwin.open(output.path, O_WRONLY | O_CREAT | O_EXCL, 0o600)
+    XCTAssertGreaterThanOrEqual(descriptor, 0)
+    defer {
+      Darwin.close(descriptor)
+      try? FileManager.default.removeItem(at: output)
+    }
+    let job = RangedArtifactDownloader.Job(
+      descriptor: descriptor, sizeBytes: 1024, rangeBytes: 1024, onBytes: nil)
+    let ranged = RangedArtifactDownloader()
+    let rangedSession = URLSession(
+      configuration: .installerEphemeral(), delegate: nil, delegateQueue: nil)
+    defer { rangedSession.finishTasksAndInvalidate() }
+    let cancelled: Bool = try await withTimeout(.seconds(2)) {
+      withUnsafeCurrentTask { $0?.cancel() }
+      let attempt = await ranged.fetch(0...1023, of: url, for: job, in: rangedSession)
+      return attempt.written == 0 && attempt.failure is CancellationError
+    }
+    XCTAssertTrue(cancelled)
+  }
+
+  private struct TestTimeoutError: Error {}
+
+  private final class TimeoutGate<T: Sendable>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var finished = false
+    private var continuation: CheckedContinuation<T, any Error>?
+    private var pendingResult: Result<T, any Error>?
+
+    func install(_ continuation: CheckedContinuation<T, any Error>) {
+      let immediate = lock.withLock { () -> Result<T, any Error>? in
+        if let result = pendingResult {
+          pendingResult = nil
+          return result
+        }
+        self.continuation = continuation
+        return nil
+      }
+      if let immediate {
+        continuation.resume(with: immediate)
+      }
+    }
+
+    func complete(_ result: Result<T, any Error>) {
+      let target = lock.withLock { () -> CheckedContinuation<T, any Error>? in
+        guard !finished else { return nil }
+        finished = true
+        if let current = continuation {
+          continuation = nil
+          return current
+        }
+        pendingResult = result
+        return nil
+      }
+      target?.resume(with: result)
+    }
+  }
+
+  /// Non-joining timeout: returns `TestTimeoutError` on deadline even if
+  /// `operation` is blocked on a stranded continuation.
+  private func withTimeout<T: Sendable>(
+    _ duration: Duration,
+    operation: @escaping @Sendable () async throws -> T
+  ) async throws -> T {
+    let gate = TimeoutGate<T>()
+    let work = Task {
+      do {
+        gate.complete(.success(try await operation()))
+      } catch {
+        gate.complete(.failure(error))
+      }
+    }
+    let timer = Task {
+      do {
+        try await Task.sleep(for: duration)
+      } catch {
+        return
+      }
+      // Record the timeout before cancelling `work` so a cancellation-triggered
+      // early return (such as AsyncStream.next() returning nil) cannot beat the
+      // deadline, and a blocking onCancel handler cannot delay timeout delivery.
+      gate.complete(.failure(TestTimeoutError()))
+      work.cancel()
+    }
+    defer { timer.cancel() }
+    return try await withCheckedThrowingContinuation { continuation in
+      gate.install(continuation)
+    }
+  }
+
   private func rangeFixture(count: Int) -> Data {
     Data((0..<count).map { UInt8(truncatingIfNeeded: $0 &* 31 &+ ($0 >> 8)) })
   }
@@ -1028,11 +1331,41 @@ private final class ByteRecorder: @unchecked Sendable {
 /// Serves one payload over HTTP/1.1 with keep-alive. Honors `Range: bytes=a-b`
 /// unless told not to, can cut the first `drops` responses off halfway (with a
 /// clean FIN), and records every request's Range header.
+private final class OfflineURLProtocol: URLProtocol, @unchecked Sendable {
+  private final class Counter: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value = 0
+    var count: Int { lock.withLock { value } }
+    func increment() { lock.withLock { value += 1 } }
+    func reset() { lock.withLock { value = 0 } }
+  }
+
+  private static let counter = Counter()
+
+  static var requestCount: Int { counter.count }
+
+  static func reset() {
+    counter.reset()
+  }
+
+  override class func canInit(with request: URLRequest) -> Bool { true }
+  override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+  override func startLoading() {
+    Self.counter.increment()
+    client?.urlProtocol(self, didFailWithError: URLError(.notConnectedToInternet))
+  }
+
+  override func stopLoading() {}
+}
+
 private final class RangeHTTPServer: @unchecked Sendable {
   private let payload: Data
   private let honorsRange: Bool
   private let failFirstWith: Int?
+  private let failAllWith: Int?
   private let responseDelay: DispatchTimeInterval
+  private let onRequest: (@Sendable () -> Void)?
   private let listener: NWListener
   private let lock = NSLock()
   private var connections: [NWConnection] = []
@@ -1048,13 +1381,17 @@ private final class RangeHTTPServer: @unchecked Sendable {
     honorsRange: Bool = true,
     drops: Int = 0,
     failFirstWith: Int? = nil,
-    responseDelay: DispatchTimeInterval = .never
+    failAllWith: Int? = nil,
+    responseDelay: DispatchTimeInterval = .never,
+    onRequest: (@Sendable () -> Void)? = nil
   ) throws {
     self.payload = payload
     self.honorsRange = honorsRange
     self.failFirstWith = failFirstWith
+    self.failAllWith = failAllWith
     self.dropsLeft = drops
     self.responseDelay = responseDelay
+    self.onRequest = onRequest
     listener = try NWListener(using: .tcp, on: .any)
   }
 
@@ -1142,6 +1479,9 @@ private final class RangeHTTPServer: @unchecked Sendable {
         requests.append(range)
         encodings.append(header("accept-encoding"))
       }
+      if let failAllWith {
+        return failAllWith
+      }
       return requests.isEmpty ? failFirstWith : nil
     }
     if let failure {
@@ -1180,6 +1520,7 @@ private final class RangeHTTPServer: @unchecked Sendable {
           }
         })
     }
+    onRequest?()
     if responseDelay == .never {
       send()
     } else {

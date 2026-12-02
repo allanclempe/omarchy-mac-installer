@@ -261,7 +261,15 @@ public struct VerifiedArtifactStager: Sendable {
   private let requiresBundledArtifacts: Bool
 
   public init() {
-    downloader = RangedArtifactDownloader()
+    self.init(hasOuterRetryController: false)
+  }
+
+  init(hasOuterRetryController: Bool) {
+    downloader = RangedArtifactDownloader(
+      tuning: RangedArtifactDownloader.Tuning(
+        hasOuterRetryController: hasOuterRetryController
+      )
+    )
     promoter = AtomicArtifactFilePromoter()
     bundledEngineDirectory = Bundle.main.resourceURL?.appendingPathComponent("Engine/artifacts")
     bundledArtifactDirectory = Bundle.main.resourceURL?.appendingPathComponent("Artifacts")
@@ -865,6 +873,18 @@ extension ArtifactDownloading {
   }
 }
 
+extension URLSessionConfiguration {
+  /// Ephemeral session configuration that uses whatever internet connection is
+  /// available, including hotspots, cellular tethering, VPNs, and Low Data Mode.
+  static func installerEphemeral() -> URLSessionConfiguration {
+    let configuration = URLSessionConfiguration.ephemeral
+    configuration.allowsCellularAccess = true
+    configuration.allowsExpensiveNetworkAccess = true
+    configuration.allowsConstrainedNetworkAccess = true
+    return configuration
+  }
+}
+
 /// Downloads one artifact per call over an ephemeral session, reporting
 /// throttled byte counts and cancelling any transfer that exceeds the pinned
 /// size.
@@ -875,7 +895,7 @@ final class ProgressReportingArtifactDownloader: NSObject, ArtifactDownloading,
   private static let reportByteInterval: UInt64 = 16 * 1_048_576
   private let configuration: URLSessionConfiguration
 
-  init(configuration: URLSessionConfiguration = .ephemeral) {
+  init(configuration: URLSessionConfiguration = .installerEphemeral()) {
     self.configuration = configuration
     super.init()
   }
@@ -889,8 +909,14 @@ final class ProgressReportingArtifactDownloader: NSObject, ArtifactDownloading,
     var failure: (any Error)?
   }
 
+  private enum Slot {
+    case pending
+    case active(Transfer)
+    case cancelled
+  }
+
   private let lock = NSLock()
-  private var transfers = [ObjectIdentifier: Transfer]()
+  private var slots = [ObjectIdentifier: Slot]()
 
   func download(from sourceURL: URL) async throws -> URL {
     try await download(
@@ -913,22 +939,60 @@ final class ProgressReportingArtifactDownloader: NSObject, ArtifactDownloading,
     )
     defer { session.finishTasksAndInvalidate() }
 
-    let task = session.downloadTask(with: sourceURL)
+    return try await runDownloadTask(
+      session.downloadTask(with: sourceURL),
+      expectedSizeBytes: expectedSizeBytes,
+      onBytes: onBytes
+    )
+  }
+
+  func runDownloadTask(
+    _ task: URLSessionDownloadTask,
+    expectedSizeBytes: UInt64,
+    onBytes: ArtifactByteProgressHandler?
+  ) async throws -> URL {
     let key = ObjectIdentifier(task)
+    lock.withLock { slots[key] = .pending }
 
     return try await withTaskCancellationHandler {
       try await withCheckedThrowingContinuation { continuation in
-        lock.lock()
-        transfers[key] = Transfer(
-          continuation: continuation,
-          expectedSizeBytes: expectedSizeBytes,
-          onBytes: onBytes
-        )
-        lock.unlock()
-        task.resume()
+        let started: Bool = lock.withLock {
+          switch slots[key] {
+          case .pending:
+            slots[key] = .active(
+              Transfer(
+                continuation: continuation,
+                expectedSizeBytes: expectedSizeBytes,
+                onBytes: onBytes
+              ))
+            task.resume()
+            return true
+          case .cancelled:
+            slots.removeValue(forKey: key)
+            return false
+          default:
+            return false
+          }
+        }
+        if !started {
+          continuation.resume(throwing: CancellationError())
+        }
       }
     } onCancel: {
-      task.cancel()
+      let shouldCancelTask: Bool = lock.withLock {
+        switch slots[key] {
+        case .pending:
+          slots[key] = .cancelled
+          return true
+        case .active:
+          return true
+        case .cancelled, nil:
+          return false
+        }
+      }
+      if shouldCancelTask {
+        task.cancel()
+      }
     }
   }
 
@@ -945,13 +1009,13 @@ final class ProgressReportingArtifactDownloader: NSObject, ArtifactDownloading,
     var pendingReport: ArtifactByteProgressHandler?
 
     lock.lock()
-    if var transfer = transfers[key] {
+    if case .active(var transfer) = slots[key] {
       if received > transfer.expectedSizeBytes {
         transfer.failure = ArtifactStageError.sizeMismatch(
           expected: transfer.expectedSizeBytes,
           actual: received
         )
-        transfers[key] = transfer
+        slots[key] = .active(transfer)
         exceededPinnedSize = true
       } else {
         let now = Date()
@@ -966,7 +1030,7 @@ final class ProgressReportingArtifactDownloader: NSObject, ArtifactDownloading,
         {
           transfer.lastReportedAt = now
           transfer.lastReportedBytes = received
-          transfers[key] = transfer
+          slots[key] = .active(transfer)
           pendingReport = transfer.onBytes
         }
       }
@@ -1020,9 +1084,12 @@ final class ProgressReportingArtifactDownloader: NSObject, ArtifactDownloading,
     didCompleteWithError error: (any Error)?
   ) {
     let key = ObjectIdentifier(task)
-    lock.lock()
-    let recordedFailure = transfers[key]?.failure
-    lock.unlock()
+    let recordedFailure: (any Error)? = lock.withLock {
+      if case .active(let transfer) = slots[key] {
+        return transfer.failure
+      }
+      return nil
+    }
 
     if let recordedFailure {
       finish(key, with: .failure(recordedFailure))
@@ -1041,9 +1108,13 @@ final class ProgressReportingArtifactDownloader: NSObject, ArtifactDownloading,
     _ key: ObjectIdentifier,
     with result: Result<URL, any Error>
   ) {
-    lock.lock()
-    let transfer = transfers.removeValue(forKey: key)
-    lock.unlock()
+    let transfer: Transfer? = lock.withLock {
+      if case .active(let transfer) = slots[key] {
+        slots.removeValue(forKey: key)
+        return transfer
+      }
+      return nil
+    }
 
     guard let transfer else {
       if case .success(let fileURL) = result {
@@ -1069,6 +1140,10 @@ final class RangedArtifactDownloader: NSObject, ArtifactDownloading, URLSessionD
     var attemptsWithoutProgress = 8
     var retryDelay: Duration = .seconds(1)
     var maxRetryDelay: Duration = .seconds(30)
+    /// True only when an outer `PayloadPrefetchController` owns retry/pause
+    /// scheduling. Standalone callers (plan preparation) keep full inner
+    /// retries and receive raw underlying errors.
+    var hasOuterRetryController = false
 
     /// Doubles from `retryDelay` up to `maxRetryDelay`, so the defaults ride
     /// out about a minute and a half of lost network (sleep, Wi-Fi roaming)
@@ -1086,7 +1161,7 @@ final class RangedArtifactDownloader: NSObject, ArtifactDownloading, URLSessionD
     case ignored
   }
 
-  private struct Attempt {
+  struct Attempt {
     let written: UInt64
     let failure: (any Error)?
   }
@@ -1099,14 +1174,20 @@ final class RangedArtifactDownloader: NSObject, ArtifactDownloading, URLSessionD
     var failure: (any Error)?
   }
 
+  private enum Slot {
+    case pending
+    case active(Transfer)
+    case cancelled
+  }
+
   private let configuration: URLSessionConfiguration
   private let tuning: Tuning
   private let fallback: any ArtifactDownloading
   private let lock = NSLock()
-  private var transfers = [ObjectIdentifier: Transfer]()
+  private var slots = [ObjectIdentifier: Slot]()
 
   init(
-    configuration: URLSessionConfiguration = .ephemeral,
+    configuration: URLSessionConfiguration = .installerEphemeral(),
     tuning: Tuning = Tuning(),
     fallback: (any ArtifactDownloading)? = nil
   ) {
@@ -1203,8 +1284,19 @@ final class RangedArtifactDownloader: NSObject, ArtifactDownloading, URLSessionD
         guard PayloadPrefetchFailure.isTransient(failure) else {
           throw failure
         }
+        if tuning.hasOuterRetryController,
+          !job.hasProgress,
+          PayloadPrefetchFailure.isOffline(failure)
+        {
+          // Nothing written to this partial file yet; let the outer prefetch
+          // controller surface the paused state and drive its own retry schedule.
+          throw failure
+        }
         failuresWithoutProgress = attempt.written > 0 ? 1 : failuresWithoutProgress + 1
         guard failuresWithoutProgress < tuning.attemptsWithoutProgress else {
+          if tuning.hasOuterRetryController, tuning.attemptsWithoutProgress > 1 {
+            throw RetryExhaustedError(underlying: failure)
+          }
           throw failure
         }
         try await Task.sleep(for: tuning.delay(afterFailures: failuresWithoutProgress))
@@ -1212,7 +1304,7 @@ final class RangedArtifactDownloader: NSObject, ArtifactDownloading, URLSessionD
     }
   }
 
-  private func fetch(
+  func fetch(
     _ range: ClosedRange<UInt64>,
     of url: URL,
     for job: Job,
@@ -1225,16 +1317,42 @@ final class RangedArtifactDownloader: NSObject, ArtifactDownloading, URLSessionD
     request.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
     let task = session.dataTask(with: request)
     let key = ObjectIdentifier(task)
+    lock.withLock { slots[key] = .pending }
 
     return await withTaskCancellationHandler {
       await withCheckedContinuation { continuation in
-        lock.withLock {
-          transfers[key] = Transfer(continuation: continuation, job: job, range: range)
+        let started: Bool = lock.withLock {
+          switch slots[key] {
+          case .pending:
+            slots[key] = .active(Transfer(continuation: continuation, job: job, range: range))
+            task.resume()
+            return true
+          case .cancelled:
+            slots.removeValue(forKey: key)
+            return false
+          default:
+            return false
+          }
         }
-        task.resume()
+        if !started {
+          continuation.resume(returning: Attempt(written: 0, failure: CancellationError()))
+        }
       }
     } onCancel: {
-      task.cancel()
+      let shouldCancelTask: Bool = lock.withLock {
+        switch slots[key] {
+        case .pending:
+          slots[key] = .cancelled
+          return true
+        case .active:
+          return true
+        case .cancelled, nil:
+          return false
+        }
+      }
+      if shouldCancelTask {
+        task.cancel()
+      }
     }
   }
 
@@ -1246,12 +1364,12 @@ final class RangedArtifactDownloader: NSObject, ArtifactDownloading, URLSessionD
   ) {
     let key = ObjectIdentifier(dataTask)
     let failure: (any Error)? = lock.withLock {
-      guard var transfer = transfers[key] else {
+      guard case .active(var transfer) = slots[key] else {
         return nil
       }
       transfer.failure = Self.rangeFailure(
         response, range: transfer.range, sizeBytes: transfer.job.sizeBytes)
-      transfers[key] = transfer
+      slots[key] = .active(transfer)
       return transfer.failure
     }
     completionHandler(failure == nil ? .allow : .cancel)
@@ -1263,7 +1381,13 @@ final class RangedArtifactDownloader: NSObject, ArtifactDownloading, URLSessionD
     didReceive data: Data
   ) {
     let key = ObjectIdentifier(dataTask)
-    guard let transfer = lock.withLock({ transfers[key] }), transfer.failure == nil else {
+    let activeTransfer: Transfer? = lock.withLock {
+      if case .active(let transfer) = slots[key] {
+        return transfer
+      }
+      return nil
+    }
+    guard let transfer = activeTransfer, transfer.failure == nil else {
       return
     }
     let length = UInt64(transfer.range.count)
@@ -1281,7 +1405,12 @@ final class RangedArtifactDownloader: NSObject, ArtifactDownloading, URLSessionD
       dataTask.cancel()
       return
     }
-    lock.withLock { transfers[key]?.written += incoming }
+    lock.withLock {
+      if case .active(var updated) = slots[key] {
+        updated.written += incoming
+        slots[key] = .active(updated)
+      }
+    }
     transfer.job.received(incoming)
   }
 
@@ -1291,7 +1420,14 @@ final class RangedArtifactDownloader: NSObject, ArtifactDownloading, URLSessionD
     didCompleteWithError error: (any Error)?
   ) {
     let key = ObjectIdentifier(task)
-    guard let transfer = lock.withLock({ transfers.removeValue(forKey: key) }) else {
+    let completedTransfer: Transfer? = lock.withLock {
+      if case .active(let transfer) = slots[key] {
+        slots.removeValue(forKey: key)
+        return transfer
+      }
+      return nil
+    }
+    guard let transfer = completedTransfer else {
       return
     }
     let failure: (any Error)?
@@ -1308,7 +1444,12 @@ final class RangedArtifactDownloader: NSObject, ArtifactDownloading, URLSessionD
   }
 
   private func record(_ failure: any Error, for key: ObjectIdentifier) {
-    lock.withLock { transfers[key]?.failure = failure }
+    lock.withLock {
+      if case .active(var updated) = slots[key] {
+        updated.failure = failure
+        slots[key] = .active(updated)
+      }
+    }
   }
 
   /// Accepts only a 206 for exactly the requested bytes of an object of the
@@ -1348,7 +1489,7 @@ final class RangedArtifactDownloader: NSObject, ArtifactDownloading, URLSessionD
   }
 
   /// One download: hands out ranges, writes bytes in place, and meters progress.
-  private final class Job: @unchecked Sendable {
+  final class Job: @unchecked Sendable {
     private static let reportIntervalSeconds: TimeInterval = 0.25
 
     let sizeBytes: UInt64
@@ -1358,6 +1499,7 @@ final class RangedArtifactDownloader: NSObject, ArtifactDownloading, URLSessionD
     private let onBytes: ArtifactByteProgressHandler?
     private let lock = NSLock()
     private var nextRange = 0
+    private var hasWrittenBytes = false
     private var receivedBytes: UInt64 = 0
     private var lastReportedAt: Date?
     private let deliveryLock = NSLock()
@@ -1388,7 +1530,13 @@ final class RangedArtifactDownloader: NSObject, ArtifactDownloading, URLSessionD
     }
 
     func write(_ data: Data, at offset: UInt64) -> (any Error)? {
-      data.withUnsafeBytes { buffer -> (any Error)? in
+      guard !data.isEmpty else {
+        return nil
+      }
+      // Mark progress before writing so a concurrent worker failing offline
+      // cannot observe zero progress and discard bytes already written.
+      lock.withLock { hasWrittenBytes = true }
+      return data.withUnsafeBytes { buffer -> (any Error)? in
         var done = 0
         while done < buffer.count {
           let count = Darwin.pwrite(
@@ -1406,12 +1554,16 @@ final class RangedArtifactDownloader: NSObject, ArtifactDownloading, URLSessionD
       }
     }
 
+    var hasProgress: Bool {
+      lock.withLock { hasWrittenBytes || receivedBytes > 0 }
+    }
+
     func received(_ count: UInt64) {
-      guard let onBytes else {
-        return
-      }
       let report: UInt64? = lock.withLock {
         receivedBytes += count
+        guard onBytes != nil else {
+          return nil
+        }
         let now = Date()
         let due =
           receivedBytes == sizeBytes
@@ -1423,7 +1575,7 @@ final class RangedArtifactDownloader: NSObject, ArtifactDownloading, URLSessionD
         lastReportedAt = now
         return receivedBytes
       }
-      guard let report else {
+      guard let report, let onBytes else {
         return
       }
       // Connections report from different queues; deliver in order so a
