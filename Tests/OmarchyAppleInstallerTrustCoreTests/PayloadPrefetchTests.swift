@@ -110,6 +110,97 @@
       XCTAssertTrue(reason.hasPrefix("The download was interrupted:"), reason)
     }
 
+    func testExhaustedInnerRetriesFailImmediatelyWithoutOuterBackoff() async throws {
+      let attempts = RecordingBox<Int>()
+      let controller = flakyController(delays: [.seconds(30), .seconds(30)])
+      let startedAt = ContinuousClock.now
+      await controller.start(requiredBytes: 100) {
+        attempts.append(1)
+        throw RetryExhaustedError(underlying: URLError(.notConnectedToInternet))
+      }
+      do {
+        try await controller.waitUntilVerified()
+        XCTFail("Expected immediate failure when inner downloader already exhausted retries")
+      } catch let error as URLError {
+        XCTAssertEqual(error.code, .notConnectedToInternet)
+      } catch let error as PayloadPrefetchError {
+        guard case .failed(let reason) = error else {
+          return XCTFail("Expected failed or URLError, got \(error)")
+        }
+        XCTAssertTrue(reason.hasPrefix("The download was interrupted:"), reason)
+      } catch {
+        XCTFail("Expected unwrapped URLError or PayloadPrefetchError.failed, got \(error)")
+      }
+      XCTAssertLessThan(ContinuousClock.now - startedAt, .seconds(5))
+      XCTAssertEqual(attempts.values.count, 1)
+      let state = await controller.currentState()
+      guard case .failed(let reason) = state else {
+        return XCTFail("Expected failed, got \(state)")
+      }
+      XCTAssertTrue(reason.hasPrefix("The download was interrupted:"), reason)
+
+      // A waiter arriving after `.failed` gets PayloadPrefetchError.failed with
+      // the unwrapped reason rather than RetryExhaustedError.
+      do {
+        try await controller.waitUntilVerified()
+        XCTFail("Expected failed state error")
+      } catch PayloadPrefetchError.failed(let waiterReason) {
+        XCTAssertEqual(waiterReason, reason)
+      } catch {
+        XCTFail("Expected PayloadPrefetchError.failed, got \(error)")
+      }
+    }
+
+    func testOrchestratorDrainsProgressBeforeRetryingOnTightVolume() async throws {
+      let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+      try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+      defer { try? FileManager.default.removeItem(at: root) }
+      let data = Data(repeating: 0x42, count: 100)
+      let artifact = try pinnedPayload(data)
+      let canonical = root.appendingPathComponent(artifact.fileName)
+      let required = VerifiedArtifactStager.requiredFreeBytes(forPayloadSize: 100)
+      let remainingAfterHalf = VerifiedArtifactStager.requiredFreeBytes(
+        forPayloadSize: 100, alreadyOnDisk: 50)
+      let freeSpace = MutableFreeSpace(bytes: required)
+      let attempts = RecordingBox<Int>()
+      let orchestrator = PayloadPrefetchOrchestrator(
+        makeKeepAwake: { MockKeepAwake() },
+        makeFreeSpace: { _ in freeSpace },
+        matchesPinned: { VerifiedArtifactStager().matches($0, at: $1) },
+        requiredFreeBytes: { VerifiedArtifactStager.requiredFreeBytes(forPayloadSize: $0) },
+        stage: { candidate, directory, progress in
+          attempts.append(1)
+          if attempts.values.count == 1 {
+            // Simulate a 50-byte verified part retained on disk, emitted right
+            // before a transient drop on a volume with just enough room once
+            // those 50 bytes are credited.
+            let retained = directory.appendingPathComponent("part00.verified")
+            try Data(repeating: 0x42, count: 50).write(to: retained)
+            progress?(
+              ArtifactStagingProgress(
+                role: candidate.role,
+                fileName: candidate.fileName,
+                phase: .downloading,
+                bytesCompleted: 50,
+                totalBytes: 100
+              ))
+            freeSpace.bytes = remainingAfterHalf
+            throw URLError(.networkConnectionLost)
+          }
+          let file = directory.appendingPathComponent(candidate.fileName)
+          try data.write(to: file)
+          return StagedInstallerArtifact(
+            artifact: candidate, fileURL: file, reusedExistingFile: false)
+        }
+      )
+      orchestrator.begin(
+        payload: StagedInstallerArtifact(
+          artifact: artifact, fileURL: canonical, reusedExistingFile: false))
+      try await orchestrator.waitUntilVerified { _ in }
+      XCTAssertEqual(attempts.values.count, 2)
+      XCTAssertEqual(orchestrator.currentState(), .verified)
+    }
+
     func testCancelBeforeStartPreventsDownload() async throws {
       let workStarted = RecordingBox<Int>()
       let workController = PayloadPrefetchController(
@@ -591,17 +682,13 @@
       let attempts = RecordingBox<Int>()
       let box = ControllerBox()
       let release = DispatchSemaphore(value: 0)
+      defer { release.signal() }
       let controller = PayloadPrefetchController(
         freeSpace: freeSpace,
         keepAwake: MockKeepAwake(),
         retryDelays: [.zero],
         sleep: { _ in
-          await withCheckedContinuation { continuation in
-            DispatchQueue.global().async {
-              release.wait()
-              continuation.resume()
-            }
-          }
+          _ = await waitForSemaphore(release, timeoutSeconds: 5)
         }
       )
       box.controller = controller

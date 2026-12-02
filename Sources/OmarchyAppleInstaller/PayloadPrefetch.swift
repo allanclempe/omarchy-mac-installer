@@ -23,6 +23,12 @@
     case failed(String)
   }
 
+  /// Marks a transient download failure whose inner downloader already spent
+  /// its retry budget, so outer prefetch retries do not multiply the wait.
+  struct RetryExhaustedError: Error, Sendable {
+    let underlying: any Error
+  }
+
   /// Sorts prefetch errors into ones a later attempt can get past and says,
   /// in one sentence, what went wrong. The sentence is what the failed strip
   /// shows, so a report names the real check instead of a generic message.
@@ -42,9 +48,27 @@
       .badServerResponse,
     ]
 
+    private static let offlineURLErrors: Set<URLError.Code> = [
+      .notConnectedToInternet,
+      .dataNotAllowed,
+      .internationalRoamingOff,
+    ]
+
+    /// Immediate no-connectivity errors where retrying an empty partial file
+    /// inside a ranged downloader adds latency without preserving bytes.
+    static func isOffline(_ error: any Error) -> Bool {
+      guard let urlError = error as? URLError else {
+        return false
+      }
+      return offlineURLErrors.contains(urlError.code)
+    }
+
     /// Network faults and server-side hiccups. Size and digest mismatches,
     /// space, and staging conflicts are not retried.
     public static func isTransient(_ error: any Error) -> Bool {
+      if error is RetryExhaustedError {
+        return false
+      }
       if let urlError = error as? URLError {
         return transientURLErrors.contains(urlError.code)
       }
@@ -56,6 +80,8 @@
 
     public static func reason(for error: any Error) -> String {
       switch error {
+      case let exhausted as RetryExhaustedError:
+        return reason(for: exhausted.underlying)
       case PayloadPrefetchError.failed(let message):
         return message
       case PayloadPrefetchError.insufficientSpace(let required, let available):
@@ -335,6 +361,11 @@
             completed = current
             total = knownTotal
           }
+          if let exhausted = error as? RetryExhaustedError {
+            setState(.failed(PayloadPrefetchFailure.reason(for: exhausted.underlying)))
+            failWaiters(exhausted.underlying)
+            return
+          }
           if PayloadPrefetchFailure.isTransient(error) {
             if completed > furthestFailure {
               transientFailures = 0
@@ -408,14 +439,16 @@
   public final class IOPMInstallerKeepAwake: InstallerKeepAwakeHolding, @unchecked Sendable {
     private let lock = NSLock()
     private var assertionID = IOPMAssertionID(0)
-    private var held = false
+    private var holdCount = 0
+    private var hasAssertion = false
 
     public init() {}
 
     public func acquire() {
       lock.lock()
       defer { lock.unlock() }
-      guard !held else { return }
+      holdCount += 1
+      guard !hasAssertion else { return }
       var identifier = IOPMAssertionID(0)
       let created = IOPMAssertionCreateWithName(
         kIOPMAssertionTypeNoIdleSleep as CFString,
@@ -425,15 +458,17 @@
       )
       guard created == kIOReturnSuccess else { return }
       assertionID = identifier
-      held = true
+      hasAssertion = true
     }
 
     public func release() {
       lock.lock()
       defer { lock.unlock() }
-      guard held else { return }
+      guard holdCount > 0 else { return }
+      holdCount -= 1
+      guard holdCount == 0, hasAssertion else { return }
       IOPMAssertionRelease(assertionID)
-      held = false
+      hasAssertion = false
       assertionID = IOPMAssertionID(0)
     }
   }
@@ -476,7 +511,9 @@
         requiredFreeBytes: { VerifiedArtifactStager.requiredFreeBytes(forPayloadSize: $0) },
         requiresNetwork: { VerifiedArtifactStager().requiresNetwork(for: $0) },
         stage: { artifact, directory, progress in
-          try await InstallerAssetPreparer().stagePayload(
+          try await InstallerAssetPreparer(
+            stager: VerifiedArtifactStager(hasOuterRetryController: true)
+          ).stagePayload(
             artifact, in: directory, progress: progress)
         }
       )
@@ -602,8 +639,9 @@
 
         let required = self.requiredFreeBytes(artifact.expectedSizeBytes)
         await controller.start(requiredBytes: required) {
-          let staged = try await self.stage(artifact, work) { event in
-            Task {
+          let (eventStream, eventContinuation) = AsyncStream<ArtifactStagingProgress>.makeStream()
+          let forwarder = Task {
+            for await event in eventStream {
               await controller.reportDownload(
                 completed: event.bytesCompleted,
                 total: event.totalBytes
@@ -613,6 +651,18 @@
               }
             }
           }
+          let staged: StagedInstallerArtifact
+          do {
+            staged = try await self.stage(artifact, work) { event in
+              eventContinuation.yield(event)
+            }
+          } catch {
+            eventContinuation.finish()
+            await forwarder.value
+            throw error
+          }
+          eventContinuation.finish()
+          await forwarder.value
           try Task.checkCancellation()
           try self.lock.withLock {
             guard self.generation == generation else { throw CancellationError() }
