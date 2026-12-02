@@ -768,14 +768,22 @@ def _neo_peripheral_collectors(installer):
 @contextlib.contextmanager
 def _installed_macos_wifi(installer):
     """Collect BCM4388 rev C2 Wi-Fi, from the installed macOS when Recovery
-    lacks this Mac's board (omarchy_wifi)."""
+    lacks this Mac's board (omarchy_wifi).
+
+    The MacBook Neo's MediaTek MT7932 radio is collected by _collect_neo_radios
+    instead; its ADT wlan node still carries a wlan-pcie,bcm4387 compatible
+    beside module-instance izuba. Keep omarchy_wifi's Recovery collection (and
+    its dangling-alias handling) active on j700ap without probing or requiring
+    a Broadcom board.
+    """
     upstream = getattr(asahi_firmware, "wifi", None)
     if upstream is None or not hasattr(stub, "WiFiFWCollection"):
         yield None
         return
     device = getattr(getattr(installer, "sysinfo", None), "device_class", "")
     machine = device[:-2] if device.endswith("ap") else device
-    with omarchy_wifi.collectors(stub, upstream, machine) as radios:
+    kwargs = {"read_board": lambda: None} if device == "j700ap" else {}
+    with omarchy_wifi.collectors(stub, upstream, machine, **kwargs) as radios:
         yield radios
 
 
