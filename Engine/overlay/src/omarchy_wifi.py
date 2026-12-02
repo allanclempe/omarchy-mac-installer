@@ -54,10 +54,15 @@ UPSTREAM_SKIPPED = "C-4388__s-C2"
 SKIPPED_CHIP = "4388c2"
 
 # The ADT's wlan PCIe function is compatible with wlan-pcie,bcm<chip> and
-# wlan-pcie,bcm on every Broadcom Mac.
+# wlan-pcie,bcm on every Broadcom Mac, though a non-Broadcom radio such as the
+# MacBook Neo's MediaTek MT7932 (0x14c3:0x7932) can inherit the same ADT
+# template. When enumerated PCI wlan nodes carry vendor information, at least
+# one must identify Broadcom (0x14e4).
 BROADCOM_WLAN = "wlan-pcie,bcm"
+BROADCOM_PCI_VENDOR = 0x14E4
 
 _BOARD = re.compile(r"[a-z][a-z0-9]{0,31}")
+_PCI_COMPATIBLE = re.compile(rb"pci([0-9a-f]{1,4}),[0-9a-f]+")
 
 
 class WiFiError(Exception):
@@ -143,12 +148,41 @@ def broadcom(value):
     return any(entry.startswith(BROADCOM_WLAN.encode()) for entry in value.split(b"\0"))
 
 
+def pci_broadcom(node):
+    """Whether an IODeviceTree wlan node identifies a Broadcom PCI radio
+    (True), another PCI vendor's radio (False), or has no PCI vendor
+    information (None)."""
+    vendor = node.get("vendor-id")
+    vid = None
+    if isinstance(vendor, bytes) and len(vendor) in (2, 4):
+        vid = int.from_bytes(vendor, "little")
+    elif isinstance(vendor, int) and not isinstance(vendor, bool):
+        vid = vendor
+    if vid is not None and 0 < vid < 0xFFFF:
+        return vid == BROADCOM_PCI_VENDOR
+    compatible = node.get("compatible")
+    if isinstance(compatible, str):
+        compatible = compatible.encode()
+    if isinstance(compatible, bytes):
+        vendors = set()
+        for entry in compatible.split(b"\0"):
+            match = _PCI_COMPATIBLE.match(entry.lower())
+            if match:
+                parsed = int(match.group(1), 16)
+                if 0 < parsed < 0xFFFF:
+                    vendors.add(parsed)
+        if vendors:
+            return BROADCOM_PCI_VENDOR in vendors
+    return None
+
+
 def board(run=subprocess.run):
     """This Mac's Broadcom Wi-Fi board: the ADT wlan node's module-instance
     (the name Linux gets as brcm,board-type) when the ADT also has a Broadcom
-    wlan function. None when the ADT has no Broadcom wlan board, as on the
-    MacBook Neo, or its name is unusable. WiFiError when the device tree
-    cannot be read: that is not a Mac without a Broadcom board."""
+    wlan function and any enumerated PCI wlan radio is Broadcom. None when the
+    ADT has no Broadcom wlan board, as on the MacBook Neo, or its name is
+    unusable. WiFiError when the device tree cannot be read: that is not a Mac
+    without a Broadcom board."""
     try:
         output = run(
             ["/usr/sbin/ioreg", "-a", "-r", "-p", "IODeviceTree", "-n", "wlan", "-d", "1"],
@@ -159,6 +193,9 @@ def board(run=subprocess.run):
     except (OSError, subprocess.CalledProcessError, plistlib.InvalidFileException, ValueError) as error:
         raise WiFiError(f"cannot read the device tree's wlan node: {error}") from error
     nodes = [node for node in (found if isinstance(found, list) else [found]) if isinstance(node, dict)]
+    pci_vendors = [vendor for vendor in (pci_broadcom(node) for node in nodes) if vendor is not None]
+    if pci_vendors and not any(pci_vendors):
+        return None
     if not any(broadcom(node.get("compatible")) for node in nodes):
         return None
     for node in nodes:

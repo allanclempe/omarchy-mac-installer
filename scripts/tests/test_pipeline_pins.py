@@ -19,6 +19,7 @@ import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 WORKFLOW = ROOT / ".github" / "workflows" / "mac-pipeline-pins.yml"
@@ -41,8 +42,17 @@ ARCHIVE = LOCK["validation_artifact"]
 COMMIT = "b" * 40
 DMG_SHA = "c" * 64
 LOCKED_DIGEST = f"sha256:{ARCHIVE['sha256']}"
-HELD_DIGEST = pins.LANE_HOLDS["rc"]["digest"]
+HELD_DIGEST = "sha256:" + "f" * 64
 OTHER_DIGEST = "sha256:" + "e" * 64
+SYNTHETIC_RC_HOLD = {
+    "rc": {
+        "digest": HELD_DIGEST,
+        "engine": "v0.9.2-omarchy.20261022.31425f17fb9b",
+        "owner": NAMES["INSTALLER_GITHUB_RELEASE_LOGIN"],
+        "since": "2026-11-20",
+        "reason": "Recorded synthetic hold for test",
+    },
+}
 
 try:
     OPENSSL = catalog.find_openssl()
@@ -282,37 +292,102 @@ class PublishedChannels(unittest.TestCase):
             with self.subTest(document), self.assertRaises(pins.Refusal):
                 self.check(lambda channel: envelope)
 
-    def test_the_rc_hold_passes_with_a_notice(self):
+    def test_a_recorded_hold_passes_with_a_notice(self):
         live = lambda channel: self.envelope(HELD_DIGEST) if channel == "rc" else self.live_locked(channel)
-        with redirect_stderr(io.StringIO()) as err:
+        with mock.patch.dict(pins.LANE_HOLDS, SYNTHETIC_RC_HOLD, clear=True), redirect_stderr(io.StringIO()) as err:
             self.check(live)
         self.assertIn("catalog-rc is on the recorded hold", err.getvalue())
         self.assertIn(HELD_DIGEST, err.getvalue())
         self.assertIn(catalog.identity()["INSTALLER_GITHUB_RELEASE_LOGIN"], err.getvalue())
 
-    def test_rc_refuses_a_digest_that_is_neither_lock_nor_hold(self):
+    def test_a_held_lane_refuses_a_digest_that_is_neither_lock_nor_hold(self):
         live = lambda channel: self.envelope(OTHER_DIGEST) if channel == "rc" else self.live_locked(channel)
-        with self.assertRaisesRegex(pins.Refusal, "catalog-rc pins engine digest.*nor its recorded hold"):
-            self.check(live)
+        with mock.patch.dict(pins.LANE_HOLDS, SYNTHETIC_RC_HOLD, clear=True):
+            with self.assertRaisesRegex(pins.Refusal, "catalog-rc pins engine digest.*nor its recorded hold"):
+                self.check(live)
 
-    def test_stable_refuses_the_rc_hold_digest(self):
+    def test_another_lane_refuses_a_different_lanes_hold_digest(self):
         live = lambda channel: self.envelope(HELD_DIGEST) if channel == "stable" else self.live_locked(channel)
-        with self.assertRaisesRegex(pins.Refusal, "catalog-stable pins engine digest"):
-            self.check(live)
+        with mock.patch.dict(pins.LANE_HOLDS, SYNTHETIC_RC_HOLD, clear=True):
+            with self.assertRaisesRegex(pins.Refusal, "catalog-stable pins engine digest"):
+                self.check(live)
 
-    def test_the_rc_hold_matches_the_lane_holds_table(self):
-        rows = [line for line in (ROOT / "docs" / "catalog-release.md").read_text().splitlines()
-                if line.startswith("| rc |")]
-        self.assertEqual(len(rows), 1, "docs/catalog-release.md must record exactly one rc hold")
-        hold = pins.LANE_HOLDS["rc"]
-        for value in (hold["engine"], hold["digest"], hold["owner"], hold["since"], hold["reason"]):
-            self.assertIn(value, rows[0])
+    def test_rc_refuses_unheld_off_lock_digest(self):
+        retired = "sha256:5fea6b561e6fb82260f573bae099c70ba2e9998df56d38cf285987432320d4b5"
+        for digest in (OTHER_DIGEST, retired):
+            with self.subTest(digest=digest):
+                live = lambda channel, d=digest: self.envelope(d) if channel == "rc" else self.live_locked(channel)
+                with self.assertRaisesRegex(pins.Refusal, "catalog-rc pins engine digest"):
+                    self.check(live)
 
     def test_an_engine_bump_never_reads_the_published_channels(self):
         def live(channel):
             raise AssertionError("the published catalogs are not an engine pin's business")
         pins.check(config(), pins.engine_pin(engine_release(), COMMIT, LOCK),
                    live=live, trust_root=key_material()[1])
+
+
+class LaneHolds(unittest.TestCase):
+    def test_lane_holds_match_the_lane_holds_table(self):
+        doc = (ROOT / "docs" / "catalog-release.md").read_text()
+        section = doc.split("\n## Lane holds\n", 1)[1].split("\n## ", 1)[0]
+        lines = []
+        fence = None
+        for line in section.splitlines():
+            stripped = line.lstrip()
+            fence_match = re.match(r"^(`{3,}|~{3,})", stripped)
+            if fence_match:
+                marker = fence_match.group(1)
+                if fence is None:
+                    fence = (marker[0], len(marker))
+                    continue
+                if marker[0] == fence[0] and len(marker) >= fence[1] and not stripped[len(marker):].strip():
+                    fence = None
+                    continue
+            if fence is None:
+                lines.append(line)
+
+        def split_row(raw: str) -> list[str]:
+            text = raw.strip()
+            if text.startswith("|"):
+                text = text[1:]
+            if text.endswith("|"):
+                text = text[:-1]
+            return [cell.strip() for cell in text.split("|")]
+
+        header_idx = next((i for i, line in enumerate(lines)
+                           if "|" in line and split_row(line)[:2] == ["Lane", "Engine kept"]), None)
+        self.assertIsNotNone(header_idx, "docs/catalog-release.md must keep the Lane holds table")
+        header_cells = split_row(lines[header_idx])
+        self.assertEqual(len(header_cells), 7, f"unexpected Lane holds header shape: {lines[header_idx]}")
+        self.assertLess(header_idx + 1, len(lines), "Lane holds table is missing its separator row")
+        sep_cells = split_row(lines[header_idx + 1])
+        self.assertEqual(len(sep_cells), len(header_cells),
+                         f"Lane holds separator column count must match header: {lines[header_idx + 1]}")
+        for cell in sep_cells:
+            self.assertRegex(cell, r"^:?-{3,}:?$")
+
+        rows: dict[str, list[str]] = {}
+        for line in lines[header_idx + 2:]:
+            if not line.strip() or "|" not in line:
+                break
+            cells = split_row(line)
+            self.assertEqual(len(cells), len(header_cells), f"unexpected Lane holds row shape: {line}")
+            channel = cells[0].strip("`").strip()
+            self.assertIn(channel, catalog.RELEASE_CHANNELS, f"unexpected lane in Lane holds table: {channel}")
+            self.assertNotIn(channel, rows, f"duplicate {channel} hold row in docs/catalog-release.md")
+            rows[channel] = cells
+
+        self.assertEqual(set(rows), set(pins.LANE_HOLDS),
+                         "docs/catalog-release.md Lane holds table must match scripts/pipeline_pins.py LANE_HOLDS")
+        for channel, hold in pins.LANE_HOLDS.items():
+            cells = rows[channel]
+            kept = cells[1].split("(", 1)[0]
+            self.assertIn(hold["engine"], kept)
+            self.assertIn(hold["digest"], kept)
+            self.assertEqual(cells[3], hold["owner"])
+            self.assertEqual(cells[4], hold["since"])
+            self.assertEqual(cells[5], hold["reason"])
 
 
 class Main(unittest.TestCase):

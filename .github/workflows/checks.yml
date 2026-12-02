@@ -202,8 +202,8 @@ jobs:
           mkdir -p "$RUNNER_TEMP/image-builder-ci"
           TMPDIR="$RUNNER_TEMP" bash image-builder/test/all 2>&1 | tee "$RUNNER_TEMP/image-builder-ci/source-tests.log"
       # The runner has no pacman, so the builder's pacman resolution checks
-      # (repository order, boot transaction, each lane's Apple tools) run in
-      # Arch Linux, where a skip fails the job.
+      # (repository order, boot transaction) run in Arch Linux, where a skip
+      # fails the job.
       - name: Run the builder's pacman resolution checks in Arch Linux
         run: |
           docker run --rm -v "$PWD:/src" -w /src -e IMAGE_BUILDER_REQUIRE_PACMAN=1 \

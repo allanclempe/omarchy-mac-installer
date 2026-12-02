@@ -147,6 +147,7 @@
         host: request.host, catalogPayload: request.catalogPayload,
         catalogSignature: request.catalogSignature, trustRoot: request.trustRoot,
         validationTime: now.addingTimeInterval(365 * 86400),
+        expectedChannel: nil,
         stagingDirectory: directory
       )
       do {
@@ -209,6 +210,123 @@
       // channel update can never be read half-applied.
       XCTAssertEqual(releaseDownloadCount, 1)
       XCTAssertEqual(artifactDownloadCount, 3)
+    }
+
+    func testWithdrawnModelPersistsHigherSequenceAndBlocksReplay() async throws {
+      let privateKey = Curve25519.Signing.PrivateKey()
+      let publicKey = privateKey.publicKey.rawRepresentation
+      let trustRoot = try AppOwnedTrustRoot(
+        rawRepresentation: publicKey,
+        expectedFingerprint: digest(publicKey)
+      )
+      let engine = Data("engine".utf8)
+      let metadata = Data("metadata".utf8)
+      let payload = Data("payload".utf8)
+      let issued = ISO8601DateFormatter().string(from: now.addingTimeInterval(-3_600))
+      let expires = ISO8601DateFormatter().string(from: now.addingTimeInterval(86_400))
+      let delivery = """
+        "asahiInstallerTag":"v0.9.0","asahiInstallerRevision":"\(String(repeating: "a", count: 40))","asahiInstallerDataRevision":"\(String(repeating: "b", count: 40))","downstreamRevision":"\(String(repeating: "c", count: 40))","engineVersion":"v0.9.0-omarchy.2","engineDigest":"\(digest(engine))","metadataDigest":"\(digest(metadata))","payloadDigest":"\(digest(payload))","evidenceRevision":"evidence-1","engineArtifact":{"sourceURL":"https://downloads.example.com/engine.tar.gz","fileName":"engine.tar.gz","sizeBytes":\(engine.count)},"metadataArtifact":{"sourceURL":"https://downloads.example.com/installer-data.json","fileName":"installer-data.json","sizeBytes":\(metadata.count)},"payloadArtifact":{"sourceURL":"https://downloads.example.com/omarchy.img.zst","fileName":"omarchy.img.zst","sizeBytes":\(payload.count)}
+        """
+      let offering = Data(
+        """
+        {"schemaVersion":2,"sequence":10,"channel":"rc","issuedAt":"\(issued)","expiresAt":"\(expires)","models":[{"deviceIdentifier":"apple,j314s","status":"enabled",\(delivery)},{"deviceIdentifier":"apple,j614s","status":"enabled",\(delivery)}]}
+        """.utf8
+      )
+      let withdrawing = Data(
+        """
+        {"schemaVersion":2,"sequence":11,"channel":"rc","issuedAt":"\(issued)","expiresAt":"\(expires)","models":[{"deviceIdentifier":"apple,j314s","status":"disabled",\(delivery)},{"deviceIdentifier":"apple,j614s","status":"enabled",\(delivery)}]}
+        """.utf8
+      )
+      let offeringSig = try privateKey.signature(for: offering)
+      let withdrawingSig = try privateKey.signature(for: withdrawing)
+      let downloader = CatalogFixtureDownloader(artifacts: [
+        URL(string: "https://downloads.example.com/engine.tar.gz")!: engine,
+        URL(string: "https://downloads.example.com/installer-data.json")!: metadata,
+        URL(string: "https://downloads.example.com/omarchy.img.zst")!: payload,
+      ])
+      let preparer = InstallerAssetPreparer(
+        stager: VerifiedArtifactStager(downloader: downloader)
+      )
+      let host = self.host(
+        deviceIdentifier: "apple,j314s",
+        eligibility: .requiresSignedCatalog
+      )
+      let directory = temporaryDirectory()
+      defer { try? FileManager.default.removeItem(at: directory) }
+      let state = directory.appendingPathComponent("state", isDirectory: true)
+      try FileManager.default.createDirectory(
+        at: state,
+        withIntermediateDirectories: true,
+        attributes: [.posixPermissions: 0o700]
+      )
+      let staging = directory.appendingPathComponent("staging", isDirectory: true)
+      let store = AcceptedCatalogIdentityStore(directory: state, channel: .rc)
+
+      let admitted = try await preparer.prepare(
+        InstallerAssetPreparationRequest(
+          host: host,
+          catalogPayload: offering,
+          catalogSignature: offeringSig,
+          trustRoot: trustRoot,
+          validationTime: now,
+          expectedChannel: "rc",
+          previouslyAcceptedCatalog: try store.load(),
+          stagingDirectory: staging
+        ),
+        includePayload: false,
+        onCatalogValidated: { try store.store($0) }
+      )
+      XCTAssertEqual(admitted.catalogIdentity.sequence, 10)
+      XCTAssertEqual(try store.load()?.sequence, 10)
+
+      await assertAssetPreparationThrows(
+        try await preparer.prepare(
+          InstallerAssetPreparationRequest(
+            host: host,
+            catalogPayload: withdrawing,
+            catalogSignature: withdrawingSig,
+            trustRoot: trustRoot,
+            validationTime: now,
+            expectedChannel: "rc",
+            previouslyAcceptedCatalog: try store.load(),
+            stagingDirectory: staging
+          ),
+          includePayload: false,
+          onCatalogValidated: { try store.store($0) }
+        )
+      ) { error in
+        XCTAssertEqual(
+          error as? InstallerAssetPreparationError,
+          .notInCatalog(
+            deviceIdentifier: "apple,j314s",
+            modelIdentifier: "MacBookPro18,3",
+            supportedDeviceIdentifiers: ["apple,j614s"]
+          )
+        )
+      }
+      XCTAssertEqual(try store.load()?.sequence, 11)
+
+      await assertAssetPreparationThrows(
+        try await preparer.prepare(
+          InstallerAssetPreparationRequest(
+            host: host,
+            catalogPayload: offering,
+            catalogSignature: offeringSig,
+            trustRoot: trustRoot,
+            validationTime: now,
+            expectedChannel: "rc",
+            previouslyAcceptedCatalog: try store.load(),
+            stagingDirectory: staging
+          ),
+          includePayload: false,
+          onCatalogValidated: { try store.store($0) }
+        )
+      ) { error in
+        XCTAssertEqual(
+          error as? SupportCatalogSequenceError,
+          .rollback(stored: 11, candidate: 10)
+        )
+      }
     }
 
     func testAnOutdatedInstallerIsRefusedBeforeAnythingIsDownloaded()
@@ -747,6 +865,7 @@
         catalogSignature: catalogSignature,
         trustRoot: trustRoot,
         validationTime: validationTime,
+        expectedChannel: nil,
         stagingDirectory: stagingDirectory
       )
     }

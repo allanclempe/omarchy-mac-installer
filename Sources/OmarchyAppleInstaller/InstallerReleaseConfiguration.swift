@@ -450,14 +450,22 @@
   struct URLSessionReleaseDocumentDownloader:
     ReleaseDocumentDownloading, Sendable
   {
+    static func makeRequest(for url: URL) -> URLRequest {
+      var request = URLRequest(url: url)
+      request.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+      request.timeoutInterval = 30
+      request.allowsCellularAccess = true
+      request.allowsExpensiveNetworkAccess = true
+      request.allowsConstrainedNetworkAccess = true
+      return request
+    }
+
     func download(
       from url: URL,
       maximumBytes: Int,
       role: String
     ) async throws -> Data {
-      var request = URLRequest(url: url)
-      request.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
-      request.timeoutInterval = 30
+      let request = Self.makeRequest(for: url)
       let (bytes, response) = try await URLSession.shared.bytes(for: request)
       guard let response = response as? HTTPURLResponse,
         (200...299).contains(response.statusCode)

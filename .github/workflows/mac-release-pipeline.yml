@@ -8,7 +8,8 @@ name: Mac release pipeline
 #   plan        refuses any run off main (the image builds only from main, so
 #               a dry run elsewhere would skip every job and pass) or for a
 #               pull request, and names the lane: rc or stable for a release
-#               tag (with its Mac revision, default 1), else edge
+#               tag (with its Mac revision, default 1), else edge; a
+#               builder-ref is a full sha, for an rc or stable run only
 #   build       mac-image.yml: builds and attests the image for the lane (no
 #               secrets)
 #   acceptance  mac-acceptance.yml: the VM harness's fresh-install scenarios
@@ -81,14 +82,18 @@ on:
         description: Build a final tag (v4.5.0) from the rc channel for catalog-rc, before rc is promoted to stable
         type: boolean
         default: false
+      builder-ref:
+        description: An rc or stable respin's main commit (full sha) whose image-builder builds the image (mac-image.yml); empty for this run's
+        type: string
+        default: ''
 
 permissions: {}
 
-# One pipeline at a time. A newer queued run replaces an older queued one,
-# which loses nothing: each build takes the edge channel as it is when it
-# starts.
+# One pipeline per lane at a time. A newer queued run on the same lane replaces
+# an older queued one on that lane, while edge, rc and stable never block or
+# cancel one another (including while one lane waits for catalog approval).
 concurrency:
-  group: mac-release-pipeline
+  group: mac-release-pipeline-${{ inputs.release-tag != '' && (inputs.final-tag-on-rc && 'rc' || (contains(inputs.release-tag, '-rc') && 'rc' || 'stable')) || 'edge' }}
   cancel-in-progress: false
 
 defaults:
@@ -114,6 +119,7 @@ jobs:
           RELEASE_TAG: ${{ inputs.release-tag }}
           MAC_REVISION: ${{ inputs.mac-revision }}
           FINAL_TAG_ON_RC: ${{ inputs.final-tag-on-rc }}
+          BUILDER_REF: ${{ inputs.builder-ref }}
         run: |
           set -euo pipefail
           if [[ $EVENT == pull_request || $EVENT == pull_request_target ]]; then
@@ -153,6 +159,15 @@ jobs:
             echo "::error::a Mac revision needs a release tag"
             exit 1
           fi
+          # mac-image.yml checks builder-ref is on main; these fail before its macOS job.
+          if [[ -n $BUILDER_REF && ! $BUILDER_REF =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::builder-ref must be a full commit sha, not $BUILDER_REF"
+            exit 1
+          fi
+          if [[ -n $BUILDER_REF && $lane == edge ]]; then
+            echo "::error::builder-ref builds an rc or stable respin only; an edge image builds with main's builder"
+            exit 1
+          fi
           {
             echo "lane=$lane"
             echo "release-tag=$RELEASE_TAG"
@@ -172,6 +187,7 @@ jobs:
       lane: ${{ needs.plan.outputs.lane }}
       release-tag: ${{ needs.plan.outputs.release-tag }}
       mac-revision: ${{ needs.plan.outputs.mac-revision }}
+      builder-ref: ${{ inputs.builder-ref }}
 
   acceptance:
     name: Acceptance
@@ -189,7 +205,7 @@ jobs:
 
   catalog-inputs:
     name: Catalog inputs
-    needs: acceptance
+    needs: [plan, acceptance]
     if: needs.acceptance.outputs.result == 'pass'
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -206,6 +222,7 @@ jobs:
         id: read
         env:
           DRY_RUN: ${{ inputs.dry-run }}
+          LANE: ${{ needs.plan.outputs.lane }}
         run: |
           set -euo pipefail
           config=${PIPELINE_CONFIG:-.github/mac-release-pipeline.json}
@@ -220,7 +237,7 @@ jobs:
           # The engine is the one Engine/source-lock.json pins; the config adds
           # only its downstreamRevision. The catalog's own checks run on both
           # blocks, so a malformed one stops here too.
-          engine=$(python3 -I - "$config" <<'PY'
+          engine=$(python3 -I - "$config" "$LANE" <<'PY'
           import importlib.util, json, sys
           spec = importlib.util.spec_from_file_location("catalog_release", "scripts/catalog_release.py")
           release = importlib.util.module_from_spec(spec)
@@ -230,6 +247,8 @@ jobs:
               engine = release.pipeline_engine(config["engine"])
               if config["installer"] is not None:
                   release.check_installer(config["installer"], engine)
+                  # A Mac this lane offers needs its app floor before the upload, not at signing.
+                  release.check_app_floor(config["installer"], sys.argv[2])
           except (release.Refusal, KeyError, TypeError) as error:
               sys.exit(f"::error::{sys.argv[1]}: {error}")
           print(json.dumps(engine, separators=(",", ":")))

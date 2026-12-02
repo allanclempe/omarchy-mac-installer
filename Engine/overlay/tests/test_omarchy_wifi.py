@@ -205,6 +205,34 @@ class BoardTests(unittest.TestCase):
         self.assertEqual(wifi.board(self.ioreg(nodes)), "guam")
         nodes = [self.M1_FUNCTION, {"name": b"wlan\0"}, {"module-instance": b"shikoku\0"}]
         self.assertEqual(wifi.board(self.ioreg(nodes)), "shikoku")
+        broadcom_pci = {
+            "name": b"wlan\0",
+            "vendor-id": b"\xe4\x14\x00\x00",
+            "subsystem-vendor-id": b"\x6b\x10\x00\x00",
+            "compatible": b"pci106b,4433\0pci14e4,4433\0pciclass,028000\0wlan-pcie,bcm4387\0wlan-pcie,bcm\0",
+        }
+        broadcom_compat_only = {
+            "name": b"wlan\0",
+            "compatible": b"pci106b,4433\0pci14e4,4433\0pciclass,028000\0wlan-pcie,bcm4387\0wlan-pcie,bcm\0",
+        }
+        broadcom_vendor_with_subsys_only = {
+            "name": b"wlan\0",
+            "vendor-id": b"\xe4\x14\x00\x00",
+            "compatible": b"pci106b,4433\0pciclass,028000\0wlan-pcie,bcm4387\0wlan-pcie,bcm\0",
+        }
+        unrelated_pci = {
+            "name": b"wlan\0",
+            "vendor-id": b"\x86\x80\x00\x00",
+            "compatible": b"pci8086,2725\0pciclass,028000\0",
+        }
+        mriya = {"name": b"wlan\0", "module-instance": b"mriya\0"}
+        for case in (
+            [mriya, self.M4_FUNCTION, broadcom_pci],
+            [mriya, self.M4_FUNCTION, broadcom_compat_only],
+            [mriya, self.M4_FUNCTION, broadcom_vendor_with_subsys_only],
+            [mriya, self.M4_FUNCTION, broadcom_pci, unrelated_pci],
+        ):
+            self.assertEqual(wifi.board(self.ioreg(case)), "mriya")
 
     def test_no_board_without_a_broadcom_wlan_function(self):
         # A wlan node with a board name but no Broadcom function is not a
@@ -214,6 +242,27 @@ class BoardTests(unittest.TestCase):
         self.assertIsNone(wifi.board(self.ioreg([{"module-instance": b"guam\0"}, other])))
         self.assertFalse(wifi.broadcom(b"wlan-pcie,bc\0"))
         self.assertTrue(wifi.broadcom("wlan-pcie,bcm4388"))
+
+    def test_no_board_when_pci_radio_is_not_broadcom(self):
+        # MacBook Neo's ADT keeps wlan-pcie,bcm4387 / wlan-pcie,bcm beside
+        # module-instance izuba, while the PCI radio is MediaTek (0x14c3:0x7932).
+        izuba = {"name": b"wlan\0", "module-instance": b"izuba\0"}
+        mediatek_vendor = {
+            "name": b"wlan\0",
+            "vendor-id": b"\xc3\x14\x00\x00",
+            "compatible": b"wlan-pcie,bcm4387\0wlan-pcie,bcm\0",
+        }
+        mediatek_compat = {
+            "name": b"wlan\0",
+            "compatible": b"pci106b,7932\0pci14c3,7932\0pciclass,028000\0wlan-pcie,bcm4387\0wlan-pcie,bcm\0",
+        }
+        self.assertIsNone(wifi.board(self.ioreg([izuba, self.M4_FUNCTION, mediatek_vendor])))
+        self.assertIsNone(wifi.board(self.ioreg([izuba, self.M4_FUNCTION, mediatek_compat])))
+        self.assertFalse(wifi.pci_broadcom({"vendor-id": 0x14C3}))
+        self.assertTrue(wifi.pci_broadcom({"vendor-id": 0x14E4}))
+        self.assertIsNone(wifi.pci_broadcom({"vendor-id": b"\xff\xff\x00\x00"}))
+        self.assertIsNone(wifi.pci_broadcom({"vendor-id": b"\x00\x00\x00\x00"}))
+        self.assertIsNone(wifi.pci_broadcom({"compatible": b"pciclass,028000\0wlan-pcie,bcm\0"}))
 
     def test_no_board_without_a_usable_name(self):
         self.assertIsNone(wifi.board(self.ioreg([])))
@@ -346,7 +395,7 @@ class FakeCollection:
 class CollectorTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
-        self.work = Path(self.tmp.name)
+        self.work = Path(self.tmp.name).resolve()
         share = self.work / "recovery/usr/share/firmware"
         recovery_25g83(share / "wifi")
         # An M1-to-M3 board, which Recovery carries outside the C2 directory.
@@ -534,18 +583,22 @@ class CollectorTests(unittest.TestCase):
         self.assertEqual(self.after, ["-C", "../../usr/sbin"])
 
     def test_no_broadcom_board_keeps_recovery_without_the_system_tree(self):
-        # The MacBook Neo's ADT has no Broadcom wlan board: read_board gives
-        # None and the installed system is not consulted.
+        # The MacBook Neo's MT7932 radios are collected on their own:
+        # read_board gives None, Recovery's dangling aliases are still skipped,
+        # and the installed system is not consulted.
+        os.symlink("missing.trx", self.work / "recovery/usr/share/firmware/wifi/C-4387__s-C3/dangling.trx")
+
         def no_system(path):
             raise AssertionError("no Broadcom board, no system tree")
 
         with mock.patch.object(wifi, "system_tree", no_system):
             with wifi.collectors(self.stub, UPSTREAM, "j700", read_board=lambda: None) as radios:
-                self.stub_collects()
+                files = self.stub_collects()
                 radios.require()
         self.assertIsNone(radios.system)
         self.assertIsNone(radios.board)
         self.assertEqual(radios.sources, [radios.wifi])
+        self.assertIn("brcm/brcmfmac4387c3-pcie.apple,kanaha.bin", files)
 
     def test_a_failed_board_lookup_is_refused(self):
         # A lookup failure must not pass for a Mac without a Broadcom board:
