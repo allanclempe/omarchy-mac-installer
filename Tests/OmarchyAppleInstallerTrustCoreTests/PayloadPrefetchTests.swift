@@ -5,38 +5,39 @@
   @testable import OmarchyAppleInstallerTrustCore
 
   final class PayloadPrefetchTests: XCTestCase {
-    func testBundledPayloadIgnoresUnavailableAndMeteredNetwork() async throws {
-      let network = MockNetworkPath(
-        InstallerNetworkPathSnapshot(isSatisfied: false, isExpensive: true, isConstrained: true))
+    func testBundledPayloadVerifiesWithoutDownloading() async throws {
+      let states = RecordingBox<PayloadPrefetchState>()
       let downloader = MockPrefetchDownloader(delayNanoseconds: 100_000_000)
       let controller = PayloadPrefetchController(
-        network: network, freeSpace: MockFreeSpace(bytes: 8_000_000_000),
-        keepAwake: MockKeepAwake(), requiresNetwork: false)
+        freeSpace: MockFreeSpace(bytes: 8_000_000_000),
+        keepAwake: MockKeepAwake(),
+        requiresNetwork: false,
+        onState: { states.append($0) }
+      )
       await controller.start(requiredBytes: 100, downloader: downloader)
-      network.publish(
-        InstallerNetworkPathSnapshot(isSatisfied: true, isExpensive: true, isConstrained: true))
       try await controller.waitUntilVerified()
       let state = await controller.currentState()
       XCTAssertEqual(state, .verified)
       XCTAssertEqual(downloader.starts, 1)
+      XCTAssertTrue(states.values.contains(.verifying))
+      XCTAssertFalse(
+        states.values.contains {
+          if case .downloading = $0 { return true }
+          return false
+        })
     }
 
-    func testFinishedNetworkMonitorDoesNotVerifyUnfinishedWork() async throws {
-      let controller = PayloadPrefetchController(
-        network: FinishedNetworkPath(),
-        freeSpace: MockFreeSpace(bytes: 100),
-        keepAwake: MockKeepAwake()
-      )
-      await controller.start(requiredBytes: 1) {
-        try await Task.sleep(for: .milliseconds(30))
-        throw ArtifactStageError.sizeMismatch(expected: 10, actual: 5)
-      }
-      do {
-        try await controller.waitUntilVerified()
-        XCTFail("A finished network monitor is not a verified download")
-      } catch {
-        XCTAssertEqual(error as? ArtifactStageError, .sizeMismatch(expected: 10, actual: 5))
-      }
+    func testDownloaderConfigurationAllowsAnyNetworkType() {
+      let configuration = URLSessionConfiguration.installerEphemeral()
+      XCTAssertTrue(configuration.allowsCellularAccess)
+      XCTAssertTrue(configuration.allowsExpensiveNetworkAccess)
+      XCTAssertTrue(configuration.allowsConstrainedNetworkAccess)
+
+      let request = URLSessionReleaseDocumentDownloader.makeRequest(
+        for: URL(string: "https://example.com/catalog.json")!)
+      XCTAssertTrue(request.allowsCellularAccess)
+      XCTAssertTrue(request.allowsExpensiveNetworkAccess)
+      XCTAssertTrue(request.allowsConstrainedNetworkAccess)
     }
 
     func testSamePayloadInANewReleaseGetsItsOwnCanonicalFile() async throws {
@@ -45,7 +46,6 @@
       let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
       defer { try? FileManager.default.removeItem(at: root) }
       let orchestrator = PayloadPrefetchOrchestrator(
-        makeNetwork: { MockNetworkPath(Self.unmetered) },
         makeKeepAwake: { MockKeepAwake() },
         makeFreeSpace: { _ in MockFreeSpace(bytes: 8_000_000_000) },
         matchesPinned: { VerifiedArtifactStager().matches($0, at: $1) },
@@ -68,14 +68,10 @@
       }
     }
 
-    func testDownloadsThenVerifiesOnUnmeteredPath() async throws {
-      let network = MockNetworkPath(
-        InstallerNetworkPathSnapshot(isSatisfied: true, isExpensive: false, isConstrained: false)
-      )
+    func testDownloadsThenVerifies() async throws {
       let keepAwake = MockKeepAwake()
       let downloader = MockPrefetchDownloader()
       let controller = PayloadPrefetchController(
-        network: network,
         freeSpace: MockFreeSpace(bytes: 8_000_000_000),
         keepAwake: keepAwake
       )
@@ -88,60 +84,269 @@
       XCTAssertEqual(keepAwake.released, 1)
     }
 
-    func testWaitsForUnmeteredNetworkThenResumes() async throws {
-      let network = MockNetworkPath(
-        InstallerNetworkPathSnapshot(isSatisfied: true, isExpensive: true, isConstrained: false)
-      )
-      let controller = PayloadPrefetchController(
-        network: network,
-        freeSpace: MockFreeSpace(bytes: 8_000_000_000),
-        keepAwake: MockKeepAwake()
-      )
-      let downloader = MockPrefetchDownloader(delayNanoseconds: 200_000_000)
-      await controller.start(requiredBytes: 100, downloader: downloader)
-      try await Task.sleep(for: .milliseconds(50))
-      var state = await controller.currentState()
-      XCTAssertEqual(state, .waitingForUnmeteredNetwork)
-      XCTAssertEqual(downloader.starts, 0)
-      network.publish(
-        InstallerNetworkPathSnapshot(isSatisfied: true, isExpensive: false, isConstrained: false)
-      )
-      try await controller.waitUntilVerified()
-      state = await controller.currentState()
-      XCTAssertEqual(state, .verified)
-    }
-
-    func testPausesWhenThePathBecomesExpensive() async throws {
-      let network = MockNetworkPath(
-        InstallerNetworkPathSnapshot(isSatisfied: true, isExpensive: false, isConstrained: false)
-      )
-      let downloader = MockPrefetchDownloader(delayNanoseconds: 800_000_000)
-      let controller = PayloadPrefetchController(
-        network: network,
-        freeSpace: MockFreeSpace(bytes: 8_000_000_000),
-        keepAwake: MockKeepAwake()
-      )
-      await controller.start(requiredBytes: 100, downloader: downloader)
-      try await Task.sleep(for: .milliseconds(40))
-      network.publish(
-        InstallerNetworkPathSnapshot(isSatisfied: true, isExpensive: true, isConstrained: false)
-      )
-      try await Task.sleep(for: .milliseconds(80))
-      let state = await controller.currentState()
-      guard case .paused = state else {
-        return XCTFail("Expected paused, got \(state)")
+    func testOfflineFailureRetriesThenFailsWithReason() async throws {
+      let attempts = RecordingBox<Int>()
+      let controller = flakyController(delays: [.zero, .zero])
+      await controller.start(requiredBytes: 100) {
+        attempts.append(1)
+        throw URLError(.notConnectedToInternet)
       }
-      await controller.cancel()
+      do {
+        try await controller.waitUntilVerified()
+        XCTFail("Expected offline error after retries exhaust")
+      } catch let error as URLError {
+        XCTAssertEqual(error.code, .notConnectedToInternet)
+      } catch let error as PayloadPrefetchError {
+        guard case .failed(let reason) = error else {
+          return XCTFail("Expected failed or URLError, got \(error)")
+        }
+        XCTAssertTrue(reason.hasPrefix("The download was interrupted:"), reason)
+      }
+      XCTAssertEqual(attempts.values.count, 3)
+      let state = await controller.currentState()
+      guard case .failed(let reason) = state else {
+        return XCTFail("Expected failed, got \(state)")
+      }
+      XCTAssertTrue(reason.hasPrefix("The download was interrupted:"), reason)
     }
 
-    private static let unmetered = InstallerNetworkPathSnapshot(
-      isSatisfied: true, isExpensive: false, isConstrained: false)
+    func testExhaustedInnerRetriesFailImmediatelyWithoutOuterBackoff() async throws {
+      let attempts = RecordingBox<Int>()
+      let controller = flakyController(delays: [.seconds(30), .seconds(30)])
+      let startedAt = ContinuousClock.now
+      await controller.start(requiredBytes: 100) {
+        attempts.append(1)
+        throw RetryExhaustedError(underlying: URLError(.notConnectedToInternet))
+      }
+      do {
+        try await controller.waitUntilVerified()
+        XCTFail("Expected immediate failure when inner downloader already exhausted retries")
+      } catch let error as URLError {
+        XCTAssertEqual(error.code, .notConnectedToInternet)
+      } catch let error as PayloadPrefetchError {
+        guard case .failed(let reason) = error else {
+          return XCTFail("Expected failed or URLError, got \(error)")
+        }
+        XCTAssertTrue(reason.hasPrefix("The download was interrupted:"), reason)
+      } catch {
+        XCTFail("Expected unwrapped URLError or PayloadPrefetchError.failed, got \(error)")
+      }
+      XCTAssertLessThan(ContinuousClock.now - startedAt, .seconds(5))
+      XCTAssertEqual(attempts.values.count, 1)
+      let state = await controller.currentState()
+      guard case .failed(let reason) = state else {
+        return XCTFail("Expected failed, got \(state)")
+      }
+      XCTAssertTrue(reason.hasPrefix("The download was interrupted:"), reason)
+
+      // A waiter arriving after `.failed` gets PayloadPrefetchError.failed with
+      // the unwrapped reason rather than RetryExhaustedError.
+      do {
+        try await controller.waitUntilVerified()
+        XCTFail("Expected failed state error")
+      } catch PayloadPrefetchError.failed(let waiterReason) {
+        XCTAssertEqual(waiterReason, reason)
+      } catch {
+        XCTFail("Expected PayloadPrefetchError.failed, got \(error)")
+      }
+    }
+
+    func testOrchestratorDrainsProgressBeforeRetryingOnTightVolume() async throws {
+      let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+      try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+      defer { try? FileManager.default.removeItem(at: root) }
+      let data = Data(repeating: 0x42, count: 100)
+      let artifact = try pinnedPayload(data)
+      let canonical = root.appendingPathComponent(artifact.fileName)
+      let required = VerifiedArtifactStager.requiredFreeBytes(forPayloadSize: 100)
+      let remainingAfterHalf = VerifiedArtifactStager.requiredFreeBytes(
+        forPayloadSize: 100, alreadyOnDisk: 50)
+      let freeSpace = MutableFreeSpace(bytes: required)
+      let attempts = RecordingBox<Int>()
+      let orchestrator = PayloadPrefetchOrchestrator(
+        makeKeepAwake: { MockKeepAwake() },
+        makeFreeSpace: { _ in freeSpace },
+        matchesPinned: { VerifiedArtifactStager().matches($0, at: $1) },
+        requiredFreeBytes: { VerifiedArtifactStager.requiredFreeBytes(forPayloadSize: $0) },
+        stage: { candidate, directory, progress in
+          attempts.append(1)
+          if attempts.values.count == 1 {
+            // Simulate a 50-byte verified part retained on disk, emitted right
+            // before a transient drop on a volume with just enough room once
+            // those 50 bytes are credited.
+            let retained = directory.appendingPathComponent("part00.verified")
+            try Data(repeating: 0x42, count: 50).write(to: retained)
+            progress?(
+              ArtifactStagingProgress(
+                role: candidate.role,
+                fileName: candidate.fileName,
+                phase: .downloading,
+                bytesCompleted: 50,
+                totalBytes: 100
+              ))
+            freeSpace.bytes = remainingAfterHalf
+            throw URLError(.networkConnectionLost)
+          }
+          let file = directory.appendingPathComponent(candidate.fileName)
+          try data.write(to: file)
+          return StagedInstallerArtifact(
+            artifact: candidate, fileURL: file, reusedExistingFile: false)
+        }
+      )
+      orchestrator.begin(
+        payload: StagedInstallerArtifact(
+          artifact: artifact, fileURL: canonical, reusedExistingFile: false))
+      try await orchestrator.waitUntilVerified { _ in }
+      XCTAssertEqual(attempts.values.count, 2)
+      XCTAssertEqual(orchestrator.currentState(), .verified)
+    }
+
+    func testCancelBeforeStartPreventsDownload() async throws {
+      let workStarted = RecordingBox<Int>()
+      let workController = PayloadPrefetchController(
+        freeSpace: MockFreeSpace(bytes: 8_000_000_000),
+        keepAwake: MockKeepAwake()
+      )
+      await workController.cancel()
+      await workController.start(requiredBytes: 100) {
+        workStarted.append(1)
+      }
+      do {
+        try await workController.waitUntilVerified()
+        XCTFail("Expected cancellation")
+      } catch let error as PayloadPrefetchError {
+        XCTAssertEqual(error, .cancelled)
+      }
+      XCTAssertEqual(workStarted.values.count, 0)
+      let workState = await workController.currentState()
+      XCTAssertEqual(workState, .cancelled)
+
+      let downloader = MockPrefetchDownloader()
+      let downloaderController = PayloadPrefetchController(
+        freeSpace: MockFreeSpace(bytes: 8_000_000_000),
+        keepAwake: MockKeepAwake()
+      )
+      await downloaderController.cancel()
+      await downloaderController.start(requiredBytes: 100, downloader: downloader)
+      do {
+        try await downloaderController.waitUntilVerified()
+        XCTFail("Expected cancellation")
+      } catch let error as PayloadPrefetchError {
+        XCTAssertEqual(error, .cancelled)
+      }
+      XCTAssertEqual(downloader.starts, 0)
+      let downloaderState = await downloaderController.currentState()
+      XCTAssertEqual(downloaderState, .cancelled)
+    }
+
+    func testRestartingControllerDoesNotClobberNewRun() async throws {
+      let firstEntered = DispatchSemaphore(value: 0)
+      let secondEntered = DispatchSemaphore(value: 0)
+      let firstReleased = DispatchSemaphore(value: 0)
+      let releaseSecond = DispatchSemaphore(value: 0)
+      defer { releaseSecond.signal() }
+      let states = RecordingBox<PayloadPrefetchState>()
+      let timeouts = RecordingBox<String>()
+      let keepAwake = MockKeepAwake(onRelease: { firstReleased.signal() })
+      let controller = PayloadPrefetchController(
+        freeSpace: MockFreeSpace(bytes: 8_000_000_000),
+        keepAwake: keepAwake,
+        onState: { states.append($0) }
+      )
+      await controller.start(
+        requiredBytes: 100,
+        downloader: GatedPrefetchDownloader(
+          onStart: { firstEntered.signal() },
+          onTimeout: { timeouts.append($0) },
+          waitBeforeLateProgress: secondEntered,
+          emitProgressAfterCancel: true,
+          returnNormallyAfterCancel: true
+        )
+      )
+      let enteredFirst = await waitForSemaphore(firstEntered, timeoutSeconds: 5)
+      guard enteredFirst else {
+        await controller.cancel()
+        return XCTFail("First run did not enter download before timeout")
+      }
+
+      await controller.start(
+        requiredBytes: 100,
+        downloader: GatedPrefetchDownloader(
+          onStart: { secondEntered.signal() },
+          onTimeout: { timeouts.append($0) },
+          waitForRelease: releaseSecond
+        )
+      )
+      // First run only releases keepAwake after its stale progress and
+      // reportVerifying callbacks have both executed on the actor.
+      let releasedFirst = await waitForSemaphore(firstReleased, timeoutSeconds: 5)
+      guard releasedFirst else {
+        await controller.cancel()
+        return XCTFail("Superseded run did not unwind before timeout")
+      }
+      guard timeouts.values.isEmpty else {
+        await controller.cancel()
+        return XCTFail("Unexpected fixture timeouts: \(timeouts.values)")
+      }
+
+      let duringSecond = await controller.currentState()
+      XCTAssertEqual(duringSecond, .downloading(completed: 0, total: 100))
+      releaseSecond.signal()
+      do {
+        try await waitUntilVerified(controller, timeout: .seconds(5))
+      } catch {
+        await controller.cancel()
+        throw error
+      }
+      XCTAssertEqual(timeouts.values, [])
+      let state = await controller.currentState()
+      XCTAssertEqual(state, .verified)
+      XCTAssertFalse(states.values.contains(.cancelled))
+      XCTAssertFalse(states.values.contains(.downloading(completed: 99, total: 100)))
+    }
+
+    func testWaitUntilVerifiedTimeoutCancelsStuckController() async throws {
+      let controller = PayloadPrefetchController(
+        freeSpace: MockFreeSpace(bytes: 8_000_000_000),
+        keepAwake: MockKeepAwake()
+      )
+      do {
+        try await waitUntilVerified(controller, timeout: .milliseconds(20))
+        XCTFail("Expected timeout error")
+      } catch let error as PayloadPrefetchError {
+        XCTAssertEqual(error, .failed("Timed out waiting for verification"))
+      }
+      let state = await controller.currentState()
+      XCTAssertEqual(state, .cancelled)
+    }
+
+    private func waitUntilVerified(
+      _ controller: PayloadPrefetchController,
+      timeout: Duration
+    ) async throws {
+      try await withThrowingTaskGroup(of: Void.self) { group in
+        group.addTask {
+          try await controller.waitUntilVerified()
+        }
+        group.addTask {
+          try await Task.sleep(for: timeout)
+          throw PayloadPrefetchError.failed("Timed out waiting for verification")
+        }
+        do {
+          try await group.next()
+          group.cancelAll()
+        } catch {
+          await controller.cancel()
+          group.cancelAll()
+          throw error
+        }
+      }
+    }
 
     private func flakyController(
       delays: [Duration] = [.zero, .zero]
     ) -> PayloadPrefetchController {
       PayloadPrefetchController(
-        network: MockNetworkPath(Self.unmetered),
         freeSpace: MockFreeSpace(bytes: 8_000_000_000),
         keepAwake: MockKeepAwake(),
         retryDelays: delays,
@@ -222,7 +427,6 @@
     func testCancellingDuringTheBackoffStopsTheDownload() async throws {
       let attempts = RecordingBox<Int>()
       let controller = PayloadPrefetchController(
-        network: MockNetworkPath(Self.unmetered),
         freeSpace: MockFreeSpace(bytes: 8_000_000_000),
         keepAwake: MockKeepAwake(),
         retryDelays: [.seconds(30)]
@@ -253,7 +457,6 @@
       let freeSpace = MutableFreeSpace(bytes: 100)
       let box = ControllerBox()
       let controller = PayloadPrefetchController(
-        network: MockNetworkPath(Self.unmetered),
         freeSpace: freeSpace,
         keepAwake: MockKeepAwake(),
         retryDelays: [.zero],
@@ -287,7 +490,6 @@
       let canonical = root.appendingPathComponent(artifact.fileName)
       let attempts = RecordingBox<URL>()
       let orchestrator = PayloadPrefetchOrchestrator(
-        makeNetwork: { MockNetworkPath(Self.unmetered) },
         makeKeepAwake: { MockKeepAwake() },
         makeFreeSpace: { _ in MockFreeSpace(bytes: 8_000_000_000) },
         matchesPinned: { VerifiedArtifactStager().matches($0, at: $1) },
@@ -342,7 +544,6 @@
         _ stage: @escaping PayloadPrefetchOrchestrator.StageHandler
       ) -> PayloadPrefetchOrchestrator {
         PayloadPrefetchOrchestrator(
-          makeNetwork: { MockNetworkPath(Self.unmetered) },
           makeKeepAwake: { MockKeepAwake() },
           makeFreeSpace: { _ in MockFreeSpace(bytes: 8_000_000_000) },
           matchesPinned: { _, _ in false },
@@ -384,7 +585,6 @@
       defer { try? FileManager.default.removeItem(at: root) }
       let directories = RecordingBox<URL>()
       let orchestrator = PayloadPrefetchOrchestrator(
-        makeNetwork: { MockNetworkPath(Self.unmetered) },
         makeKeepAwake: { MockKeepAwake() },
         makeFreeSpace: { _ in MockFreeSpace(bytes: 8_000_000_000) },
         matchesPinned: { _, _ in false },
@@ -459,9 +659,6 @@
 
     func testFailsWhenTheVolumeIsTooSmall() async throws {
       let controller = PayloadPrefetchController(
-        network: MockNetworkPath(
-          InstallerNetworkPathSnapshot(isSatisfied: true, isExpensive: false, isConstrained: false)
-        ),
         freeSpace: MockFreeSpace(bytes: 10),
         keepAwake: MockKeepAwake()
       )
@@ -481,49 +678,55 @@
     }
 
     func testResumeRequiresRemainingBytesPlusAssemblyHeadroom() async throws {
-      let network = MockNetworkPath(
-        InstallerNetworkPathSnapshot(isSatisfied: true, isExpensive: false, isConstrained: false)
-      )
       let freeSpace = MutableFreeSpace(bytes: 8_000_000_000)
-      let downloader = MockPrefetchDownloader(delayNanoseconds: 800_000_000)
+      let attempts = RecordingBox<Int>()
+      let box = ControllerBox()
+      let release = DispatchSemaphore(value: 0)
+      defer { release.signal() }
       let controller = PayloadPrefetchController(
-        network: network,
         freeSpace: freeSpace,
-        keepAwake: MockKeepAwake()
+        keepAwake: MockKeepAwake(),
+        retryDelays: [.zero],
+        sleep: { _ in
+          _ = await waitForSemaphore(release, timeoutSeconds: 5)
+        }
       )
+      box.controller = controller
       let payloadSize: UInt64 = 100
       let required = VerifiedArtifactStager.requiredFreeBytes(forPayloadSize: payloadSize)
-      await controller.start(requiredBytes: required, downloader: downloader)
-      try await Task.sleep(for: .milliseconds(40))
-      network.publish(
-        InstallerNetworkPathSnapshot(isSatisfied: true, isExpensive: true, isConstrained: false)
-      )
-      try await Task.sleep(for: .milliseconds(80))
-      let paused = await controller.currentState()
+      await controller.start(requiredBytes: required) {
+        attempts.append(1)
+        if attempts.values.count == 1 {
+          await box.controller?.reportDownload(completed: 50, total: payloadSize)
+          throw URLError(.networkConnectionLost)
+        }
+      }
+      var paused: PayloadPrefetchState = .idle
+      for _ in 0..<200 {
+        paused = await controller.currentState()
+        if case .paused = paused { break }
+        try await Task.sleep(for: .milliseconds(10))
+      }
       guard case .paused(let completed, _) = paused else {
+        release.signal()
         return XCTFail("Expected paused, got \(paused)")
       }
-      XCTAssertGreaterThan(completed, 0)
+      XCTAssertEqual(completed, 50)
       let remaining = VerifiedArtifactStager.requiredFreeBytes(
         forPayloadSize: payloadSize,
         alreadyOnDisk: completed
       )
       XCTAssertLessThan(remaining, required)
       freeSpace.bytes = remaining
-      network.publish(
-        InstallerNetworkPathSnapshot(isSatisfied: true, isExpensive: false, isConstrained: false)
-      )
+      release.signal()
       try await controller.waitUntilVerified()
       let state = await controller.currentState()
       XCTAssertEqual(state, .verified)
+      XCTAssertEqual(attempts.values.count, 2)
     }
 
     func testCancelStopsWaiters() async throws {
-      let network = MockNetworkPath(
-        InstallerNetworkPathSnapshot(isSatisfied: true, isExpensive: false, isConstrained: false)
-      )
       let controller = PayloadPrefetchController(
-        network: network,
         freeSpace: MockFreeSpace(bytes: 8_000_000_000),
         keepAwake: MockKeepAwake()
       )
@@ -556,11 +759,6 @@
       let required = RecordingBox<UInt64>()
       let states = RecordingBox<PayloadPrefetchState>()
       let orchestrator = PayloadPrefetchOrchestrator(
-        makeNetwork: {
-          MockNetworkPath(
-            InstallerNetworkPathSnapshot(
-              isSatisfied: true, isExpensive: false, isConstrained: false))
-        },
         makeKeepAwake: { MockKeepAwake() },
         makeFreeSpace: { _ in MockFreeSpace(bytes: 8_000_000_000) },
         matchesPinned: { _, _ in false },
@@ -613,11 +811,6 @@
       let hashed = RecordingBox<Int>()
       let states = RecordingBox<PayloadPrefetchState>()
       let orchestrator = PayloadPrefetchOrchestrator(
-        makeNetwork: {
-          MockNetworkPath(
-            InstallerNetworkPathSnapshot(
-              isSatisfied: true, isExpensive: false, isConstrained: false))
-        },
         makeKeepAwake: { MockKeepAwake() },
         makeFreeSpace: { _ in MockFreeSpace(bytes: 8_000_000_000) },
         matchesPinned: { candidate, url in
@@ -649,11 +842,6 @@
       defer { try? FileManager.default.removeItem(at: root) }
       let stagedNames = RecordingBox<String>()
       let orchestrator = PayloadPrefetchOrchestrator(
-        makeNetwork: {
-          MockNetworkPath(
-            InstallerNetworkPathSnapshot(
-              isSatisfied: true, isExpensive: false, isConstrained: false))
-        },
         makeKeepAwake: { MockKeepAwake() },
         makeFreeSpace: { _ in MockFreeSpace(bytes: 8_000_000_000) },
         matchesPinned: { _, _ in false },
@@ -687,8 +875,6 @@
 
     func testLateProgressCannotReopenAFinishedDownload() async throws {
       let controller = PayloadPrefetchController(
-        network: MockNetworkPath(
-          InstallerNetworkPathSnapshot(isSatisfied: true, isExpensive: false, isConstrained: false)),
         freeSpace: MockFreeSpace(bytes: 8_000_000_000),
         keepAwake: MockKeepAwake()
       )
@@ -710,11 +896,6 @@
       try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
       defer { try? FileManager.default.removeItem(at: root) }
       let orchestrator = PayloadPrefetchOrchestrator(
-        makeNetwork: {
-          MockNetworkPath(
-            InstallerNetworkPathSnapshot(
-              isSatisfied: true, isExpensive: false, isConstrained: false))
-        },
         makeKeepAwake: { MockKeepAwake() },
         makeFreeSpace: { _ in MockFreeSpace(bytes: 8_000_000_000) },
         matchesPinned: { _, _ in false },
@@ -755,11 +936,6 @@
       let entered = DispatchSemaphore(value: 0)
       let release = DispatchSemaphore(value: 0)
       let orchestrator = PayloadPrefetchOrchestrator(
-        makeNetwork: {
-          MockNetworkPath(
-            InstallerNetworkPathSnapshot(
-              isSatisfied: true, isExpensive: false, isConstrained: false))
-        },
         makeKeepAwake: { MockKeepAwake() },
         makeFreeSpace: { _ in MockFreeSpace(bytes: 8_000_000_000) },
         matchesPinned: { _, _ in
@@ -815,55 +991,6 @@
     }
   }
 
-  private final class MockNetworkPath: InstallerNetworkPathObserving, @unchecked Sendable {
-    private let lock = NSLock()
-    private var snapshot: InstallerNetworkPathSnapshot
-    private var continuations: [UUID: AsyncStream<InstallerNetworkPathSnapshot>.Continuation] = [:]
-
-    init(_ snapshot: InstallerNetworkPathSnapshot) {
-      self.snapshot = snapshot
-    }
-
-    func current() -> InstallerNetworkPathSnapshot {
-      lock.withLock { snapshot }
-    }
-
-    func updates() -> AsyncStream<InstallerNetworkPathSnapshot> {
-      AsyncStream { continuation in
-        let id = UUID()
-        lock.lock()
-        continuations[id] = continuation
-        let snapshot = snapshot
-        lock.unlock()
-        continuation.yield(snapshot)
-        continuation.onTermination = { [weak self] _ in
-          self?.lock.lock()
-          self?.continuations[id] = nil
-          self?.lock.unlock()
-        }
-      }
-    }
-
-    func publish(_ snapshot: InstallerNetworkPathSnapshot) {
-      lock.lock()
-      self.snapshot = snapshot
-      let pending = Array(continuations.values)
-      lock.unlock()
-      for continuation in pending {
-        continuation.yield(snapshot)
-      }
-    }
-  }
-
-  private struct FinishedNetworkPath: InstallerNetworkPathObserving {
-    func current() -> InstallerNetworkPathSnapshot {
-      InstallerNetworkPathSnapshot(isSatisfied: true, isExpensive: false, isConstrained: false)
-    }
-    func updates() -> AsyncStream<InstallerNetworkPathSnapshot> {
-      AsyncStream { $0.finish() }
-    }
-  }
-
   private struct MockFreeSpace: InstallerFreeSpaceChecking, Sendable {
     let bytes: UInt64
     func availableBytes() throws -> UInt64 { bytes }
@@ -889,11 +1016,96 @@
     var controller: PayloadPrefetchController?
   }
 
+  private func waitForSemaphore(
+    _ semaphore: DispatchSemaphore,
+    timeoutSeconds: Int
+  ) async -> Bool {
+    await withCheckedContinuation { continuation in
+      DispatchQueue.global().async {
+        let result = semaphore.wait(timeout: .now() + .seconds(timeoutSeconds))
+        continuation.resume(returning: result == .success)
+      }
+    }
+  }
+
   private final class MockKeepAwake: InstallerKeepAwakeHolding, @unchecked Sendable {
-    private(set) var acquired = 0
-    private(set) var released = 0
-    func acquire() { acquired += 1 }
-    func release() { released += 1 }
+    private let lock = NSLock()
+    private let onRelease: (@Sendable () -> Void)?
+    private var acquiredCount = 0
+    private var releasedCount = 0
+
+    init(onRelease: (@Sendable () -> Void)? = nil) {
+      self.onRelease = onRelease
+    }
+
+    var acquired: Int { lock.withLock { acquiredCount } }
+    var released: Int { lock.withLock { releasedCount } }
+
+    func acquire() {
+      lock.withLock { acquiredCount += 1 }
+    }
+
+    func release() {
+      lock.withLock { releasedCount += 1 }
+      onRelease?()
+    }
+  }
+
+  private final class GatedPrefetchDownloader: PayloadPrefetchDownloading, @unchecked Sendable {
+    private let onStart: (@Sendable () -> Void)?
+    private let onTimeout: (@Sendable (String) -> Void)?
+    private let waitForRelease: DispatchSemaphore?
+    private let waitBeforeLateProgress: DispatchSemaphore?
+    private let emitProgressAfterCancel: Bool
+    private let returnNormallyAfterCancel: Bool
+
+    init(
+      onStart: (@Sendable () -> Void)? = nil,
+      onTimeout: (@Sendable (String) -> Void)? = nil,
+      waitForRelease: DispatchSemaphore? = nil,
+      waitBeforeLateProgress: DispatchSemaphore? = nil,
+      emitProgressAfterCancel: Bool = false,
+      returnNormallyAfterCancel: Bool = false
+    ) {
+      self.onStart = onStart
+      self.onTimeout = onTimeout
+      self.waitForRelease = waitForRelease
+      self.waitBeforeLateProgress = waitBeforeLateProgress
+      self.emitProgressAfterCancel = emitProgressAfterCancel
+      self.returnNormallyAfterCancel = returnNormallyAfterCancel
+    }
+
+    func download(
+      report: @escaping @Sendable (UInt64, UInt64) -> Void
+    ) async throws {
+      onStart?()
+      if let waitForRelease {
+        guard await waitForSemaphore(waitForRelease, timeoutSeconds: 5) else {
+          onTimeout?("waitForRelease")
+          throw PayloadPrefetchError.failed("Timed out waiting to release successor download")
+        }
+        try Task.checkCancellation()
+        report(100, 100)
+        return
+      }
+      do {
+        try await Task.sleep(for: .seconds(30))
+      } catch {
+        if let waitBeforeLateProgress {
+          guard await waitForSemaphore(waitBeforeLateProgress, timeoutSeconds: 5) else {
+            onTimeout?("waitBeforeLateProgress")
+            throw error
+          }
+        }
+        if emitProgressAfterCancel {
+          report(99, 100)
+        }
+        if returnNormallyAfterCancel {
+          return
+        }
+        throw error
+      }
+    }
   }
 
   private final class MockPrefetchDownloader: PayloadPrefetchDownloading, @unchecked Sendable {

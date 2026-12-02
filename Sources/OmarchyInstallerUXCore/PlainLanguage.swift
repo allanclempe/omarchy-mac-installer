@@ -100,7 +100,6 @@
       "Disk encryption is off, and that choice was saved."
     public static let encryptionChoiceUnconfirmed =
       "Encryption was recorded, but the installer could not confirm the disk was unmounted."
-    public static let prefetchWaitingForNetwork = "Waiting for Wi-Fi or Ethernet…"
     public static let prefetchPaused = "Download paused"
     public static let prefetchVerifying = "Verifying the download…"
     public static let prefetchFailed = "The download failed or didn’t pass verification."
@@ -110,8 +109,6 @@
       switch state {
       case .idle, .downloading:
         downloadingPackagesTitle
-      case .waitingForUnmeteredNetwork:
-        prefetchWaitingForNetwork
       case .paused:
         prefetchPaused
       case .verifying:
