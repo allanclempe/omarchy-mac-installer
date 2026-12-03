@@ -344,7 +344,8 @@ def check_payload(lane: str, package: Path, installer_data: Path, profile: str =
             require(size % 4096 == 0, f"{member} is not a multiple of 4 KiB")
         esp_bytes = sum(info.file_size for member, info in members.items() if member.startswith("esp/"))
         require(esp_bytes <= ESP_SIZE, f"the ESP tree is {esp_bytes} bytes, over its {ESP_SIZE}-byte partition")
-        # The engine's J700 Stage 1 must be fillable, and its Stage 2 the common bundle.
+        # The J700 raw pair, for older engines and for an image without the Mach-O Stage 1:
+        # its Stage 1 must be fillable, and its Stage 2 the common bundle.
         stage1 = archive.read("esp/aurora/stage1-j700.bin")
         magic = b"AURORA-S1-CFG01\0"
         require(stage1.endswith(b"STACKBOT") and stage1.count(magic) == 1,

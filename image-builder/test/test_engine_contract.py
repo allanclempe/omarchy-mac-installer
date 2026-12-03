@@ -110,13 +110,14 @@ def written_metadata(package: str, out: Path, recovery_digest: str = "") -> dict
     return json.loads(out.read_text())
 
 
-def engine_admits(metadata: Path, payload: Path, device_class: str = "j314sap", firmware: str | None = None) -> list:
+def engine_admits(metadata: Path, payload: Path, device_class: str = "j314sap", firmware: str | None = None,
+                  chip_id: int | None = None) -> list:
     """Runs the engine's preflight on METADATA and PAYLOAD with FIRMWARE as the
-    OS firmware upstream's choose_ipsw picks (default: the last offered);
-    returns the firmware it chose from."""
+    OS firmware upstream's choose_ipsw picks (default: the last offered), on a
+    Mac with CHIP_ID (default: unread); returns the firmware it chose from."""
     chosen = []
     installer = SimpleNamespace(
-        dutil=None, sysinfo=SimpleNamespace(device_class=device_class), osinfo=None,
+        dutil=None, sysinfo=SimpleNamespace(device_class=device_class, chip_id=chip_id), osinfo=None,
         choose_ipsw=lambda supported: chosen.append(supported)
         or SimpleNamespace(version=firmware or supported[-1]),
     )
@@ -231,6 +232,31 @@ class EngineContractTest(unittest.TestCase):
             check.check_payload("edge", payload, metadata, recovery_digest=digest)
         with self.assertRaisesRegex(omarchy_asahi.AsahiAdapterError, "Recovery"):
             engine_admits(metadata, payload, "j700ap")
+
+    def test_the_neo_boots_the_builders_macho_payload_as_an_m4_does(self):
+        # An image whose Stage 2 is aura carries aura's Mach-O Stage 1 and the confined Stage 2; the
+        # engine boots the Neo (A18 Pro) through them like an M4, and never through the raw pair the
+        # image still carries for older engines.
+        recovery = self.out / "recovery"
+        digest = fixtures.make_recovery_app(recovery)
+        metadata = self.out / "installer_data.json"
+        written_metadata(NAME, metadata, digest)
+        payload = self.out / NAME
+        macho = fixtures.load("macho_fixture", "../Engine/overlay/tests/macho_fixture.py")
+        fixtures.write_payload(payload, check.BOOT_UUID, check.ROOT_UUID, recovery_app=recovery, extra={
+            "esp/aurora/stage1.macho": macho.macho_stage1(fixtures.raw_stage1()),
+            "esp/m1n1/boot-ctxr.bin": b"m1n1" * 64,
+        })
+        check.check_payload("edge", payload, metadata, recovery_digest=digest)
+        with zipfile.ZipFile(payload) as archive:
+            members = [name for name in archive.namelist() if name.startswith("esp/")]
+        for device_class, chip_id in (("j700ap", 0x8140), ("j713ap", 0x8132)):
+            with self.subTest(device_class):
+                self.assertEqual(engine_admits(metadata, payload, device_class, "26.6.2", chip_id),
+                                 [["13.5", "14.8.3", "26.5.1", "26.6.2"]])
+                self.assertEqual(omarchy_asahi.confined_stage1(device_class, chip_id, members),
+                                 ("esp/aurora/stage1.macho", "esp/m1n1/boot-ctxr.bin"))
+        self.assertIsNone(omarchy_asahi.board_stage1("j700ap", "26.6.2", members))
 
     def test_missing_or_empty_j700_boot_payloads_are_rejected(self):
         metadata = self.out / "installer_data.json"

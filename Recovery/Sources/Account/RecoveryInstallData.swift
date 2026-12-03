@@ -129,8 +129,9 @@ public enum RecoveryInstallData {
 
   /// The Stage 1 payload an installation of this boot mode keeps
   /// (AuraBootMode.stage1Path; omarchy_recovery.py BOOT_MODES): the raw image
-  /// on M1 to M3 and the Neo, aura's Mach-O boot object on an execute-window
-  /// chip (M4 and later). An installation recorded before boot modes is raw.
+  /// on M1 to M3 and a Neo installed raw, aura's Mach-O boot object on an
+  /// execute-window chip (M4, A18 Pro and later). An installation recorded
+  /// before boot modes is raw.
   static func stage1Payload(_ config: Data) throws -> String {
     guard let object = try JSONSerialization.jsonObject(with: config) as? [String: Any] else {
       throw AccountSetupFailure("The Recovery data belongs to another installation.")

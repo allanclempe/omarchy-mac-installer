@@ -103,7 +103,8 @@ class Candidates:
         self.loader = self.summary.get("boot_loader", candidate_set.DEFAULT_BOOT_LOADER)
         require(candidate_set.valid_boot_loader(self.loader), "the set names an invalid boot loader")
         self.boot_owners = candidate_set.required_owners(self.loader)
-        # The raw Stage 1 the engine enrolls on a MacBook Neo.
+        # The raw Stage 1 a MacBook Neo enrolls from an image without the Mach-O
+        # Stage 1, or under an engine older than the one that boots it by chip.
         self.stage1 = candidate_set.STAGE1_PATHS[self.loader["stage1"]]
         require("hardware_profile" not in self.summary, "the set records a retired hardware profile")
         require(self.kind in ("candidate", "channel"), f"the set is of an unknown kind: {self.kind}")
@@ -338,7 +339,8 @@ def check_installed_payloads(root: Path, candidates: Candidates) -> str:
         installed = root / path
         require(installed.is_file() and not installed.is_symlink(), f"/{path} is missing")
         require(installed.read_bytes() == candidates.member(package, path), f"/{path} is not {package}'s from the set")
-    # The engine's J700 Stage 1 and Stage 2 (BOARD_STAGE1, BOARD_STAGE2).
+    # The J700 raw pair (the engine's PRE_MACHO_STAGE1 and PRE_MACHO_STAGE2, and
+    # what older engines enroll on every Neo).
     stage1 = root / "boot/efi/aurora/stage1-j700.bin"
     stage2 = root / "boot/efi/m1n1/boot-j700.bin"
     require(stage1.is_file() and not stage1.is_symlink()
