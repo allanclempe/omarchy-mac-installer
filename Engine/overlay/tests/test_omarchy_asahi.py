@@ -126,6 +126,8 @@ from omarchy_asahi import (  # noqa: E402
     AsahiStage1Adapter,
     OmarchyOSInstaller,
     MAX_CONFINED_STAGE2_BYTES,
+    ConfinedStage1,
+    board_stage1,
     confined_stage1,
     esp_board_layout,
     fill_aurora_stage1,
@@ -1284,16 +1286,70 @@ class AsahiStage1AdapterTests(unittest.TestCase):
                 self.assertEqual(Path(installer.ins.boot_obj_path).exists(), False)
                 self.assertEqual(self._esp_files(), ["EFI/BOOT/BOOTAA64.EFI", "m1n1/boot.bin"])
 
-    def test_the_neo_keeps_its_qualified_board_stage1_on_a_macho_payload(self):
+    # The MacBook Neo (A18 Pro, T8140) has an execute window: an image with the
+    # Mach-O Stage 1 boots it like an M4, the raw pair it also carries for older
+    # engines notwithstanding.
+
+    def test_the_neo_boots_the_macho_stage1_and_the_confined_stage2(self):
         self._neo_payload()
         self._m4_payload()
         self._native_recovery_metadata()
         installer, adapter, stage, target, evidence = self._install_m4("j700ap", 0x8140)
         boot_object = Path(installer.ins.boot_obj_path).read_bytes()
+        self.assertEqual(boot_object, fill_macho_stage1(
+            macho_stage1(j700_stage1()), "180190f8-0000-4000-8000-000000000000", "m1n1/boot-ctxr.bin"))
+        self.assertEqual(stage.call_args.kwargs["boot_mode"], "macho")
+        self.assertEqual(self._esp_files(), [
+            "EFI/BOOT/BOOTAA64.EFI", "aurora/stage1-j700.bin", "m1n1/boot-ctxr.bin", "m1n1/boot.bin"])
+        self.assertEqual((self.installed_esp / "m1n1/boot-ctxr.bin").read_bytes(), b"m1n1 ctxr")
+        self.assertEqual((self.installed_esp / "m1n1/boot.bin").read_bytes(), b"m1n1")
+
+        retry = self._retry_adapter(target, evidence)
+        retry.installer.sysinfo.device_class = "j700ap"
+        retry.installer.sysinfo.chip_id = 0x8140
+        with patch("omarchy_asahi.omarchy_recovery.validate_payload"):
+            retry.preflight(self.plan)
+        retry.validate_installed_checkpoint(self.plan, target, evidence)
+        (self.installed_esp / "m1n1/boot-j700.bin").write_bytes(b"m1n1 neo")
+        with self.assertRaisesRegex(AsahiAdapterError, "dropped member"):
+            retry.validate_installed_checkpoint(self.plan, target, evidence)
+
+    def test_a_neo_never_falls_back_to_the_raw_stage1_from_an_image_with_the_macho_one(self):
+        cases = {
+            "no esp/m1n1/boot-ctxr.bin": (dict(shared=None), True, 0x8140),
+            "1 byte to 16 MiB": (dict(shared=b""), True, 0x8140),
+            "needs the native Recovery": ({}, False, 0x8140),
+            "not read as one with an execute window": ({}, True, None),
+        }
+        for message, (payload, native, chip_id) in cases.items():
+            with self.subTest(message):
+                self.setUp()
+                self._neo_payload()
+                self._m4_payload(**payload)
+                if native:
+                    self._native_recovery_metadata()
+                installer, adapter = self._on_chip("j700ap", chip_id)
+                with patch("omarchy_asahi.omarchy_recovery.validate_payload"), \
+                        self.assertRaisesRegex(AsahiAdapterError, message):
+                    adapter.preflight(self.plan)
+                self.assertFalse(adapter.preflight_complete)
+                self.assertEqual(installer.dutil.add_calls, [])
+                self.assertEqual(installer.dutil.resize_calls, [])
+
+    def test_a_neo_keeps_its_raw_pair_on_an_image_without_the_macho_stage1(self):
+        # Stable's m1n1-aurora images carry no Mach-O Stage 1: the Neo installs
+        # from them as it always has, and the engine says what it gets.
+        self._neo_payload()
+        self._native_recovery_metadata()
+        with self.assertLogs(level="WARNING") as logs:
+            installer, adapter, stage, target, evidence = self._install_m4("j700ap", 0x8140)
+        self.assertIn("has not been shown to deep sleep", "\n".join(logs.output))
+        boot_object = Path(installer.ins.boot_obj_path).read_bytes()
         self.assertTrue(boot_object.startswith(b"m1n1 j700 stage 1"))
         self.assertIn(b";m1n1/boot.bin", boot_object)
         self.assertEqual(stage.call_args.kwargs["boot_mode"], "raw")
-        self.assertFalse((self.installed_esp / "m1n1/boot-ctxr.bin").exists())
+        self.assertEqual(self._esp_files(), ["EFI/BOOT/BOOTAA64.EFI", "aurora/stage1-j700.bin", "m1n1/boot.bin"])
+        self.assertEqual((self.installed_esp / "m1n1/boot.bin").read_bytes(), b"m1n1 neo")
 
 
 class AsahiInPlaceRepairAdapterTests(unittest.TestCase):
@@ -2361,9 +2417,25 @@ class MachOStage1Tests(unittest.TestCase):
         # A board no list names, on an M4-or-later chip, still gets it.
         self.assertEqual(confined_stage1("j999ap", 0x8132, members).stage2_member, "esp/m1n1/boot-ctxr.bin")
         self.assertEqual(confined_stage1("j775cap", 0x6050, members).member, "esp/aurora/stage1.macho")
-        for device_class, chip_id in (("j713ap", 0x8122), ("j713ap", None), ("j700ap", 0x8140)):
+        self.assertEqual(confined_stage1("j700ap", 0x8140, members).stage2_member, "esp/m1n1/boot-ctxr.bin")
+        for device_class, chip_id in (("j713ap", 0x8122), ("j713ap", None), ("j613ap", 0x8122)):
             with self.subTest(device_class=device_class, chip_id=chip_id):
                 self.assertIsNone(confined_stage1(device_class, chip_id, members))
+
+    def test_only_an_image_without_the_macho_stage1_keeps_the_neo_raw(self):
+        raw = {"esp/aurora/stage1-j700.bin", "esp/m1n1/boot-j700.bin"}
+        macho = raw | {"esp/aurora/stage1.macho", "esp/m1n1/boot-ctxr.bin"}
+        self.assertIsNone(confined_stage1("j700ap", 0x8140, raw))
+        self.assertEqual(board_stage1("j700ap", "26.6.2", raw).member, "esp/aurora/stage1-j700.bin")
+        self.assertIsNotNone(confined_stage1("j700ap", 0x8140, macho))
+        self.assertIsNone(board_stage1("j700ap", "26.6.2", macho))
+        # An M4 has no raw Stage 1 to keep.
+        with self.assertRaisesRegex(AsahiAdapterError, "no esp/aurora/stage1.macho"):
+            confined_stage1("j713ap", 0x8132, raw)
+        # A Neo whose chip was not read never takes the raw Stage 1 beside a Mach-O one.
+        with self.assertRaisesRegex(AsahiAdapterError, "execute window"):
+            confined_stage1("j700ap", None, macho)
+        self.assertIsNone(confined_stage1("j700ap", None, raw))
 
 
 class EspBoardLayoutTests(unittest.TestCase):
@@ -2416,6 +2488,28 @@ class EspBoardLayoutTests(unittest.TestCase):
     def test_a_neo_payload_without_its_stage2_is_refused(self):
         with self.assertRaisesRegex(AsahiAdapterError, "no esp/m1n1/boot-j700.bin for the MacBook Neo"):
             esp_board_layout("j700ap", ["esp/m1n1/boot.bin"])
+
+    def test_an_image_with_the_macho_stage1_gives_the_neo_the_confined_layout(self):
+        members = self.MEMBERS + ["esp/aurora/stage1.macho", "esp/m1n1/boot-ctxr.bin"]
+        confined = ConfinedStage1("esp/aurora/stage1.macho", "esp/m1n1/boot-ctxr.bin")
+        self.assertEqual(esp_board_layout("j700ap", members, confined=confined), {
+            "esp/EFI/BOOT/BOOTAA64.EFI": "EFI/BOOT/BOOTAA64.EFI",
+            "esp/aurora/stage1-j700.bin": "aurora/stage1-j700.bin",
+            "esp/m1n1/boot.bin": "m1n1/boot.bin",
+            "esp/m1n1/boot-ctxr.bin": "m1n1/boot-ctxr.bin",
+        })
+        # Without its raw pair too: an image need not carry it any more.
+        self.assertEqual(esp_board_layout("j700ap", ["esp/m1n1/boot.bin"] + members[-2:], confined=confined), {
+            "esp/m1n1/boot.bin": "m1n1/boot.bin",
+            "esp/m1n1/boot-ctxr.bin": "m1n1/boot-ctxr.bin",
+        })
+        for device_class in ("j613ap", "j314s"):
+            with self.subTest(device_class=device_class):
+                self.assertEqual(esp_board_layout(device_class, members), {
+                    "esp/EFI/BOOT/BOOTAA64.EFI": "EFI/BOOT/BOOTAA64.EFI",
+                    "esp/aurora/stage1-j700.bin": "aurora/stage1-j700.bin",
+                    "esp/m1n1/boot.bin": "m1n1/boot.bin",
+                })
 
     def test_a_member_outside_the_esp_is_refused(self):
         with self.assertRaises(AsahiAdapterError):
