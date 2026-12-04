@@ -1320,6 +1320,13 @@ class StableChannelImageInspectionTest(unittest.TestCase):
                 self.assertEqual(report["checks"]["lane-channel"]["result"], "failed", report["checks"]["lane-channel"])
                 self.assertIn("is not the stable Arch Linux ARM mirror", report["checks"]["lane-channel"]["detail"])
 
+    def test_stable_boots_aura_behind_m1n1_auroras_neo_stage1(self):
+        report = self.inspect()
+        self.assertEqual(report["installed_versions"]["aura"], fixtures.AURA_VERSION)
+        self.assertIsNone(report["installed_versions"]["m1n1-aurora"])
+        self.assertIn("Stage 2 from aura, the MacBook Neo's raw Stage 1 from m1n1-aurora",
+                      report["checks"]["boot-loader"]["detail"])
+
 
 class RcChannelImageInspectionTest(unittest.TestCase):
     """A public image built from an rc channel set for v4.5.0-rc2: the clean runtime, the rc

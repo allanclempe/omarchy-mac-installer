@@ -120,10 +120,10 @@ class ChannelSetTest(unittest.TestCase):
         database, sha256 = self.snapshot(versions={"m1n1-aurora": "1.6.1.aurora1-3"})
         self.refused("m1n1-aurora 1.6.1.aurora1-3 is below the minimum 1.6.1.aurora20-3", database, sha256)
 
-    def test_edge_and_rc_install_aura_and_take_the_neo_stage1_from_m1n1_aurora(self):
-        # omacom/omarchy-pkgs#3025: edge and rc boot through aura (with the 7.3 kernel). New
+    def test_every_lane_installs_aura_and_takes_the_neo_stage1_from_m1n1_aurora(self):
+        # omacom/omarchy-pkgs#3025: edge, rc and stable boot through aura (with the 7.3 kernel). New
         # installs keep m1n1-aurora's raw Stage 1, the one every Neo updated to aura runs.
-        for lane, tag in (("edge", None), ("rc", fixtures.RC_RELEASE)):
+        for lane, tag in (("edge", None), ("rc", fixtures.RC_RELEASE), ("stable", fixtures.STABLE_RELEASE)):
             with self.subTest(lane=lane):
                 self.work = Path(tempfile.mkdtemp(dir=self.base))
                 database, sha256 = fixtures.make_channel(self.work / "edge", self.channel, lane=lane,
@@ -134,16 +134,6 @@ class ChannelSetTest(unittest.TestCase):
                 self.assertEqual((groups["aura"], groups["m1n1-aurora"]), ("boot", "stage1"))
                 self.assertNotIn("m1n1-neo", groups)
                 self.assertEqual(summary["boot_loader"], {"stage2": "aura", "stage1": "m1n1-aurora"})
-
-    def test_stable_keeps_m1n1_aurora_and_never_takes_aura(self):
-        database, sha256 = fixtures.make_channel(self.work / "edge", self.channel, lane="stable")
-        summary = channel_set.snapshot(database, sha256, "stable", self.work / "edge/packages", self.work / "set",
-                                       self.trust, fixtures.STABLE_RELEASE)
-        groups = {p["name"]: p["group"] for p in summary["packages"]}
-        self.assertEqual(groups["m1n1-aurora"], "boot")
-        self.assertNotIn("aura", groups)
-        self.assertNotIn("stage1", groups.values())
-        self.assertEqual(summary["boot_loader"], {"stage2": "m1n1-aurora", "stage1": "m1n1-aurora"})
 
     def test_an_edge_database_with_the_old_aura_is_refused(self):
         # Before #3025 publishes, edge serves aura 0.1.0, which m1n1-aurora replaces on update.
@@ -187,9 +177,9 @@ class ChannelSetTest(unittest.TestCase):
                     channel_set.snapshot(database, sha256, lane, self.work / "edge/packages", self.work / "set",
                                          self.trust, tag)
 
-    def test_edge_and_rc_sets_on_a_7_3_or_newer_kernel_boot_on_aura(self):
-        # The #3025 pairing: the kernel guard never fires, since edge and rc install aura, not m1n1-aurora.
-        for lane, tag in (("edge", None), ("rc", fixtures.RC_RELEASE)):
+    def test_every_lane_on_a_7_3_or_newer_kernel_boots_on_aura(self):
+        # The #3025 pairing: the kernel guard never fires, since every lane installs aura, not m1n1-aurora.
+        for lane, tag in (("edge", None), ("rc", fixtures.RC_RELEASE), ("stable", fixtures.STABLE_RELEASE)):
             for kernel in ("7.3.0.aurora0testedgeC-1", "7.4.1.aurora2-1"):
                 with self.subTest(lane=lane, kernel=kernel):
                     self.work = Path(tempfile.mkdtemp(dir=self.base))
@@ -201,26 +191,12 @@ class ChannelSetTest(unittest.TestCase):
                     groups = {p["name"]: p["group"] for p in summary["packages"]}
                     self.assertEqual((groups["aura"], groups["m1n1-aurora"]), ("boot", "stage1"))
 
-    def test_stable_sets_are_left_alone_by_the_aura_kernel_guard(self):
-        # stable stays on m1n1-aurora until it promotes to the 7.3 set.
-        for kernel in ("7.2.11.aurora16-1", "7.3.0.aurora0testedgeC-1"):
-            with self.subTest(kernel=kernel):
-                self.work = Path(tempfile.mkdtemp(dir=self.base))
-                database, sha256 = fixtures.make_channel(self.work / "edge", self.channel, lane="stable",
-                                                         versions={"linux-aurora": kernel,
-                                                                   "linux-aurora-headers": kernel})
-                summary = channel_set.snapshot(database, sha256, "stable", self.work / "edge/packages",
-                                               self.work / "set", self.trust, fixtures.STABLE_RELEASE)
-                versions = {p["name"]: p["version"] for p in summary["packages"]}
-                self.assertEqual(versions["linux-aurora"], kernel)
-                self.assertIn("m1n1-aurora", versions)
-
     def test_the_guard_compares_the_kernel_by_version_not_by_name(self):
         def chosen(kernel, loader="m1n1-aurora"):
             return [("linux-aurora", "boot", {"NAME": ["linux-aurora"], "VERSION": [kernel]}),
                     (loader, "boot", {"NAME": [loader], "VERSION": ["1.6.1.aurora23-4"]})]
         # A release candidate sorts below 7.3 by vercmp, with or without a separator: still 7.3.
-        for lane in ("edge", "rc"):
+        for lane in ("edge", "rc", "stable"):
             for kernel in ("7.3rc1-1", "7.3-rc1-1", "7.3.aurora1-1", "7.3.0.aurora0testedgeD-1", "7.10.0-1", "8.0.0-1",
                            "aurora-1"):
                 with self.subTest(lane=lane, kernel=kernel), self.assertRaisesRegex(
@@ -229,7 +205,6 @@ class ChannelSetTest(unittest.TestCase):
             for kernel in ("7.2.11.aurora16-1", "7.2rc1-1", "7.2.0-1", "6.19.9-1", "6.30-1", "2:7.2.11-1"):
                 channel_set.refuse_untested_boot_pair(chosen(kernel), lane)
             channel_set.refuse_untested_boot_pair(chosen("7.3.0.aurora0testedgeC-1", "aura"), lane)
-        channel_set.refuse_untested_boot_pair(chosen("7.3.0.aurora0testedgeC-1"), "stable")
 
 
     def test_the_channel_rejects_missing_unsigned_and_wrong_boot_payloads(self):
@@ -469,7 +444,8 @@ class ChannelTrustTest(unittest.TestCase):
                                           "boot_loader": {"stage2": "aura", "stage1": "m1n1-aurora"}},
                                  "rc": {"runtime_packages": {role: role for role in EDGE_RUNTIME},
                                         "boot_loader": {"stage2": "aura", "stage1": "m1n1-aurora"}},
-                                 "stable": {"runtime_packages": {role: role for role in EDGE_RUNTIME}}})
+                                 "stable": {"runtime_packages": {role: role for role in EDGE_RUNTIME},
+                                            "boot_loader": {"stage2": "aura", "stage1": "m1n1-aurora"}}})
 
     def test_a_lane_names_its_install_contract_inputs(self):
         self.assertEqual(channel_set.lane_inputs("edge"), {
