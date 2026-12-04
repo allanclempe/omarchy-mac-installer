@@ -1224,7 +1224,7 @@ pass "an edge image installs aura, refuses m1n1-aurora, and stages the Neo's raw
 refused=$(refused_names | paste -sd' ' -)
 [[ " $refused " == *" aura "* && " $refused " != *" m1n1-aurora "* ]] ||
   fail "a set without a boot loader record keeps m1n1-aurora and refuses aura: $refused"
-pass "a set without a boot loader record (rc, stable, candidate sets) keeps m1n1-aurora and refuses aura"
+pass "a set without a boot loader record (candidate sets) keeps m1n1-aurora and refuses aura"
 
 # An image whose Stage 2 is aura stages its Mach-O Stage 1 and the confined Stage 2 for M4 and later.
 (

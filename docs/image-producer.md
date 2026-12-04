@@ -38,9 +38,12 @@ The private M3 pilot's image recipe (the `omarchy-mx-mac-limine-private` product
 ## Interface
 
 ```
-image-builder/bin/mac-image-inputs resolve FILE --candidates DIR [--channel edge|rc|stable] [--cache DIR]
-image-builder/bin/build-mac-image --inputs FILE --candidates DIR [--cache DIR] [--dry-run] OUT
+image-builder/bin/mac-image-inputs resolve FILE --candidates DIR [--recovery-app DIR] [--cache DIR]
+image-builder/bin/mac-image-inputs resolve FILE --channel-set --recovery-app DIR [--channel edge|rc|stable] [--release-tag TAG [--mac-revision N]] [--cache DIR]
+image-builder/bin/build-mac-image --inputs FILE [--candidates DIR] [--recovery-app DIR] [--cache DIR] [--dry-run] OUT
 ```
+
+- RC and stable channel resolves require `--release-tag`; edge takes neither `--release-tag` nor `--mac-revision`. At build time, pass `--candidates` only for candidate records and pass `--recovery-app` whenever the record pins it (always for channel records).
 
 - The inputs record (format 3; format 2 also pinned `asahi-alarm.db`, and only the builder that resolved it builds from it) pins the candidate set (its receipt and manifest sha256, source commit and signer), the Omarchy channel's `omarchy.db`, the Arch Linux ARM databases and root filesystem, and names each server. Trust comes only from files in this repository; no flag or environment variable supplies a key or a policy.
 - The candidate set is imported (verified and frozen read-only) on the host before any network access or container. The build never refreshes a database: the pinned bytes are put in place. With `--cache`, package archives are kept, so a later build from the same record installs the same bytes after the servers have moved on.
@@ -49,9 +52,9 @@ image-builder/bin/build-mac-image --inputs FILE --candidates DIR [--cache DIR] [
 Candidate set, as the importer accepts it:
 
 - **Runtime group** (built from the pinned `quattro-upstream` commit, which each archive also records): `omarchy`, `omarchy-settings`, `omarchy-mac`, `omarchy-mac-boot`
-- **Boot group** (built from omacom/omarchy-pkgs): `linux-aurora`, `linux-aurora-headers`, `m1n1-aurora`, `uboot-aurora`, `limine-mkinitcpio-hook`. Edge and rc channel sets install `aura` in `m1n1-aurora`'s place and carry `m1n1-aurora`'s archive only for the MacBook Neo's raw Stage 1 (the policy's `channel.lanes.edge.boot_loader` and `channel.lanes.rc.boot_loader`)
+- **Boot group** (built from omacom/omarchy-pkgs): `linux-aurora`, `linux-aurora-headers`, `m1n1-aurora`, `uboot-aurora`, `limine-mkinitcpio-hook`. Channel sets (edge, rc and stable) install `aura` in `m1n1-aurora`'s place and carry `m1n1-aurora`'s archive only for the MacBook Neo's raw Stage 1 (the policy's `channel.lanes.<lane>.boot_loader`)
 - **Minimum versions**, in the policy since the manifest records none: `omarchy-mac-boot` 20260921-10, `limine-mkinitcpio-hook` 1.39.0-2, `m1n1-aurora` 1.6.1.aurora20-3, `aura` 1.0.0b13.r20261118-1 (where a lane installs it).
-- **Refused outright:** `omarchy-apple-boot`, `omarchy-first-boot`, `linux-asahi`, `grub`, the Asahi `m1n1`, `m1n1-neo` and `uboot-asahi`; on stable also `aura`, and on edge and rc `m1n1-aurora` as an installed package (its archive is carried only for the Neo's raw Stage 1).
+- **Refused outright:** `omarchy-apple-boot`, `omarchy-first-boot`, `linux-asahi`, `grub`, the Asahi `m1n1`, `m1n1-neo` and `uboot-asahi`; on candidate sets without a boot loader also `aura`, and on edge, rc and stable `m1n1-aurora` as an installed package (its archive is carried only for the Neo's raw Stage 1).
 - **Not in the set:** `limine`, `limine-snapper-sync`, `aurora-scripts` and `aurora-fwextract`, from the pinned Arch Linux ARM and Omarchy databases.
 
 Build order inside the container:
