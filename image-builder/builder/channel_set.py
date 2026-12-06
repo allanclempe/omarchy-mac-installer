@@ -219,11 +219,10 @@ def resolve(entries, policy, channel):
     return chosen
 
 
-# The kernel from which edge boots through aura (omacom/omarchy-pkgs#3025): aura
-# needs it and conflicts with every older one, and m1n1-aurora with it is not
-# qualified for edge images. Until this builder installs aura, an edge image never
-# pairs the two; it stops instead, and the last edge image keeps serving installs.
-# Compared by major.minor alone, so 7.3rc1, 7.3.aurora1 and 7.3.0 all count as 7.3.
+# The kernel from which channel sets boot through aura (omacom/omarchy-pkgs#3025):
+# aura needs it and conflicts with every older one, and m1n1-aurora with it is
+# not qualified for channel images. Compared by major.minor alone, so 7.3rc1,
+# 7.3.aurora1 and 7.3.0 all count as 7.3.
 AURA_KERNEL = '7.3'
 
 
@@ -240,9 +239,8 @@ def kernel_series(version):
 
 
 def refuse_untested_boot_pair(chosen, lane):
-    """An edge or rc set must not pair linux-aurora AURA_KERNEL or newer with m1n1-aurora.
-    stable is left alone until it promotes to the 7.3 set."""
-    if lane not in ('edge', 'rc'):
+    """No channel set may pair linux-aurora AURA_KERNEL or newer with m1n1-aurora."""
+    if lane not in LANES:
         return
     versions = {entry['NAME'][0]: entry['VERSION'][0] for _, group, entry in chosen if group == 'boot'}
     kernel = versions.get('linux-aurora')
