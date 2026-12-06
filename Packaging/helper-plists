@@ -46,6 +46,8 @@ if [[ -n $client_requirement ]]; then
   /usr/bin/plutil -insert EnvironmentVariables -json "{}" "$launchd"
   /usr/bin/plutil -insert EnvironmentVariables.OMARCHY_CLIENT_CODE_SIGNING_REQUIREMENT \
     -string "$client_requirement" "$launchd"
+  /usr/bin/plutil -insert AssociatedBundleIdentifiers \
+    -json "[\"$INSTALLER_APP_IDENTIFIER\"]" "$launchd"
   /usr/bin/plutil -lint "$launchd" >/dev/null
 fi
 /usr/bin/plutil -lint "$info" >/dev/null

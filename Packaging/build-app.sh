@@ -397,6 +397,9 @@ plutil -replace MachServices \
 plutil -replace BundleProgram \
   -string "$helper_relative_path" \
   "$contents/Library/LaunchDaemons/$daemon_plist_name"
+plutil -replace AssociatedBundleIdentifiers \
+  -json "[\"$app_identifier\"]" \
+  "$contents/Library/LaunchDaemons/$daemon_plist_name"
 if [[ $signing_identity != "-" ]]; then
   plutil -replace SMPrivilegedExecutables \
     -json "{\"$helper_identifier\":$(printf '%s' "$helper_requirement" | python3 -c 'import json,sys;print(json.dumps(sys.stdin.read()))')}" \
