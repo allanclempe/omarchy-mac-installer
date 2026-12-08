@@ -5,6 +5,7 @@ set -euo pipefail
 source "$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)/base-test.sh"
 source "$ROOT/Packaging/identity.conf"
 helper_id=$INSTALLER_HELPER_IDENTIFIER
+app_id=$INSTALLER_APP_IDENTIFIER
 
 test_tmp=$(mktemp -d)
 trap 'rm -rf "$test_tmp"' EXIT
@@ -16,7 +17,7 @@ make_app() {
   local app=$1 bundle_program=$2 helper=${3:-Contents/Library/LaunchServices/$helper_id}
   mkdir -p "$app/Contents/Library/LaunchDaemons" "$app/$(dirname "$helper")"
   printf '#!/bin/sh\n' >"$app/$helper"
-  python3 - "$app/Contents/Library/LaunchDaemons/$helper_id.plist" "$bundle_program" "$helper_id" <<'PY'
+  python3 - "$app/Contents/Library/LaunchDaemons/$helper_id.plist" "$bundle_program" "$helper_id" "$app_id" <<'PY'
 import plistlib, sys
 plistlib.dump({
     "Label": sys.argv[3],
@@ -24,6 +25,7 @@ plistlib.dump({
     "MachServices": {sys.argv[3]: True},
     "UserName": "root",
     "KeepAlive": False,
+    "AssociatedBundleIdentifiers": [sys.argv[4]],
     "EnvironmentVariables": {"OMARCHY_CLIENT_CODE_SIGNING_REQUIREMENT": "anchor apple generic"},
 }, open(sys.argv[1], "wb"))
 PY
@@ -47,6 +49,8 @@ grep -Fq "\"Label\": \"$helper_id\"" <<<"$derived" || fail "the derived plist ke
 grep -Fq "\"$helper_id\": true" <<<"$derived" || fail "the derived plist keeps the Mach service"
 grep -Fq '"UserName": "root"' <<<"$derived" || fail "the derived plist keeps the root UserName"
 grep -Fq 'OMARCHY_CLIENT_CODE_SIGNING_REQUIREMENT' <<<"$derived" || fail "the derived plist keeps the client requirement"
+grep -Fq "\"AssociatedBundleIdentifiers\": [\"$app_id\"]" <<<"$derived" ||
+  fail "the derived plist keeps AssociatedBundleIdentifiers"
 pass "the system daemon plist is derived with an absolute Program inside the installed app"
 
 app_missing="$test_tmp/Missing.app"

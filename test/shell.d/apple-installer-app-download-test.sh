@@ -36,6 +36,8 @@ mkdir "$named"
   fail "the launchd job runs as root"
 [[ $(plist_value "$named/helper-launchd.plist" EnvironmentVariables.OMARCHY_CLIENT_CODE_SIGNING_REQUIREMENT) == 'identifier "client.probe"' ]] ||
   fail "the launchd job gives the helper the client requirement"
+[[ $(plist_value "$named/helper-launchd.plist" AssociatedBundleIdentifiers.0) == "$INSTALLER_APP_IDENTIFIER" ]] ||
+  fail "the launchd job associates the helper with the installer app"
 ! /usr/bin/plutil -extract Program raw -o - "$named/helper-launchd.plist" >/dev/null 2>&1 ||
   fail "the launchd job leaves Program to SMJobBless"
 pass "helper plists declare the helper for SMJobBless"

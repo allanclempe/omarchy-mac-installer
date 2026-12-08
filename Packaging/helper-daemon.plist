@@ -18,5 +18,9 @@
   </dict>
   <key>UserName</key>
   <string>root</string>
+  <key>AssociatedBundleIdentifiers</key>
+  <array>
+    <string>REPLACED_DURING_PACKAGING</string>
+  </array>
 </dict>
 </plist>
