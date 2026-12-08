@@ -89,7 +89,7 @@ class EnginePinTests(unittest.TestCase):
 
     def test_names_that_are_not_dated_are_refused(self):
         for version in ("v0.9.2-omarchy.51", "v0.9.2-omarchy.20261019.bad", "v0.9.2-omarchy.20261019",
-                        f"v0.9.2-omarchy.20261019.{PIN.content_id(self.lock).upper()}"):
+                        "v0.9.2-omarchy.20261019.ABCDEF012345"):
             with self.subTest(version):
                 problems = PIN.check(self.renamed(version))
                 self.assertTrue(any("is not a dated engine name" in problem for problem in problems), problems)

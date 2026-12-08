@@ -38,10 +38,10 @@ The per-model names are in [`MacModelNames.swift`](Sources/OmarchyInstallerUXCor
 Not supported:
 
 - The M3 Ultra Mac Studio (`apple,j575d`): the pinned v0.9.2 engine cannot inspect or plan it.
-- The 15-inch MacBook Air with M5 (`apple,j815`): developer catalogs only.
+- The 15-inch MacBook Air with M5 (`apple,j815`) and the 14-inch MacBook Pro with M5 Pro (`apple,j714s`): developer catalogs only (`apple,j714s` is admission-only until a developer payload lists 27.2 firmware).
 - Every other M5 Mac and every M6 Mac: the pinned engine's device table does not name them yet.
 
-The 11 supported M3 boards and the MacBook Neo have been installed and run on real hardware. A board that has not been tested yet is qualified only for `edge` in `supported-models.json`, so rc and stable do not offer it until the testing team qualifies it on edge ([`docs/mac-release-pipeline.md`](docs/mac-release-pipeline.md#qualification-on-edge)). The M4 boards are there today. A board qualified only for `developer` reaches no channel at all: `apple,j815` is the M5 Air bring-up board.
+The 11 supported M3 boards and the MacBook Neo have been installed and run on real hardware. A board that has not been tested yet is qualified only for `edge` in `supported-models.json`, so rc and stable do not offer it until the testing team qualifies it on edge ([`docs/mac-release-pipeline.md`](docs/mac-release-pipeline.md#qualification-on-edge)). The M4 boards are there today. A board qualified only for `developer` reaches no channel at all: `apple,j815` and `apple,j714s` are the M5 bring-up boards.
 
 Why a catalog check exists: `make-unsigned-catalog.py` refuses inputs that miss, add or refuse a board, and `publish-channels envelope` refuses to wrap a catalog that lists a Mac but leaves any of its channel's out or disabled. Only an empty "No Mac release yet" catalog lists none. `os-promote` and `catalog_release.py publish` check the destination as well: a catalog signed for another channel, a Mac the channel does not offer, a warning off edge or an app floor below what a listed Mac needs is refused. `os-promote` does not ask an older envelope for every Mac the channel offers, so a rollback to an older catalog stays possible.
 

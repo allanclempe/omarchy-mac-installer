@@ -296,14 +296,14 @@ class CatalogGeneratorTests(unittest.TestCase):
         )
         refused = {identifier for identifier, record in macs.items() if "refused" in record}
         self.assertEqual(refused, {"apple,j575d"})
-        # The M5 Air bring-up board, developer catalogs only. The M4 boards are
+        # The M5 bring-up boards, developer catalogs only. The M4 boards are
         # on edge.
         developer = {
             identifier
             for identifier, record in macs.items()
             if record.get("qualified") == "developer"
         }
-        self.assertEqual(developer, {"apple,j815"})
+        self.assertEqual(developer, {"apple,j815", "apple,j714s"})
         edge = {identifier for identifier, record in macs.items() if record.get("qualified") == "edge"}
         self.assertEqual(len(edge), 12)
         self.assertIn("apple,j616s", edge)
