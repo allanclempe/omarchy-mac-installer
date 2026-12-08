@@ -81,12 +81,15 @@ CHIP_MIN_VER = {0x8103: "11.0", 0x8112: "12.4", 0x8122: "14.8.3", 0x8140: "26.6"
 DEVICE_MIN = {"j313ap": "11.0", "j413ap": "12.4", "j613ap": "14.8.3",
               "j615ap": "14.8.3", "j700ap": "26.6", **{board: PATCHED_DEVICES.get(board) for board in M4_BOARDS}}
 DEVICE_MIN["j815ap"] = PATCHED_DEVICES.get("j815ap")
-CHIP_MIN_VER.update({chip: PATCHED_CHIPS.get(chip) for chip in M4_CHIPS | {0x8142}})
+DEVICE_MIN["j714sap"] = PATCHED_DEVICES.get("j714sap")
+CHIP_MIN_VER.update({chip: PATCHED_CHIPS.get(chip) for chip in M4_CHIPS | {0x8142, 0x6050}})
 ON_26_5_1 = dict(sys_firmware="mBoot-18000.120.36", macos_ver="26.5.1",
                  sfr_full_ver="25.6.80.0.0,0")
 TODAY = ["13.5", "14.8.3", "26.6"]
 ON_26_6_2 = dict(sys_firmware="mBoot-18000.161.10", macos_ver="26.6.2",
                  sfr_full_ver="25.7.83.0.0,0")
+ON_27_2 = dict(sys_firmware="mBoot-20457.41.3", macos_ver="27.2",
+               sfr_full_ver="26.2.123.0.0,0")
 
 
 def mac(device_class, chip_id, **versions):
@@ -184,6 +187,36 @@ class M5AirFirmwareTableTests(unittest.TestCase):
             with self.subTest(board):
                 sysinfo, device = mac(board, chip, **ON_26_5_1)
                 self.assertIsNone(choose(sysinfo, device, ["26.5.1"])[0])
+
+
+class M5ProFirmwareTableTests(unittest.TestCase):
+    """The J714s (MacBook Pro 14-inch, M5 Pro, T6050) installs on macOS 27.2."""
+
+    def test_the_patch_admits_t6050_and_the_j714s_on_27_2(self):
+        self.assertEqual(PATCHED_CHIPS.get(0x6050), "27.2")
+        self.assertEqual(PATCHED_DEVICES.get("j714sap"), "27.2")
+        entry = next(ipsw for ipsw in IPSW_VERSIONS if ipsw.version == "27.2")
+        self.assertEqual((entry.min_macos, entry.min_iboot, entry.min_sfr, entry.devices),
+                         ("27.2", "mBoot-20457.41.3", "26.2.123.0.0,0", ["j714sap"]))
+
+    def test_a_j714s_on_27_2_takes_the_27_2_stub_and_larger_size(self):
+        sysinfo, device = mac("j714sap", 0x6050, **ON_27_2)
+        self.assertEqual(choose(sysinfo, device, TODAY + ["26.6.2", "27.2"]),
+                         ("27.2", STUB_SIZE_MACOS26))
+
+    def test_a_j714s_on_older_firmware_cannot_take_27_2(self):
+        sysinfo, device = mac("j714sap", 0x6050)
+        self.assertIsNone(choose(sysinfo, device, ["27.2"])[0])
+
+    def test_a_payload_without_27_2_offers_a_j714s_nothing(self):
+        sysinfo, device = mac("j714sap", 0x6050, **ON_27_2)
+        self.assertIsNone(choose(sysinfo, device, TODAY + ["26.6.2"])[0])
+
+    def test_no_other_mac_takes_the_27_2_stub(self):
+        for board, chip in (("j713ap", 0x8132), ("j616cap", 0x6041), ("j815ap", 0x8142)):
+            with self.subTest(board):
+                sysinfo, device = mac(board, chip, **ON_27_2)
+                self.assertIsNone(choose(sysinfo, device, ["27.2"])[0])
 
 
 class DefaultFirmwareTests(unittest.TestCase):

@@ -44,10 +44,12 @@ class TodaysManifestTests(unittest.TestCase):
         # Older apps have no AuraStage1 in their native Recovery or Mach-O
         # removal recognition, so a catalog that admits one may not offer
         # execute-window boards (M4, the A18 Pro MacBook Neo, and M5 Air).
+        # The M5 bring-up boards need the same app for the same reason, and they
+        # are developer boards, which no channel offers.
         macho_edge = M4_BOARDS | {"apple,j700"}
         self.assertEqual(
             supported_models.app_minimums(),
-            dict.fromkeys(macho_edge | {"apple,j815"}, "2.3.17"),
+            dict.fromkeys(macho_edge | {"apple,j815", "apple,j714s"}, "2.3.17"),
         )
         self.assertEqual(
             supported_models.app_minimum_errors("2.3.16", supported_models.boards_for("edge")),
@@ -65,11 +67,11 @@ class TodaysManifestTests(unittest.TestCase):
             supported_models.app_minimum_errors("2.3.17", supported_models.boards_for("stable")), []
         )
 
-    def test_the_remaining_bring_up_board_is_in_no_channel_and_the_refused_stay_out(self) -> None:
-        self.assertEqual(set(supported_models.developer_boards()), {"apple,j815"})
+    def test_the_remaining_bring_up_boards_are_in_no_channel_and_the_refused_stay_out(self) -> None:
+        self.assertEqual(set(supported_models.developer_boards()), {"apple,j815", "apple,j714s"})
         for channel in ("edge", "rc", "stable"):
             offered = supported_models.boards_for(channel)
-            for identifier in ("apple,j815", "apple,j575d"):
+            for identifier in ("apple,j815", "apple,j714s", "apple,j575d"):
                 self.assertNotIn(identifier, offered, f"{identifier} in {channel}")
         self.assertEqual(set(supported_models.refused()), {"apple,j575d"})
 
@@ -77,7 +79,7 @@ class TodaysManifestTests(unittest.TestCase):
         self.assertEqual(set(supported_models.notes()), M4_BOARDS)
 
     def test_the_manifest_on_disk_loads(self) -> None:
-        self.assertEqual(len(supported_models.load(MANIFEST)), 49)
+        self.assertEqual(len(supported_models.load(MANIFEST)), 50)
 
 
 class LadderTests(unittest.TestCase):
