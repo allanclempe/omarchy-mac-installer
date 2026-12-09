@@ -90,7 +90,7 @@ def raw_stage1(prefix: bytes = b"stage1") -> bytes:
 
 # Like omacom/omarchy-pkgs#3025's aura: Stage 2 at m1n1-aurora's path and its own raw Stage 1,
 # providing m1n1-aurora. Every channel database serves it beside m1n1-aurora; edge installs it.
-AURA_VERSION = "1.0.0b13.r20261118-1"
+AURA_VERSION = "1.0.0b18.r20261203-2"
 AURA_PROVIDES = ("m1n1=1.6.1.aurora23", "m1n1-aurora=1.6.1.aurora23", "m1n1-neo=1.6.1.aurora23")
 
 

@@ -44,8 +44,8 @@
     "apple,j700"
   ],
   "installer": {
-    "minimum_version": "2.3.0",
-    "latest_version": "2.3.0",
-    "download_url": "https://downloads.aicodelabs.com.au/omarchy-mac/installer/2.3.0/Omarchy-Mac-Installer-2.3.0.zip"
+    "minimum_version": "2.3.17",
+    "latest_version": "2.3.17",
+    "download_url": "https://downloads.aicodelabs.com.au/omarchy-mac/installer/2.3.17/Omarchy-Mac-Installer-2.3.17.zip"
   }
 }

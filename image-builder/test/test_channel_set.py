@@ -138,7 +138,12 @@ class ChannelSetTest(unittest.TestCase):
     def test_an_edge_database_with_the_old_aura_is_refused(self):
         # Before #3025 publishes, edge serves aura 0.1.0, which m1n1-aurora replaces on update.
         database, sha256 = self.snapshot(versions={"aura": "0.1.0.r20261023-2"})
-        self.refused(r"aura 0.1.0.r20261023-2 is below the minimum 1.0.0b13.r20261118-1", database, sha256)
+        self.refused(r"aura 0\.1\.0\.r20261023-2 is below the minimum 1\.0\.0b18\.r20261203-2", database, sha256)
+
+    def test_an_edge_database_with_aura_below_the_b18_floor_is_refused(self):
+        # Refuse the release immediately below the b18 Stage 1 floor too.
+        database, sha256 = self.snapshot(versions={"aura": "1.0.0b18.r20261203-1"})
+        self.refused(r"aura 1\.0\.0b18\.r20261203-1 is below the minimum 1\.0\.0b18\.r20261203-2", database, sha256)
 
     def test_an_edge_database_without_m1n1_aurora_is_refused(self):
         # The Neo's Stage 1 comes from m1n1-aurora's archive: an edge without it builds no image.

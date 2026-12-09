@@ -104,7 +104,8 @@
       "qualified": "stable"
     },
     "apple,j700": {
-      "qualified": "stable"
+      "qualified": "stable",
+      "app_minimum": "2.3.17"
     },
     "apple,j604": {
       "qualified": "edge",

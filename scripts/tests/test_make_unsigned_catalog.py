@@ -124,12 +124,15 @@ class CatalogGeneratorTests(unittest.TestCase):
         self.inputs["installer"]["minimum_version"] = "2.2.0"
         self.assertRejected(self.inputs, "requires installer.minimum_version >= 2.3.0")
         self.inputs["installer"]["minimum_version"] = "2.3.0"
+        self.assertRejected(self.inputs, "apple,j700 needs app 2.3.17 or newer, but the catalog admits 2.3.0")
+        self.inputs["installer"]["minimum_version"] = "2.3.17"
         self.assertEqual(self.generate(self.inputs).returncode, 0)
 
     def test_an_m4_mac_rejects_apps_before_its_own_floor(self) -> None:
         self.inputs["device_identifiers"].append("apple,j614s")
         self.inputs["installer"].update(minimum_version="2.3.16", latest_version="2.3.17")
         self.assertRejected(self.inputs, "apple,j614s needs app 2.3.17 or newer, but the catalog admits 2.3.16")
+        self.assertRejected(self.inputs, "apple,j700 needs app 2.3.17 or newer, but the catalog admits 2.3.16")
         self.inputs["installer"]["minimum_version"] = "2.3.17"
         result = self.generate(self.inputs)
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -141,7 +144,7 @@ class CatalogGeneratorTests(unittest.TestCase):
         self.assertEqual(noted, {"apple,j614s": json.loads(MANIFEST.read_text())["macs"]["apple,j614s"]["note"]})
 
     def test_carries_the_installer_compatibility_block(self) -> None:
-        self.inputs["installer"]["minimum_version"] = "2.3.0"
+        self.inputs["installer"]["minimum_version"] = "2.3.17"
         self.inputs["installer"]["latest_version"] = "2.4.0"
         result = self.generate()
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -149,7 +152,7 @@ class CatalogGeneratorTests(unittest.TestCase):
         self.assertEqual(
             catalog["installer"],
             {
-                "minimumVersion": "2.3.0",
+                "minimumVersion": "2.3.17",
                 "latestVersion": "2.4.0",
                 "downloadURL": self.inputs["installer"]["download_url"],
             },

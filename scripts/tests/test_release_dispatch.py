@@ -43,7 +43,7 @@ def make_channel_db(directory: Path, lane: str, versions: dict[str, str],
         defaults = {
             "linux-aurora": "7.3.0.aurora2-2",
             "linux-aurora-headers": "7.3.0.aurora2-2",
-            "aura": "1.0.0b17.r20261129-2",
+            "aura": "1.0.0b18.r20261203-2",
             "m1n1-aurora": "1.6.1.aurora23-1",
             "limine-mkinitcpio-hook": "1.39.0-2",
         }

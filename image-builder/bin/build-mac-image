@@ -1427,9 +1427,9 @@ stage_recovery_app() {
 # like an M4; every image still carries the pair for older engines, which
 # always enroll it. Every other Mac drops boot-j700.bin. The raw Stage 1 is
 # the installed boot loader's, or, when the lane names a Stage 1 source apart
-# from it (edge: aura installs Stage 2, m1n1-aurora supplies the Neo's Stage 1),
-# that source's, read from its frozen archive, since it conflicts with the
-# installed loader.
+# from it (edge, rc and stable: aura installs Stage 2, m1n1-aurora supplies the
+# Neo's raw Stage 1), that source's, read from its frozen archive, since it
+# conflicts with the installed loader.
 stage_board_boot_payloads() {
   local source path archive stage1
   local stage2="$target/boot/efi/m1n1/boot.bin"
@@ -1469,8 +1469,8 @@ CONFINED_STAGE2_MAX_BYTES=$(( 16 << 20 ))
 MONITOR_FREE_AURA=1.0.0b7
 
 # Whether the image's aura is monitor-free: Aurora's packages say so with
-# /usr/share/aura/monitor-free; omarchy-pkgs' aura (whose policy minimum on
-# edge is 1.0.0b13) by its version in the image's package database.
+# /usr/share/aura/monitor-free; omarchy-pkgs' aura (whose policy minimum is
+# 1.0.0b18.r20261203-2) by its version in the image's package database.
 monitor_free_aura() {
   [[ -f $target/usr/share/aura/monitor-free ]] && return 0
   command -v vercmp >/dev/null 2>&1 || return 1

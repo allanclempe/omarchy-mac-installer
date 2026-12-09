@@ -216,6 +216,11 @@ catalog = {
     "schemaVersion": 4,
     "sequence": int(sequence),
     "issuedAt": "2026-09-04T00:00:00Z",
+    "installer": {
+        "minimumVersion": "2.3.17",
+        "latestVersion": "2.3.17",
+        "downloadURL": "https://downloads.example.test/installer/2.3.17/app.dmg",
+    },
     "models": [
         {
             "deviceIdentifier": identifier,

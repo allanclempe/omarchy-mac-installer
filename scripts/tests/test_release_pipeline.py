@@ -1110,8 +1110,8 @@ class CatalogInputs(unittest.TestCase):
         return result.returncode, output.read_text() + result.stdout + result.stderr
 
     def installer(self) -> dict:
-        return {"minimumVersion": "2.3.0", "latestVersion": "2.3.0",
-                "downloadURL": f"https://github.com/{catalog.stopgap_repo()}/releases/download/v2.3.0/app.dmg"}
+        return {"minimumVersion": "2.3.17", "latestVersion": "2.3.17",
+                "downloadURL": f"https://github.com/{catalog.stopgap_repo()}/releases/download/v2.3.17/app.dmg"}
 
     def test_a_real_run_without_an_app_release_stops_before_the_upload(self):
         status, output = self.run_step(None, "false")
@@ -1137,19 +1137,24 @@ class CatalogInputs(unittest.TestCase):
         self.assertEqual(catalog.engine_app_floor(normalized), (2, 3, 0))
         with self.assertRaisesRegex(catalog.Refusal, "needs app 2.3.0 or later"):
             catalog.check_installer({**self.installer(), "minimumVersion": "2.2.0"}, normalized)
-        self.assertEqual(catalog.check_installer(self.installer(), normalized)["minimumVersion"], "2.3.0")
+        self.assertEqual(catalog.check_installer({**self.installer(), "minimumVersion": "2.3.0"}, normalized)["minimumVersion"], "2.3.0")
 
     def test_an_edge_run_needs_its_macs_app_floor_before_the_upload(self):
-        # Edge offers Macs an app before 2.3.17 cannot install; rc and stable offer none of them.
-        status, output = self.run_step(self.installer(), "false", lane="edge")
+        # Every lane offers the MacBook Neo (apple,j700), and edge also offers
+        # the M4 Macs; all of them require app 2.3.17 or newer.
+        older = {"minimumVersion": "2.3.16", "latestVersion": "2.3.17",
+                 "downloadURL": f"https://github.com/{catalog.stopgap_repo()}/releases/download/v2.3.17/app.dmg"}
+        status, output = self.run_step(older, "false", lane="edge")
         self.assertNotEqual(status, 0)
         self.assertIn("apple,j616s needs app 2.3.17 or newer", output)
+        self.assertIn("apple,j700 needs app 2.3.17 or newer", output)
         for lane in ("rc", "stable"):
-            self.assertEqual(self.run_step(self.installer(), "false", lane=lane)[0], 0, lane)
-        newer = {"minimumVersion": "2.3.17", "latestVersion": "2.3.17",
-                 "downloadURL": f"https://github.com/{catalog.stopgap_repo()}/releases/download/v2.3.17/app.dmg"}
-        status, output = self.run_step(newer, "false", lane="edge")
-        self.assertEqual(status, 0, output)
+            status, output = self.run_step(older, "false", lane=lane)
+            self.assertNotEqual(status, 0, lane)
+            self.assertIn("apple,j700 needs app 2.3.17 or newer", output)
+        for lane in ("edge", "rc", "stable"):
+            status, output = self.run_step(self.installer(), "false", lane=lane)
+            self.assertEqual(status, 0, output)
 
     def test_a_good_block_becomes_the_catalogs_inputs(self):
         status, output = self.run_step(self.installer(), "false")
