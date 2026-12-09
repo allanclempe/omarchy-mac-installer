@@ -4,8 +4,8 @@ import Foundation
 /// by chip (Engine/overlay/src/omarchy_chip.py) and recorded it in
 /// install-config.json; Recovery never picks it from a board list.
 enum AuraBootMode: String, Codable {
-  /// The raw Stage 1 image, on chips without an execute window (M1 to M3) and
-  /// on boards that keep a raw Stage 1 they were qualified with (the Neo).
+  /// The raw Stage 1 image, on chips without an execute window (M1 to M3), and
+  /// on a Neo installed from an image without aura's Mach-O Stage 1.
   case raw
   /// Aura's Mach-O boot object, padded for the execute window (M4, A18 Pro, M5
   /// and later) and enrolled with `--compress`. It loads the confined Stage 2.

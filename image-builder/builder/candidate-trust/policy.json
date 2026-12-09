@@ -46,7 +46,7 @@
     "omarchy-mac-boot": "20260921-10",
     "limine-mkinitcpio-hook": "1.39.0-2",
     "m1n1-aurora": "1.6.1.aurora20-3",
-    "aura": "1.0.0b13.r20261118-1"
+    "aura": "1.0.0b18.r20261203-2"
   },
   "channel": {
     "repository": "omarchy",

@@ -1157,7 +1157,7 @@ if command -v pacman >/dev/null 2>&1; then
   # Edge (omacom/omarchy-pkgs#3025): [omarchy-candidates] holds aura, never m1n1-aurora, the Stage 1 source.
   rm -rf "$scratch/boot-dbpath" "$scratch"/boot-db-*
   boot_db omarchy-candidates \
-    'aura|1.0.0b13.r20261118-1|%DEPENDS%\naurora-scripts>=20260127.1\nuboot-aurora\n\n%PROVIDES%\nm1n1=1.6.1.aurora23\nm1n1-aurora=1.6.1.aurora23\nm1n1-neo=1.6.1.aurora23\n\n%CONFLICTS%\nm1n1\nm1n1-aurora\nm1n1-neo\nlinux-aurora<7.3.0\n\n%REPLACES%\nm1n1-aurora\nm1n1-neo\n\n' \
+    'aura|1.0.0b18.r20261203-2|%DEPENDS%\naurora-scripts>=20260127.1\nuboot-aurora\n\n%PROVIDES%\nm1n1=1.6.1.aurora23\nm1n1-aurora=1.6.1.aurora23\nm1n1-neo=1.6.1.aurora23\n\n%CONFLICTS%\nm1n1\nm1n1-aurora\nm1n1-neo\nlinux-aurora<7.3.0\n\n%REPLACES%\nm1n1-aurora\nm1n1-neo\n\n' \
     'linux-aurora|7.3.0.aurora0testedgeC-1|' \
     'uboot-aurora|2026.07.aurora6-1|%PROVIDES%\nuboot-asahi=2026.07.aurora6\n\n%CONFLICTS%\nuboot-asahi\nuboot-asahi-j700\n\n' \
     'omarchy-mac-boot|20261023-1|%DEPENDS%\nasahi-scripts\nm1n1\nuboot-asahi\n\n'
@@ -1203,7 +1203,7 @@ pass "every image stages matched J700 board payloads from the canonical Stage 1 
   printf 'm1n1-aurora raw Stage 1' >"$candidates/archive/usr/share/m1n1-aurora/stage1/m1n1-raw.bin"
   (cd "$candidates/archive" && bsdtar -cJf "$candidates/m1n1-aurora-1.6.1.aurora23-4-aarch64.pkg.tar.xz" usr)
   printf '%s\n' '{"boot_loader": {"stage2": "aura", "stage1": "m1n1-aurora"}, "packages": [' \
-    '{"name": "aura", "version": "1.0.0b13.r20261118-1", "filename": "aura-1.0.0b13.r20261118-1-aarch64.pkg.tar.xz", "group": "boot"},' \
+    '{"name": "aura", "version": "1.0.0b18.r20261203-2", "filename": "aura-1.0.0b18.r20261203-2-aarch64.pkg.tar.xz", "group": "boot"},' \
     '{"name": "m1n1-aurora", "version": "1.6.1.aurora23-4", "filename": "m1n1-aurora-1.6.1.aurora23-4-aarch64.pkg.tar.xz", "group": "stage1"}]}' \
     >"$candidates/import.json"
   printf 'aura raw Stage 1' >"$target/usr/share/aura/stage1/aura-raw.bin"

@@ -1419,13 +1419,17 @@ stage_recovery_app() {
 }
 
 # Board payloads come from the set's authenticated boot loader packages.
-# The engine's per-board contract (BOARD_STAGE1, BOARD_STAGE2): the MacBook
-# Neo boots its raw Stage 1 as esp/aurora/stage1-j700.bin and takes
-# esp/m1n1/boot-j700.bin, the same bundle as m1n1/boot.bin, in its place.
-# Every other Mac drops boot-j700.bin. The raw Stage 1 is the installed boot
-# loader's, or, when the lane names a Stage 1 source apart from it (edge: aura
-# installs Stage 2, m1n1-aurora supplies the Neo's Stage 1), that source's,
-# read from its frozen archive, since it conflicts with the installed loader.
+# The MacBook Neo's raw pair: esp/aurora/stage1-j700.bin and
+# esp/m1n1/boot-j700.bin, the same bundle as m1n1/boot.bin, which takes its
+# place on a Neo that boots the raw Stage 1. The engine enrolls the pair only
+# from an image without aura's Mach-O Stage 1 (PRE_MACHO_STAGE1,
+# PRE_MACHO_STAGE2), and otherwise boots the Neo through the Mach-O Stage 1
+# like an M4; every image still carries the pair for older engines, which
+# always enroll it. Every other Mac drops boot-j700.bin. The raw Stage 1 is
+# the installed boot loader's, or, when the lane names a Stage 1 source apart
+# from it (edge, rc and stable: aura installs Stage 2, m1n1-aurora supplies the
+# Neo's raw Stage 1), that source's, read from its frozen archive, since it
+# conflicts with the installed loader.
 stage_board_boot_payloads() {
   local source path archive stage1
   local stage2="$target/boot/efi/m1n1/boot.bin"
@@ -1465,8 +1469,8 @@ CONFINED_STAGE2_MAX_BYTES=$(( 16 << 20 ))
 MONITOR_FREE_AURA=1.0.0b7
 
 # Whether the image's aura is monitor-free: Aurora's packages say so with
-# /usr/share/aura/monitor-free; omarchy-pkgs' aura (whose policy minimum on
-# edge is 1.0.0b13) by its version in the image's package database.
+# /usr/share/aura/monitor-free; omarchy-pkgs' aura (whose policy minimum is
+# 1.0.0b18.r20261203-2) by its version in the image's package database.
 monitor_free_aura() {
   [[ -f $target/usr/share/aura/monitor-free ]] && return 0
   command -v vercmp >/dev/null 2>&1 || return 1

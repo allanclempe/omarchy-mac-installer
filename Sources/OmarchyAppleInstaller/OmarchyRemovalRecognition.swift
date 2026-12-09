@@ -488,10 +488,10 @@
     }
 
     /// Whether a startup container's boot object is one an Omarchy install
-    /// enrolls: m1n1 (its "##m1n1_ver##" marker, every Mac up to M3 and the
-    /// Neo), or, on an execute-window Mac (M4 and later), aura's Mach-O fileset
-    /// boot object (aura build/aura-boot.macho, filled by the engine's
-    /// install_macho_stage1): a 64-bit Arm MH_FILESET carrying aura's
+    /// enrolls: m1n1 (its "##m1n1_ver##" marker, every Mac up to M3 and a Neo
+    /// installed raw), or, on an execute-window Mac (M4, A18 Pro and later),
+    /// aura's Mach-O fileset boot object (aura build/aura-boot.macho, filled by
+    /// the engine's install_macho_stage1): a 64-bit Arm MH_FILESET carrying aura's
     /// "##aura_ver##" marker and exactly one valid Aurora Stage 1 config block.
     /// Which ESP either one names is checked after this, the same for both.
     static func isOmarchyStage1(bootObject: Data) -> Bool {

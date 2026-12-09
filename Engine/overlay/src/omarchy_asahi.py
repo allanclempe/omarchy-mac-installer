@@ -442,7 +442,6 @@ COMMON_STAGE1 = BoardStage1("esp/aurora/stage1.bin", 0, None, "all admitted Appl
 # Boards that boot through Aurora's own Stage 1 instead of asahi's. os_firmware
 # is the only OS firmware the image boots, or None for any.
 BOARD_STAGE1 = {
-    "j700ap": BoardStage1("esp/aurora/stage1-j700.bin", 5000, None, "the MacBook Neo"),
     # The m3next Stage 1 boots only a J613 with 26.6.2 OS firmware and stays in
     # proxy mode on anything else, so older firmware keeps asahi's. asahi's
     # Stage 1 makes iBoot panic on 26.6.2 before m1n1 runs.
@@ -450,6 +449,18 @@ BOARD_STAGE1 = {
         "esp/aurora/stage1-j613.bin", 0, "26.6.2",
         "a 13-inch M3 MacBook Air on macOS 26.6.2",
     ),
+}
+
+# The MacBook Neo (A18 Pro, T8140) has an execute window, so it boots aura's
+# Mach-O Stage 1 and the confined Stage 2 like an M4 (confined_stage1): the
+# boot its deep sleep was measured on. An image built before aura's Mach-O
+# Stage 1, such as stable's m1n1-aurora images, carries neither, only the raw
+# Stage 1 and Stage 2 the Neo was first qualified with. From such an image,
+# and only from an image with no Mach-O Stage 1 at all, the Neo still installs
+# that raw pair, as it always has: it boots, but has not been shown to deep
+# sleep. An image that carries the Mach-O Stage 1 never falls back to it.
+PRE_MACHO_STAGE1 = {
+    "j700ap": BoardStage1("esp/aurora/stage1-j700.bin", 5000, None, "the MacBook Neo"),
 }
 
 
@@ -508,6 +519,8 @@ def board_stage1(device_class, os_firmware, members=(), *, common_allowed=False)
     if common_allowed and COMMON_STAGE1.member in members:
         return COMMON_STAGE1
     board = BOARD_STAGE1.get(device_class)
+    if board is None and MACHO_STAGE1 not in members:
+        board = PRE_MACHO_STAGE1.get(device_class)
     if board is None or board.os_firmware not in (None, os_firmware):
         return None
     return board
@@ -519,9 +532,11 @@ def board_stage1(device_class, os_firmware, members=(), *, common_allowed=False)
 # confined Stage 2, m1n1/boot-ctxr.bin, which aura keeps a 16 MiB slot for.
 # The payload supplies it from esp/m1n1/boot-ctxr-<board>.bin if it has one,
 # otherwise from esp/m1n1/boot-ctxr.bin; other chips never receive it. The
-# choice is by chip, never by a board list; a board in BOARD_STAGE1 (the Neo)
-# keeps the Stage 1 it was qualified with. Ported from aurora-installer
-# 7be5339 (AuraStage1Format, assemble-distribution-payload.py), MIT.
+# choice is by chip, never by a board list; a board in BOARD_STAGE1 keeps the
+# Stage 1 it was qualified with, and the Neo keeps its raw one only on an image
+# that predates the Mach-O Stage 1 (PRE_MACHO_STAGE1). Ported from
+# aurora-installer 7be5339 (AuraStage1Format, assemble-distribution-payload.py),
+# MIT.
 MACHO_STAGE1 = "esp/aurora/stage1.macho"
 CONFINED_STAGE2 = "m1n1/boot-ctxr.bin"
 MAX_CONFINED_STAGE2_BYTES = 16 << 20
@@ -531,19 +546,27 @@ ConfinedStage1 = collections.namedtuple("ConfinedStage1", "member stage2_member"
 
 def confined_stage1(device_class, chip_id, members):
     """The Mach-O Stage 1 and confined Stage 2 this Mac boots, or None when
-    its chip has no execute window or its board keeps a qualified Stage 1.
-    Refuses an execute-window Mac the payload cannot boot."""
-    if device_class in BOARD_STAGE1 or not omarchy_chip.uses_execute_window(chip_id):
-        return None
+    its chip has no execute window, its board keeps a qualified Stage 1, or
+    the payload predates the Mach-O Stage 1 (PRE_MACHO_STAGE1). Refuses an
+    execute-window Mac the payload cannot boot."""
     members = set(members)
+    pre_macho = PRE_MACHO_STAGE1.get(device_class)
+    if device_class in BOARD_STAGE1 or not omarchy_chip.uses_execute_window(chip_id):
+        if pre_macho is not None and MACHO_STAGE1 in members:
+            # Never the raw Stage 1 from an image that carries the Mach-O one.
+            raise AsahiAdapterError(
+                f"{pre_macho.macs} boots {MACHO_STAGE1}, but its chip was not read as one with an execute window")
+        return None
     if MACHO_STAGE1 not in members:
-        raise AsahiAdapterError(f"this image has no {MACHO_STAGE1} for an M4 or later Mac")
+        if pre_macho is not None:
+            return None
+        raise AsahiAdapterError(f"this image has no {MACHO_STAGE1} for an M4, A18 Pro or later Mac")
     board = device_class[:-2] if device_class.endswith("ap") else device_class
     own = f"{ESP_SOURCE}/m1n1/boot-ctxr-{board}.bin"
     shared = f"{ESP_SOURCE}/{CONFINED_STAGE2}"
     stage2 = own if own in members else shared if shared in members else None
     if stage2 is None:
-        raise AsahiAdapterError(f"this image has no {shared} for an M4 or later Mac")
+        raise AsahiAdapterError(f"this image has no {shared} for an M4, A18 Pro or later Mac")
     return ConfinedStage1(MACHO_STAGE1, stage2)
 
 
@@ -611,11 +634,17 @@ def install_board_stage1(
 ESP_SOURCE = "esp"
 ESP_STAGE2 = "esp/m1n1/boot.bin"
 
-# Boards whose Stage 2 is not the image's generic m1n1/boot.bin. One image
-# carries every board's prebuilt Stage 2: on its own board the file replaces
-# m1n1/boot.bin, and every other board drops it, so no ESP ever holds another
-# board's Stage 2.
-BOARD_STAGE2 = {"j700ap": "esp/m1n1/boot-j700.bin"}
+# The Stage 2 that goes with a PRE_MACHO_STAGE1 board's raw Stage 1, which is
+# not the image's generic m1n1/boot.bin. On its own board, from an image
+# without the Mach-O Stage 1, the file replaces m1n1/boot.bin; every other ESP
+# drops it (an image with the Mach-O Stage 1 may still carry it for older
+# engines), so no ESP ever holds another board's Stage 2.
+PRE_MACHO_STAGE2 = {"j700ap": "esp/m1n1/boot-j700.bin"}
+
+
+def board_stage2(device_class, members):
+    """The payload member this board installs as m1n1/boot.bin, or None for the generic one."""
+    return None if MACHO_STAGE1 in members else PRE_MACHO_STAGE2.get(device_class)
 
 
 def esp_board_layout(device_class, members, *, common_allowed=False, confined=None):
@@ -628,11 +657,12 @@ def esp_board_layout(device_class, members, *, common_allowed=False, confined=No
     common = common_allowed and COMMON_STAGE1.member in members
     if common and ESP_STAGE2 not in members:
         raise AsahiAdapterError(f"this common image has no {ESP_STAGE2}")
-    own = None if common else BOARD_STAGE2.get(device_class)
+    own = None if common else board_stage2(device_class, members)
     if own is not None and own not in members:
-        board = BOARD_STAGE1.get(device_class)
+        board = BOARD_STAGE1.get(device_class, PRE_MACHO_STAGE1.get(device_class))
         macs = board.macs if board is not None else device_class
         raise AsahiAdapterError(f"this image has no {own} for {macs}")
+    board_stage1_members = {board.member for board in (*BOARD_STAGE1.values(), *PRE_MACHO_STAGE1.values())}
     prefix = ESP_SOURCE + "/"
     layout = {}
     for member in members:
@@ -645,8 +675,8 @@ def esp_board_layout(device_class, members, *, common_allowed=False, confined=No
         elif member == MACHO_STAGE1 or _CONFINED_MEMBER.fullmatch(member):
             continue
         elif (member == COMMON_STAGE1.member and not common
-              or member in BOARD_STAGE2.values()
-              or (common and member in {board.member for board in BOARD_STAGE1.values()})
+              or member in PRE_MACHO_STAGE2.values()
+              or (common and member in board_stage1_members)
               or (own is not None and member == ESP_STAGE2)):
             continue
         else:
@@ -1479,14 +1509,17 @@ class AsahiStage1Adapter:
         if board is not None:
             read_board_stage1(board, self.osins.pkg.read, self.template["next_object"])
         device_class = self.installer.sysinfo.device_class
+        if board is not None and board is PRE_MACHO_STAGE1.get(device_class):
+            logging.warning("this image has no %s, so %s installs the raw Stage 1 it was first qualified "
+                            "with: it boots, but has not been shown to deep sleep", MACHO_STAGE1, board.macs)
         self.confined = confined_stage1(
             device_class, getattr(self.installer.sysinfo, "chip_id", None), esp_members)
         if self.confined is not None:
             if self.common_stage1:
-                raise AsahiAdapterError("an M4 or later Mac never boots the raw common Stage 1")
+                raise AsahiAdapterError("an M4, A18 Pro or later Mac never boots the raw common Stage 1")
             if not self.native_recovery_gui:
                 # Only the native Recovery pads the Mach-O for the window.
-                raise AsahiAdapterError("an M4 or later Mac needs the native Recovery")
+                raise AsahiAdapterError("an M4, A18 Pro or later Mac needs the native Recovery")
             read_macho_stage1(self.confined, self.osins.pkg.read)
             size = self.osins.pkg.getinfo(self.confined.stage2_member).file_size
             if not 0 < size <= MAX_CONFINED_STAGE2_BYTES:
@@ -1494,7 +1527,7 @@ class AsahiStage1Adapter:
                     f"{self.confined.stage2_member} must hold 1 byte to 16 MiB, the slot aura keeps for it")
         esp_board_layout(device_class, esp_members, common_allowed=self.common_stage1,
                          confined=self.confined)
-        stage2 = ESP_STAGE2 if self.common_stage1 else BOARD_STAGE2.get(device_class)
+        stage2 = ESP_STAGE2 if self.common_stage1 else board_stage2(device_class, esp_members)
         if stage2 is not None and self.osins.pkg.getinfo(stage2).file_size <= 0:
             raise AsahiAdapterError(f"this image has an empty {stage2}")
         self.installer.osins = self.osins
