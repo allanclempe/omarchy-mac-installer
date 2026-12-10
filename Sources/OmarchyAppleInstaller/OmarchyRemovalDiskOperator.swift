@@ -67,6 +67,26 @@
       try effectiveSafetyProbe.clearTrappedObservation()
     }
 
+    func recordInterruptedTightNotch(_ checkpoint: InterruptedTightNotchCheckpoint) throws {
+      try effectiveSafetyProbe.recordInterruptedTightNotch(checkpoint)
+    }
+
+    func clearInterruptedTightNotch() throws {
+      try effectiveSafetyProbe.clearInterruptedTightNotch()
+    }
+
+    func interruptedTightNotchState(
+      macOS: RemovalPartition,
+      target: UInt64,
+      in snapshot: RemovalSnapshot
+    ) -> InterruptedTightNotchMatchState {
+      effectiveSafetyProbe.interruptedTightNotchState(
+        macOS: macOS,
+        target: target,
+        in: snapshot
+      )
+    }
+
     /// Every journal there of an install that stopped before writing asahi/ on
     /// its ESP. Unreadable or unsuitable records prove nothing and are skipped.
     /// The directory and every file are opened without following links, and
@@ -179,6 +199,7 @@
       var containers = [RemovalContainer]()
       var rootUUID: String?
       var macOSContainerCeiling: UInt64?
+      var macOSContainerFree: UInt64?
       for raw in rawContainers {
         guard let physicalStores = raw["PhysicalStores"] as? [[String: Any]] else {
           throw invalid()
@@ -201,8 +222,10 @@
         if raw["ContainerReference"] as? String == rootReference {
           rootUUID = containerUUID
           let ceiling = try number(raw, "CapacityCeiling")
-          guard ceiling > 0 else { throw invalid() }
+          let free = try number(raw, "CapacityFree")
+          guard ceiling > 0, free <= ceiling else { throw invalid() }
           macOSContainerCeiling = ceiling
+          macOSContainerFree = free
         }
         containers.append(
           RemovalContainer(uuid: containerUUID, storeUUID: matching[0].uuid, volumes: parsed))
@@ -213,7 +236,8 @@
         diskSize: try number(diskInfo, "Size"), macOSStoreUUID: try uuid(physical, "DiskUUID"),
         macOSContainerUUID: rootUUID, partitions: parts,
         containers: containers.sorted { $0.uuid < $1.uuid },
-        macOSContainerCeiling: macOSContainerCeiling)
+        macOSContainerCeiling: macOSContainerCeiling,
+        macOSContainerFree: macOSContainerFree)
     }
 
     /// Volume UUID → volume-group UUID. A volume listed in two groups is invalid.
@@ -501,6 +525,18 @@
         else {
           throw RemovalFailure(message: "macOS storage changed before resizing. Removal stopped.")
         }
+        let actualDelta = macOS.size - bytes
+        guard
+          RemovalLayout.hasFreeSpaceMargin(
+            forNotchDelta: actualDelta,
+            containerFreeBytes: live.free
+          )
+        else {
+          throw RemovalFailure(
+            message:
+              "macOS free space dropped below the required safety margin before resizing. Close this window and review removal again."
+          )
+        }
         try requireNoActiveResize()
       }
       try mutate(["apfs", "resizeContainer", macOS.identifier, String(bytes)])
@@ -550,7 +586,7 @@
 
     private func liveContainerState(
       for macOS: RemovalPartition
-    ) throws -> (uuid: String, ceiling: UInt64) {
+    ) throws -> (uuid: String, ceiling: UInt64, free: UInt64) {
       let apfs = try plist(["apfs", "list", "-plist"])
       guard let rawContainers = apfs["Containers"] as? [[String: Any]] else {
         throw RemovalFailure(message: "macOS storage state could not be verified. Removal stopped.")
@@ -566,11 +602,13 @@
       }
       guard matching.count == 1,
         let containerUUID = try? uuid(matching[0], "APFSContainerUUID"),
-        let ceiling = try? number(matching[0], "CapacityCeiling")
+        let ceiling = try? number(matching[0], "CapacityCeiling"),
+        let free = try? number(matching[0], "CapacityFree"),
+        free <= ceiling
       else {
         throw RemovalFailure(message: "macOS storage state could not be verified. Removal stopped.")
       }
-      return (containerUUID, ceiling)
+      return (containerUUID, ceiling, free)
     }
 
     /// Commands take the BSD identifier from the snapshot just validated, after

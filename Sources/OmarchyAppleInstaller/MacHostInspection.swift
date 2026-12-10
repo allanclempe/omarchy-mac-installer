@@ -59,7 +59,8 @@
     }
 
     public var shrinkableBytes: UInt64 {
-      containerSizeBytes - minimumPreferredSizeBytes
+      containerSizeBytes > minimumPreferredSizeBytes
+        ? containerSizeBytes - minimumPreferredSizeBytes : 0
     }
 
     public var trappedContainerBytes: UInt64 {
@@ -564,9 +565,11 @@
       let isInternal = try boolean("Internal", in: root)
       let fileVault = try boolean("FileVault", in: root)
 
+      let isTrapped = physicalStoreSize > containerCeiling
+      let maxAllowedMinimum = isTrapped ? max(size, physicalStoreSize) : size
       guard size > 0, containerCeiling > 0, physicalStoreSize > 0,
         physicalStoreSize >= containerCeiling,
-        free <= size, minimum <= size
+        free <= size, minimum <= maxAllowedMinimum
       else {
         throw AppleSiliconHostInspectionError.unsupportedStorage(
           "invalid-apfs-size-relationship"

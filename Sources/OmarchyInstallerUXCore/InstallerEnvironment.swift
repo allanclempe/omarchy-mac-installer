@@ -146,6 +146,8 @@
     public let containerBytes: UInt64
     public let partitionBytes: UInt64
     public let trappedBytes: UInt64
+    public let containerFreeBytes: UInt64?
+    public let notchBlockedByLowFreeSpace: Bool
     public let physicalStoreIdentifier: String
     public let canRecoverViaRemoval: Bool
     public let topology: TrappedContainerTopology
@@ -158,6 +160,8 @@
       containerBytes: UInt64,
       partitionBytes: UInt64,
       trappedBytes: UInt64,
+      containerFreeBytes: UInt64? = nil,
+      notchBlockedByLowFreeSpace: Bool = false,
       physicalStoreIdentifier: String = "disk0s2",
       canRecoverViaRemoval: Bool,
       topology: TrappedContainerTopology
@@ -165,6 +169,8 @@
       self.containerBytes = containerBytes
       self.partitionBytes = partitionBytes
       self.trappedBytes = trappedBytes
+      self.containerFreeBytes = containerFreeBytes
+      self.notchBlockedByLowFreeSpace = notchBlockedByLowFreeSpace
       self.physicalStoreIdentifier = physicalStoreIdentifier
       self.canRecoverViaRemoval = canRecoverViaRemoval
       self.topology = topology
@@ -174,6 +180,8 @@
       containerBytes: UInt64,
       partitionBytes: UInt64,
       trappedBytes: UInt64,
+      containerFreeBytes: UInt64? = nil,
+      notchBlockedByLowFreeSpace: Bool = false,
       physicalStoreIdentifier: String = "disk0s2",
       canRecoverViaRemoval: Bool,
       middlePartitionsPresent: Bool
@@ -182,6 +190,8 @@
         containerBytes: containerBytes,
         partitionBytes: partitionBytes,
         trappedBytes: trappedBytes,
+        containerFreeBytes: containerFreeBytes,
+        notchBlockedByLowFreeSpace: notchBlockedByLowFreeSpace,
         physicalStoreIdentifier: physicalStoreIdentifier,
         canRecoverViaRemoval: canRecoverViaRemoval,
         topology: middlePartitionsPresent ? .middlePartitionsPresent : .directToRecovery

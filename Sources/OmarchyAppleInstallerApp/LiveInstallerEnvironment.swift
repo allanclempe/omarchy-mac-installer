@@ -178,6 +178,13 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
       case .unreadable:
         displayTopology = .unreadable
       }
+      let notchBlockedByLowFreeSpace =
+        !canRecoverViaRemoval
+        && HostInspectionGate.trappedNotchBlockedByLowFreeSpace(
+          partitionSize: host.storage.physicalStoreSizeBytes,
+          containerCeiling: host.storage.containerCeilingBytes,
+          containerFreeBytes: host.storage.containerFreeBytes
+        )
       return HostDisplay(
         chipAndSpace: chipAndFreeSpace,
         chipAndFreeSpace: chipAndFreeSpace,
@@ -186,6 +193,8 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
           containerBytes: host.storage.containerCeilingBytes,
           partitionBytes: host.storage.physicalStoreSizeBytes,
           trappedBytes: host.storage.trappedContainerBytes,
+          containerFreeBytes: host.storage.containerFreeBytes,
+          notchBlockedByLowFreeSpace: notchBlockedByLowFreeSpace,
           physicalStoreIdentifier: host.storage.physicalStoreIdentifier,
           canRecoverViaRemoval: canRecoverViaRemoval,
           topology: displayTopology

@@ -354,6 +354,7 @@
       let disk = fake.makeOperator()
       let snapshot = try disk.snapshot()
       XCTAssertEqual(snapshot.macOSContainerCeiling, 842_663_104_512)
+      XCTAssertEqual(snapshot.macOSContainerFree, 842_663_104_512)
 
       let notch: UInt64 = 992_514_932_736
       let reviewedCeiling: UInt64 = 842_663_104_512
@@ -376,6 +377,40 @@
           ["apfs", "resizeContainer", "disk0s2", "992514932736"],
           ["apfs", "resizeContainer", "disk0s2", "0"],
         ]
+      )
+
+      // Pre-dispatch live CapacityFree drop below safety margin refuses BEFORE
+      // spawning diskutil (avoiding -69605): 512 MiB notch reviewed at 672 MB
+      // free, then live free drops to 424,943,616 B before dispatch.
+      let tightP: UInt64 = 10_790_264_832
+      let tightC: UInt64 = 8_000_000_000
+      let notch512 = try XCTUnwrap(
+        RemovalLayout.trappedSpaceNotchBytes(
+          partitionSize: tightP, containerCeiling: tightC, containerFreeBytes: 672_407_552
+        )
+      )
+      let droppedModel = F.trappedSpace(
+        partitionSize: tightP,
+        containerCeiling: tightC,
+        containerFree: 424_943_616
+      )
+      let droppedFake = FakeDiskutil(droppedModel)
+      let droppedDisk = droppedFake.makeOperator()
+      XCTAssertThrowsError(
+        try droppedDisk.resizeContainer(
+          droppedModel.partitions[1],
+          expectedContainerUUID: droppedModel.macOSContainerUUID,
+          expectedCeiling: tightC,
+          to: notch512,
+          disk: "disk0"
+        )
+      ) { error in
+        let failure = error as? RemovalFailure
+        XCTAssertEqual(failure?.refusedBeforeCommand, true)
+      }
+      XCTAssertTrue(
+        droppedFake.log.filter { $0.first == "apfs" && $0[1] == "resizeContainer" }.isEmpty,
+        "Pre-dispatch free-space drop must emit zero resizeContainer commands"
       )
 
       // Rechecks EXACT approved container UUID and ceiling right before
@@ -917,9 +952,13 @@
             let ceiling =
               container.uuid == model.macOSContainerUUID
               ? (model.macOSContainerCeiling ?? store.size) : store.size
+            let free =
+              container.uuid == model.macOSContainerUUID
+              ? (model.macOSContainerFree ?? ceiling) : store.size
             return [
               "ContainerReference": reference(container), "APFSContainerUUID": container.uuid,
               "CapacityCeiling": ceiling,
+              "CapacityFree": free,
               "PhysicalStores": [["DeviceIdentifier": store.identifier, "DiskUUID": store.uuid]],
               "Volumes": container.volumes.map {
                 [

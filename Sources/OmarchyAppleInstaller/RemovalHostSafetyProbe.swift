@@ -55,6 +55,20 @@
     }
   }
 
+  /// Durable checkpoint written ONLY after Step 1 of a tight-free-space
+  /// trapped-space recovery (`gap < 1 GiB`) succeeds and validates post-Step-1
+  /// geometry, before Step 2 (`growContainer 0`) runs. Binds Step 2 resumption
+  /// strictly to the executed post-notch partition size and approved final
+  /// target (including any pre-existing `< 1 GiB` trailing free space) so a
+  /// refused review or manual repair can never authorize a small GPT gap.
+  struct InterruptedTightNotchCheckpoint: Equatable, Sendable, Codable {
+    let storeUUID: String
+    let containerUUID: String
+    let partitionOffset: UInt64
+    let postNotchPartitionBytes: UInt64
+    let targetMacOSBytes: UInt64
+  }
+
   /// Reads and writes `<workingDirectory>/last-install-boot-session`, checks
   /// `execution-journals/` modification times against `kern.boottime`, and
   /// manages `<workingDirectory>/trapped-space-observation.json` so
@@ -62,6 +76,7 @@
   enum InstallBootSessionMarker {
     static let fileName = "last-install-boot-session"
     static let trappedObservationFileName = "trapped-space-observation.json"
+    static let interruptedTightNotchFileName = "interrupted-tight-notch.json"
     static let executionJournalsDirectoryName = "execution-journals"
     /// Maximum age of a pre-boot observation before a fresh restart is required.
     static let maxObservationAgeSeconds: TimeInterval = 24 * 60 * 60
@@ -339,6 +354,96 @@
     static func clearTrappedObservation(in workingDirectory: URL) throws {
       try unlinkAndSyncFile(named: trappedObservationFileName, in: workingDirectory)
     }
+
+    enum InterruptedTightNotchReadResult: Equatable {
+      case absent
+      case unreadable
+      case present(InterruptedTightNotchCheckpoint)
+    }
+
+    static func readInterruptedTightNotch(
+      in workingDirectory: URL
+    ) -> InterruptedTightNotchReadResult {
+      let url = workingDirectory.appendingPathComponent(
+        interruptedTightNotchFileName, isDirectory: false
+      )
+      switch readSmallRegularFile(at: url, maxBytes: 4096) {
+      case .absent:
+        return .absent
+      case .unreadable:
+        return .unreadable
+      case .data(let data, _):
+        guard
+          let decoded = try? JSONDecoder().decode(InterruptedTightNotchCheckpoint.self, from: data),
+          let normalizedStoreUUID = normalizeUUID(decoded.storeUUID),
+          let normalizedContainerUUID = normalizeUUID(decoded.containerUUID),
+          decoded.postNotchPartitionBytes > 0,
+          decoded.targetMacOSBytes > decoded.postNotchPartitionBytes
+        else {
+          return .unreadable
+        }
+        let remainingGap = decoded.targetMacOSBytes - decoded.postNotchPartitionBytes
+        guard remainingGap >= RemovalLayout.minimumVerifiedNotchGap,
+          remainingGap < RemovalLayout.minimumFreeSpace
+        else {
+          return .unreadable
+        }
+        return .present(
+          InterruptedTightNotchCheckpoint(
+            storeUUID: normalizedStoreUUID,
+            containerUUID: normalizedContainerUUID,
+            partitionOffset: decoded.partitionOffset,
+            postNotchPartitionBytes: decoded.postNotchPartitionBytes,
+            targetMacOSBytes: decoded.targetMacOSBytes
+          )
+        )
+      }
+    }
+
+    static func writeInterruptedTightNotch(
+      _ checkpoint: InterruptedTightNotchCheckpoint,
+      in workingDirectory: URL
+    ) throws {
+      guard let normalizedStoreUUID = normalizeUUID(checkpoint.storeUUID),
+        let normalizedContainerUUID = normalizeUUID(checkpoint.containerUUID),
+        checkpoint.postNotchPartitionBytes > 0,
+        checkpoint.targetMacOSBytes > checkpoint.postNotchPartitionBytes
+      else {
+        throw AppleSiliconHostInspectionError.invalidHardwareProperty("interrupted-tight-notch")
+      }
+      let remainingGap = checkpoint.targetMacOSBytes - checkpoint.postNotchPartitionBytes
+      guard remainingGap >= RemovalLayout.minimumVerifiedNotchGap,
+        remainingGap < RemovalLayout.minimumFreeSpace
+      else {
+        throw AppleSiliconHostInspectionError.invalidHardwareProperty("interrupted-tight-notch")
+      }
+      let canonical = InterruptedTightNotchCheckpoint(
+        storeUUID: normalizedStoreUUID,
+        containerUUID: normalizedContainerUUID,
+        partitionOffset: checkpoint.partitionOffset,
+        postNotchPartitionBytes: checkpoint.postNotchPartitionBytes,
+        targetMacOSBytes: checkpoint.targetMacOSBytes
+      )
+      let encoder = JSONEncoder()
+      encoder.outputFormatting = [.sortedKeys]
+      let data = try encoder.encode(canonical)
+      let url = workingDirectory.appendingPathComponent(
+        interruptedTightNotchFileName, isDirectory: false
+      )
+      try writeRemovalRecord(data, to: url, in: workingDirectory)
+      _ = Darwin.chmod(url.path, S_IRUSR | S_IWUSR)
+    }
+
+    static func clearInterruptedTightNotch(in workingDirectory: URL) throws {
+      try unlinkAndSyncFile(named: interruptedTightNotchFileName, in: workingDirectory)
+    }
+  }
+
+  enum InterruptedTightNotchMatchState: Equatable, Sendable {
+    case absent
+    case mismatch
+    case unreadable
+    case matches(InterruptedTightNotchCheckpoint)
   }
 
   /// Injectable safety seam guarding `Remove Omarchy` against concurrent APFS
@@ -350,6 +455,13 @@
       allowRecordingObservation: Bool
     ) throws
     func clearTrappedObservation() throws
+    func recordInterruptedTightNotch(_ checkpoint: InterruptedTightNotchCheckpoint) throws
+    func clearInterruptedTightNotch() throws
+    func interruptedTightNotchState(
+      macOS: RemovalPartition,
+      target: UInt64,
+      in snapshot: RemovalSnapshot
+    ) -> InterruptedTightNotchMatchState
   }
 
   extension RemovalHostSafetyProbing {
@@ -358,6 +470,18 @@
     }
 
     func clearTrappedObservation() throws {}
+
+    func recordInterruptedTightNotch(_ checkpoint: InterruptedTightNotchCheckpoint) throws {}
+
+    func clearInterruptedTightNotch() throws {}
+
+    func interruptedTightNotchState(
+      macOS: RemovalPartition,
+      target: UInt64,
+      in snapshot: RemovalSnapshot
+    ) -> InterruptedTightNotchMatchState {
+      .absent
+    }
   }
 
   struct SystemRemovalHostSafetyProbe: RemovalHostSafetyProbing {
@@ -415,6 +539,45 @@
     func clearTrappedObservation() throws {
       guard let workingDirectory else { return }
       try clearObservation(workingDirectory)
+    }
+
+    func recordInterruptedTightNotch(_ checkpoint: InterruptedTightNotchCheckpoint) throws {
+      guard let workingDirectory else { return }
+      try InstallBootSessionMarker.writeInterruptedTightNotch(checkpoint, in: workingDirectory)
+    }
+
+    func clearInterruptedTightNotch() throws {
+      guard let workingDirectory else { return }
+      try InstallBootSessionMarker.clearInterruptedTightNotch(in: workingDirectory)
+    }
+
+    func interruptedTightNotchState(
+      macOS: RemovalPartition,
+      target: UInt64,
+      in snapshot: RemovalSnapshot
+    ) -> InterruptedTightNotchMatchState {
+      guard let workingDirectory else { return .absent }
+      switch InstallBootSessionMarker.readInterruptedTightNotch(in: workingDirectory) {
+      case .absent:
+        return .absent
+      case .unreadable:
+        return .unreadable
+      case .present(let checkpoint):
+        guard checkpoint.storeUUID.uppercased() == snapshot.macOSStoreUUID.uppercased(),
+          checkpoint.containerUUID.uppercased() == snapshot.macOSContainerUUID.uppercased(),
+          checkpoint.partitionOffset == macOS.offset,
+          let ceiling = snapshot.macOSContainerCeiling,
+          ceiling == macOS.size,
+          checkpoint.postNotchPartitionBytes == macOS.size,
+          checkpoint.targetMacOSBytes == target,
+          target > macOS.size,
+          target - macOS.size >= RemovalLayout.minimumVerifiedNotchGap,
+          target - macOS.size < RemovalLayout.minimumFreeSpace
+        else {
+          return .mismatch
+        }
+        return .matches(checkpoint)
+      }
     }
 
     func requireRebootBeforeTrappedSpaceRecovery(

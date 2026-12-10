@@ -459,6 +459,7 @@
       }
       do {
         try InstallBootSessionMarker.clearTrappedObservation(in: workingDirectory)
+        try InstallBootSessionMarker.clearInterruptedTightNotch(in: workingDirectory)
         try InstallBootSessionMarker.write(uuid: bootSessionUUID, in: workingDirectory)
       } catch {
         throw ClosedEngineHelperError.bootSessionUnavailable
@@ -894,6 +895,7 @@
       try retireExecutionJournals(
         in: workingDirectory, removal: String(name), only: only, synchronize: synchronize)
       try InstallBootSessionMarker.clearTrappedObservation(in: workingDirectory)
+      try InstallBootSessionMarker.clearInterruptedTightNotch(in: workingDirectory)
       journal["executionJournalsRetired"] = true
       try writeRemovalRecord(
         JSONSerialization.data(withJSONObject: journal, options: [.sortedKeys]), to: record,

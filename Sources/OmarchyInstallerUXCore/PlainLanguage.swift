@@ -638,6 +638,17 @@
             "Choose Installation → Remove Omarchy… from the menu bar to inspect and return the trapped space to macOS (if this layout hasn’t been recorded on an earlier boot yet, Remove Omarchy will record it and ask for one clean restart first; nothing in macOS will be deleted)."
         )
       }
+      if trapped.notchBlockedByLowFreeSpace,
+        let freeBytes = trapped.containerFreeBytes
+      {
+        return FailureDisplay(
+          headline: "macOS needs a little free space before reclaiming \(trappedText)",
+          plainDetail:
+            "Your macOS APFS container (\(container)) has \(trappedText) of trapped space inside its \(partition) partition, but only \(bytes(freeBytes)) is currently free inside macOS — too low for macOS to start automatic two-step recovery. No disk changes were made during this check.",
+          remedy:
+            "Free at least 200 MB in macOS, restart macOS if a resize was recently interrupted, then reopen Remove Omarchy (or run `diskutil apfs resizeContainer \(trapped.physicalStoreIdentifier) limits`)."
+        )
+      }
       return FailureDisplay(
         headline: "macOS storage size doesn’t match its partition",
         plainDetail:

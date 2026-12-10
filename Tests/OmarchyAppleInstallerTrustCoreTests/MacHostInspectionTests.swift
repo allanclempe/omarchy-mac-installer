@@ -81,6 +81,38 @@
       XCTAssertEqual(result.storage.trappedContainerBytes, 151_999_479_808)
     }
 
+    func testTrappedContainerAcceptsMinimumSizePreferredEqualToPhysicalStoreAboveCeiling() throws {
+      // Observed on real macOS 27.2.1 when a trapped container is near full:
+      // MinimumSizePreferred clamps to PhysicalStore.Size (P > C == APFSContainerSize).
+      let result = try makeInspector(
+        target: "J416c",
+        containerSize: 8_000_000_000,
+        containerCeiling: 8_000_000_000,
+        physicalStoreSize: 10_790_264_832,
+        freeBytes: 672_407_552,
+        minimumBytes: 10_790_264_832
+      ).inspect()
+      XCTAssertEqual(result.storage.trappedContainerBytes, 2_790_264_832)
+      XCTAssertEqual(result.storage.shrinkableBytes, 0)
+
+      // Non-trapped inconsistent report (P == C == 10 GB, APFSContainerSize == 8 GB,
+      // MinimumSizePreferred == 10 GB) MUST still fail closed.
+      let inconsistentNonTrapped = makeInspector(
+        target: "J416c",
+        containerSize: 8_000_000_000,
+        containerCeiling: 10_000_000_000,
+        physicalStoreSize: 10_000_000_000,
+        freeBytes: 2_000_000_000,
+        minimumBytes: 10_000_000_000
+      )
+      XCTAssertThrowsError(try inconsistentNonTrapped.inspect()) {
+        XCTAssertEqual(
+          $0 as? AppleSiliconHostInspectionError,
+          .unsupportedStorage("invalid-apfs-size-relationship")
+        )
+      }
+    }
+
     func testPhysicalStoreSmallerThanCeilingOrInvalidStoreInfoFailsClosed() {
       let inverted = makeInspector(
         target: "J314s",

@@ -224,12 +224,12 @@
       }
     }
 
-    func testSub1GiBTrappedContainerSkipsEngineWithNilNotchAndPreservesTrailingFreeTopology()
+    func testSubThresholdTrappedContainerSkipsEngineWithNilNotchAndPreservesTrailingFreeTopology()
       async throws
     {
       let counts = CallCounter()
       let partitionSize: UInt64 = 500_000_000_000
-      let ceiling = partitionSize - (500 * 1_048_576)
+      let ceiling = partitionSize - (16 * 1_048_576)
       let gate = HostInspectionGate(
         observeHelperWork: { .idle },
         detectActiveResize: { .none },
@@ -257,6 +257,115 @@
       XCTAssertNil(notch)
       XCTAssertTrue(canRecoverViaRemoval)
       XCTAssertEqual(counts.engineCalls, 0)
+    }
+
+    func testTightFreeSpaceTrappedContainerStepsDownNotchAndRefusesUltraLowFree() async throws {
+      let partitionSize: UInt64 = 10_790_264_832
+      let ceiling: UInt64 = 8_000_000_000
+      let tightHost = AppleSiliconHostInspection(
+        identity: AppleMacIdentity(
+          model: "Mac14,6", chip: "Apple M2 Max", deviceIdentifier: "apple,j416c"),
+        eligibility: .requiresSignedCatalog,
+        macOSVersion: "27.2.1",
+        powerSource: .ac,
+        fileVaultEnabled: false,
+        storage: APFSStorageInspection(
+          containerIdentifier: "disk4",
+          physicalStoreIdentifier: "disk0s2",
+          isInternal: true,
+          containerSizeBytes: ceiling,
+          containerFreeBytes: 424_943_616,
+          minimumPreferredSizeBytes: partitionSize,
+          physicalStoreSizeBytes: partitionSize,
+          containerCeilingBytes: ceiling
+        )
+      )
+      let tightGate = HostInspectionGate(
+        observeHelperWork: { .idle },
+        detectActiveResize: { .none },
+        inspectHost: { tightHost },
+        inspectTrappedTopology: { _ in .directToRecovery(trailingFreeBytes: 0) },
+        inspectEngine: { _ in
+          XCTFail("Engine must not run")
+          return try Self.sampleEngineOutput()
+        }
+      )
+      let tightOutcome = try await tightGate.run(
+        engineUnavailableMessage: "unavailable",
+        engineIdentityMismatchMessage: "mismatch"
+      )
+      guard case .trappedContainer(_, _, let tightNotch, let tightCanRecover) = tightOutcome else {
+        return XCTFail("Expected .trappedContainer, got \(tightOutcome)")
+      }
+      XCTAssertEqual(tightNotch, ((partitionSize - (256 << 20)) / (1 << 20)) * (1 << 20))
+      XCTAssertTrue(tightCanRecover)
+
+      let ultraLowHost = AppleSiliconHostInspection(
+        identity: tightHost.identity,
+        eligibility: .requiresSignedCatalog,
+        macOSVersion: "27.2.1",
+        powerSource: .ac,
+        fileVaultEnabled: false,
+        storage: APFSStorageInspection(
+          containerIdentifier: "disk4",
+          physicalStoreIdentifier: "disk0s2",
+          isInternal: true,
+          containerSizeBytes: ceiling,
+          containerFreeBytes: 40 << 20,
+          minimumPreferredSizeBytes: partitionSize,
+          physicalStoreSizeBytes: partitionSize,
+          containerCeilingBytes: ceiling
+        )
+      )
+      let ultraLowGate = HostInspectionGate(
+        observeHelperWork: { .idle },
+        detectActiveResize: { .none },
+        inspectHost: { ultraLowHost },
+        inspectTrappedTopology: { _ in .directToRecovery(trailingFreeBytes: 0) },
+        inspectEngine: { _ in
+          XCTFail("Engine must not run")
+          return try Self.sampleEngineOutput()
+        }
+      )
+      let ultraLowOutcome = try await ultraLowGate.run(
+        engineUnavailableMessage: "unavailable",
+        engineIdentityMismatchMessage: "mismatch"
+      )
+      guard
+        case .trappedContainer(_, _, let ultraLowNotch, let ultraLowCanRecover) = ultraLowOutcome
+      else {
+        return XCTFail("Expected .trappedContainer, got \(ultraLowOutcome)")
+      }
+      XCTAssertNil(ultraLowNotch)
+      XCTAssertFalse(ultraLowCanRecover)
+      XCTAssertTrue(
+        HostInspectionGate.trappedNotchBlockedByLowFreeSpace(
+          partitionSize: partitionSize,
+          containerCeiling: ceiling,
+          containerFreeBytes: 40 << 20
+        )
+      )
+
+      // Alignment boundary: MiB-aligned partition with 32.5 MiB trapped and
+      // 40 MiB free fits a 32 MiB notch geometrically once free space rises ->
+      // startup and Remove Omarchy MUST both report low free space (not small gap).
+      let alignedP: UInt64 = 500 * (1 << 30)
+      let boundaryC: UInt64 = alignedP - (32 << 20) - (512 << 10)
+      XCTAssertTrue(
+        HostInspectionGate.trappedNotchBlockedByLowFreeSpace(
+          partitionSize: alignedP,
+          containerCeiling: boundaryC,
+          containerFreeBytes: 40 << 20
+        )
+      )
+      // Sub-32 MiB trapped (16 MiB) with 40 MiB free -> genuinely small gap (false).
+      XCTAssertFalse(
+        HostInspectionGate.trappedNotchBlockedByLowFreeSpace(
+          partitionSize: alignedP,
+          containerCeiling: alignedP - (16 << 20),
+          containerFreeBytes: 40 << 20
+        )
+      )
     }
 
     func testActiveAPFSResizeDetectorParsesMutatingAndIgnoresReadOnlyLines() {

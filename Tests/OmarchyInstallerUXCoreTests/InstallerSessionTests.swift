@@ -283,6 +283,29 @@
         smallGapFailure.remedy?.contains("diskutil apfs resizeContainer disk1s2 limits") == true
       )
       XCTAssertFalse(smallGapFailure.remedy?.contains("disk0s2") == true)
+
+      // Ultra-low free space (including MiB-aligned 32.5 MiB trapped + 40 MiB free)
+      // tells user to free space rather than falsely claiming the gap is too small.
+      environment.host = HostDisplay(
+        chipAndSpace: "Apple M2 Max · 42 MB free",
+        supported: false,
+        trappedContainer: TrappedContainerDisplay(
+          containerBytes: 500 * (1 << 30) - (32 << 20) - (512 << 10),
+          partitionBytes: 500 * (1 << 30),
+          trappedBytes: (32 << 20) + (512 << 10),
+          containerFreeBytes: 40 << 20,
+          notchBlockedByLowFreeSpace: true,
+          physicalStoreIdentifier: "disk0s2",
+          canRecoverViaRemoval: false,
+          topology: .directToRecovery
+        )
+      )
+      await session.inspect()
+      guard case .unsupported(let lowFreeFailure) = session.phase else {
+        return XCTFail("Expected .unsupported for ultra-low free space trapped container")
+      }
+      XCTAssertTrue(lowFreeFailure.plainDetail.contains("currently free inside macOS"))
+      XCTAssertTrue(lowFreeFailure.remedy?.contains("Free at least 200 MB") == true)
     }
 
     func testActiveWorkAndUnknownWorkStatesSurfaceAccurateCopyAndAllowRetry() async {

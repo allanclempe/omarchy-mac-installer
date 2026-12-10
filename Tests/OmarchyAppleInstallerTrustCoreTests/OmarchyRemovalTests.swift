@@ -2226,29 +2226,36 @@
       let oneGiB: UInt64 = 1 << 30
       let twoGiB: UInt64 = 2 << 30
 
-      // Trapped == 0, 512 MiB, exact 1 GiB -> nil.
+      // Trapped == 0, 16 MiB, exact 32 MiB -> nil (no grow-only notch >= 32 MiB).
       XCTAssertNil(
         RemovalLayout.trappedSpaceNotchBytes(
           partitionSize: 500 * oneGiB, containerCeiling: 500 * oneGiB))
       XCTAssertNil(
         RemovalLayout.trappedSpaceNotchBytes(
-          partitionSize: 500 * oneGiB, containerCeiling: 500 * oneGiB - 512 * oneMiB))
+          partitionSize: 500 * oneGiB, containerCeiling: 500 * oneGiB - 16 * oneMiB))
       XCTAssertNil(
         RemovalLayout.trappedSpaceNotchBytes(
-          partitionSize: 500 * oneGiB, containerCeiling: 500 * oneGiB - oneGiB))
+          partitionSize: 500 * oneGiB, containerCeiling: 500 * oneGiB - 32 * oneMiB))
 
-      // Minimum eligible boundary: trapped == 1 GiB + 1 MiB -> 1 GiB fallback notch.
+      // Minimum eligible boundary: trapped == 32 MiB + 1 MiB -> 32 MiB notch.
       let minNotch = RemovalLayout.trappedSpaceNotchBytes(
+        partitionSize: 500 * oneGiB,
+        containerCeiling: 500 * oneGiB - 33 * oneMiB
+      )
+      XCTAssertEqual(minNotch, 500 * oneGiB - 32 * oneMiB)
+
+      // 1 GiB + 1 MiB trapped -> 1 GiB notch (preferred over smaller deltas).
+      let oneGiBNotch = RemovalLayout.trappedSpaceNotchBytes(
         partitionSize: 500 * oneGiB,
         containerCeiling: 500 * oneGiB - oneGiB - oneMiB
       )
-      XCTAssertEqual(minNotch, 499 * oneGiB)
+      XCTAssertEqual(oneGiBNotch, 499 * oneGiB)
 
-      // Issue #196 geometry: selects 2 GiB notch first.
+      // Issue #196 geometry with spacious free space: selects 2 GiB notch first.
       let p196: UInt64 = 994_662_584_320
       let c196: UInt64 = 842_663_104_512
       let notch196 = RemovalLayout.trappedSpaceNotchBytes(
-        partitionSize: p196, containerCeiling: c196)
+        partitionSize: p196, containerCeiling: c196, containerFreeBytes: 250 * oneGiB)
       let expected2GiB = ((p196 - twoGiB) / oneMiB) * oneMiB
       XCTAssertEqual(notch196, expected2GiB)
       XCTAssertGreaterThan(notch196!, c196)
@@ -2258,12 +2265,40 @@
       // Post-partial-Step-1 retry: C committed at P - 2 GiB aligned -> falls back to 1 GiB
       // notch (still strictly grow-only).
       let retryNotch = RemovalLayout.trappedSpaceNotchBytes(
-        partitionSize: p196, containerCeiling: expected2GiB)
+        partitionSize: p196, containerCeiling: expected2GiB, containerFreeBytes: 250 * oneGiB)
       let expected1GiB = ((p196 - oneGiB) / oneMiB) * oneMiB
       XCTAssertEqual(retryNotch, expected1GiB)
       XCTAssertGreaterThan(retryNotch!, expected2GiB)
       XCTAssertGreaterThanOrEqual(p196 - retryNotch!, oneGiB)
       XCTAssertEqual(retryNotch! % oneMiB, 0)
+
+      // Tight CapacityFree (macOS 27.2.1 -69605 boundary): steps down below 1 GiB
+      // while maintaining free-space headroom >= max(delta/4, 32 MiB).
+      let labP: UInt64 = 10_790_264_832
+      let labC: UInt64 = 8_000_000_000
+      XCTAssertEqual(
+        RemovalLayout.trappedSpaceNotchBytes(
+          partitionSize: labP, containerCeiling: labC, containerFreeBytes: 672_407_552),
+        ((labP - (512 * oneMiB)) / oneMiB) * oneMiB
+      )
+      XCTAssertEqual(
+        RemovalLayout.trappedSpaceNotchBytes(
+          partitionSize: labP, containerCeiling: labC, containerFreeBytes: 424_943_616),
+        ((labP - (256 * oneMiB)) / oneMiB) * oneMiB
+      )
+      XCTAssertEqual(
+        RemovalLayout.trappedSpaceNotchBytes(
+          partitionSize: labP, containerCeiling: labC, containerFreeBytes: 73_670_656),
+        ((labP - (32 * oneMiB)) / oneMiB) * oneMiB
+      )
+      // Ultra-low free space (< 65 MiB) refuses cleanly instead of hitting -69605.
+      XCTAssertNil(
+        RemovalLayout.trappedSpaceNotchBytes(
+          partitionSize: labP, containerCeiling: labC, containerFreeBytes: 40 * oneMiB)
+      )
+      let lowFreeMessage = RemovalText.trappedSpaceTooSmall(
+        trapped: labP - labC, partition: labP, ceiling: labC, containerFree: 40 * oneMiB)
+      XCTAssertTrue(lowFreeMessage.contains("Free at least 200 MB"))
 
       // Misaligned P rounds down to 1 MiB while preserving C < notch and P - notch >= 1 GiB.
       let misalignedP: UInt64 = 500_000_004_096
@@ -2459,6 +2494,249 @@
       )
     }
 
+    func testInterruptedTightNotchResumesThroughHelperReconciliationAndRejectsManualSmallGaps()
+      async throws
+    {
+      let oneMiB: UInt64 = 1 << 20
+      let bootTime = Date(timeIntervalSince1970: 1_760_000_000)
+      let currentBoot = UUID().uuidString
+      let priorBoot = UUID().uuidString
+      let pOrig: UInt64 = 10_790_264_832
+      let cOrig: UInt64 = 8_000_000_000
+      let tightFree: UInt64 = 424_943_616
+
+      // Counterexample A: a refused review writes trapped-space-observation.json
+      // (no resize executed). If a later manual repair leaves a 100 MiB gap ending
+      // at original P, Remove Omarchy MUST reject it and clear the stale observation.
+      do {
+        let rootA = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: rootA) }
+        let probeA = SystemRemovalHostSafetyProbe(
+          workingDirectory: rootA,
+          activeResizeDetector: ActiveAPFSResizeDetector(runPS: {
+            "1 Thu Dec 10 00:00:00 2026 /sbin/launchd\n"
+          }),
+          readBootSessionUUID: { currentBoot },
+          readBootTime: { bootTime },
+          readNow: { bootTime.addingTimeInterval(600) }
+        )
+        let trappedDisk = FakeRemovalDisk(
+          F.trappedSpace(partitionSize: pOrig, containerCeiling: cOrig, containerFree: tightFree),
+          install: nil
+        )
+        trappedDisk.safetyProbe = probeA
+        let serverA1 = ClosedEngineHelperServer(
+          workingDirectory: rootA,
+          executor: UnusedRemovalHandoffExecutor(),
+          credentialValidator: RemovalCredentials(reject: false),
+          removalDisks: trappedDisk,
+          removalAdminValidator: { _ in }
+        )
+        do {
+          _ = try await serverA1.removal(ticketID: nil, confirmation: "", authorization: nil)
+          XCTFail("Expected same-boot trapped review to refuse and record observation")
+        } catch {
+          XCTAssertTrue(error.localizedDescription.contains("Restart your Mac"))
+        }
+        let obsURL = rootA.appendingPathComponent(
+          InstallBootSessionMarker.trappedObservationFileName)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: obsURL.path))
+
+        // Age observation to look like a prior boot, then present a manual 100 MiB gap.
+        let manualGap = 100 * oneMiB
+        let manualDisk = FakeRemovalDisk(
+          F.snapshot(macOSSize: pOrig - manualGap, [.free(manualGap)]),
+          install: nil
+        )
+        let nextBootProbeA = SystemRemovalHostSafetyProbe(
+          workingDirectory: rootA,
+          activeResizeDetector: ActiveAPFSResizeDetector(runPS: {
+            "1 Thu Dec 10 00:00:00 2026 /sbin/launchd\n"
+          }),
+          readBootSessionUUID: { UUID().uuidString },
+          readBootTime: { bootTime.addingTimeInterval(1_200) },
+          readNow: { bootTime.addingTimeInterval(1_800) }
+        )
+        manualDisk.safetyProbe = nextBootProbeA
+        let serverA2 = ClosedEngineHelperServer(
+          workingDirectory: rootA,
+          executor: UnusedRemovalHandoffExecutor(),
+          credentialValidator: RemovalCredentials(reject: false),
+          removalDisks: manualDisk,
+          removalAdminValidator: { _ in }
+        )
+        do {
+          _ = try await serverA2.removal(ticketID: nil, confirmation: "", authorization: nil)
+          XCTFail("Expected unrelated manual 100 MiB gap to be rejected")
+        } catch {
+          XCTAssertTrue(error.localizedDescription.contains("too little to return"))
+        }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: obsURL.path))
+      }
+
+      // Counterexample B: trapped container with 64 MiB pre-existing trailing free
+      // space before Recovery executes a 256 MiB tight notch (leaving ~320 MiB gap,
+      // target == P + 64 MiB) and fails on Step 2. Unreconciled journal blocks;
+      // after reconciling the incomplete removal-<id>.json record, a fresh helper
+      // review + confirmation completes Step 2 to P + 64 MiB and clears the checkpoint.
+      do {
+        let rootB = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: rootB) }
+        let journals = rootB.appendingPathComponent("execution-journals", isDirectory: true)
+        try FileManager.default.createDirectory(at: journals, withIntermediateDirectories: true)
+        let journalFile = journals.appendingPathComponent(
+          String(repeating: "b", count: 64) + ".jsonl")
+        try Data("{\"sequence\":1}\n".utf8).write(to: journalFile)
+        try FileManager.default.setAttributes(
+          [.modificationDate: bootTime.addingTimeInterval(-300)],
+          ofItemAtPath: journalFile.path
+        )
+        let preExistingFree = 64 * oneMiB
+        let expectedFinalTarget = pOrig + preExistingFree
+        let initialState = F.trappedSpace(
+          partitionSize: pOrig,
+          containerCeiling: cOrig,
+          containerFree: tightFree,
+          trailingFree: preExistingFree
+        )
+        let probeB = SystemRemovalHostSafetyProbe(
+          workingDirectory: rootB,
+          activeResizeDetector: ActiveAPFSResizeDetector(runPS: {
+            "1 Thu Dec 10 00:00:00 2026 /sbin/launchd\n"
+          }),
+          readBootSessionUUID: { currentBoot },
+          readBootTime: { bootTime },
+          readNow: { bootTime.addingTimeInterval(600) }
+        )
+        let priorObs = TrappedSpaceObservation(
+          bootSessionUUID: priorBoot,
+          storeUUID: initialState.macOSStoreUUID,
+          containerUUID: initialState.macOSContainerUUID,
+          partitionOffset: initialState.partitions[1].offset,
+          partitionBytes: pOrig,
+          containerCeilingBytes: cOrig,
+          observedAtUnixSeconds: bootTime.timeIntervalSince1970 - 300
+        )
+        try InstallBootSessionMarker.writeTrappedObservation(priorObs, in: rootB)
+        let obsURL = rootB.appendingPathComponent(
+          InstallBootSessionMarker.trappedObservationFileName)
+        let checkpointURL = rootB.appendingPathComponent(
+          InstallBootSessionMarker.interruptedTightNotchFileName)
+        try FileManager.default.setAttributes(
+          [.modificationDate: bootTime.addingTimeInterval(-300)],
+          ofItemAtPath: obsURL.path
+        )
+
+        let disk1 = FakeRemovalDisk(initialState, install: nil, failAt: 2)
+        disk1.safetyProbe = probeB
+        let server1 = ClosedEngineHelperServer(
+          workingDirectory: rootB,
+          executor: UnusedRemovalHandoffExecutor(),
+          credentialValidator: RemovalCredentials(reject: false),
+          removalDisks: disk1,
+          removalAdminValidator: { _ in }
+        )
+        let review1 = try await server1.removal(
+          ticketID: nil, confirmation: "", authorization: nil)
+        let ticket1 = try XCTUnwrap(review1.ticket)
+        XCTAssertEqual(ticket1.macOSBytesAfter, expectedFinalTarget)
+
+        let failedStep2 = try await server1.removal(
+          ticketID: ticket1.id,
+          confirmation: ticket1.confirmation,
+          authorization: try authorization()
+        )
+        XCTAssertFalse(failedStep2.completed)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: obsURL.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: checkpointURL.path))
+
+        // Unreconciled incomplete removal-<id>.json blocks fresh review.
+        let disk2 = FakeRemovalDisk(disk1.state, install: nil)
+        disk2.safetyProbe = probeB
+        let uninstaller2 = RecordingSelfUninstaller(uninstallsAfterRemoval: true)
+        let server2 = ClosedEngineHelperServer(
+          workingDirectory: rootB,
+          executor: UnusedRemovalHandoffExecutor(),
+          credentialValidator: RemovalCredentials(reject: false),
+          removalDisks: disk2,
+          removalAdminValidator: { _ in },
+          selfUninstaller: uninstaller2
+        )
+        do {
+          _ = try await server2.removal(ticketID: nil, confirmation: "", authorization: nil)
+          XCTFail("Expected unreconciled incomplete removal record to block fresh review")
+        } catch {
+          XCTAssertTrue(error.localizedDescription.contains("didn’t finish"))
+        }
+
+        // Reconcile the incomplete removal-<id>.json record.
+        for entry in try FileManager.default.contentsOfDirectory(
+          at: rootB, includingPropertiesForKeys: nil)
+        where entry.lastPathComponent.hasPrefix("removal-") && entry.pathExtension == "json" {
+          try FileManager.default.removeItem(at: entry)
+        }
+
+        // Unreadable checkpoint (e.g. transient permission/I/O error) MUST refuse
+        // review WITHOUT unlinking the checkpoint file.
+        try FileManager.default.setAttributes(
+          [.posixPermissions: 0o000], ofItemAtPath: checkpointURL.path)
+        do {
+          _ = try await server2.removal(ticketID: nil, confirmation: "", authorization: nil)
+          XCTFail("Expected unreadable checkpoint to refuse review")
+        } catch {
+          XCTAssertTrue(error.localizedDescription.contains("couldn’t verify"))
+        }
+        XCTAssertTrue(
+          FileManager.default.fileExists(atPath: checkpointURL.path),
+          "Unreadable checkpoint must be preserved rather than deleted"
+        )
+        try FileManager.default.setAttributes(
+          [.posixPermissions: 0o600], ofItemAtPath: checkpointURL.path)
+
+        // Outstanding resume ticket MUST be revoked if checkpoint is cleared (e.g.
+        // by an intervening install submission) before confirmation.
+        let revokeReview = try await server2.removal(
+          ticketID: nil, confirmation: "", authorization: nil)
+        let ticketToRevoke = try XCTUnwrap(revokeReview.ticket)
+        let savedCheckpointBytes = try Data(contentsOf: checkpointURL)
+        try InstallBootSessionMarker.clearInterruptedTightNotch(in: rootB)
+        let revokedReply = try await server2.removal(
+          ticketID: ticketToRevoke.id,
+          confirmation: ticketToRevoke.confirmation,
+          authorization: try authorization()
+        )
+        XCTAssertFalse(revokedReply.completed)
+        XCTAssertTrue(revokedReply.message.contains("checkpoint changed or was cleared"))
+        XCTAssertTrue(disk2.operations.isEmpty)
+
+        // Restore checkpoint and complete Step 2: must grow to exact P + 64 MiB,
+        // clear checkpoint, retire journals, AND retain self-installed helper.
+        try savedCheckpointBytes.write(to: checkpointURL)
+        let review2 = try await server2.removal(
+          ticketID: nil, confirmation: "", authorization: nil)
+        let ticket2 = try XCTUnwrap(review2.ticket)
+        XCTAssertEqual(ticket2.kind, .freeSpace)
+        XCTAssertEqual(ticket2.macOSBytesAfter, expectedFinalTarget)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: checkpointURL.path))
+
+        let resumed = try await server2.removal(
+          ticketID: ticket2.id,
+          confirmation: ticket2.confirmation,
+          authorization: try authorization()
+        )
+        XCTAssertTrue(resumed.completed)
+        XCTAssertEqual(
+          disk2.state.partitions.first { $0.uuid == F.mac }?.size, expectedFinalTarget)
+        XCTAssertEqual(disk2.state.macOSContainerCeiling, expectedFinalTarget)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: checkpointURL.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: journals.path))
+        XCTAssertEqual(
+          uninstaller2.calls, 0,
+          "Resumed tight-notch recovery must retain a self-installed helper"
+        )
+      }
+    }
+
     func testTrappedSpaceExecutorLogsExactDurablePhasesAndRejectsFaults() throws {
       // Direct executor phase order check and snapshot count check (no duplicate
       // back-to-back snapshot between execute() and reclaimTrappedSpace()).
@@ -2472,6 +2750,27 @@
         ["reclaiming-trapped-space-step1", "returning-space-to-macos", "complete"]
       )
       XCTAssertEqual(happyDisk.snapshotCalls, 3)
+
+      // Tight free space (~405 MiB free inside trapped container): steps down to
+      // 256 MiB notch, validates Step 1 (>= 16 MiB gap), and grows to full P.
+      let tightDisk = FakeRemovalDisk(
+        F.trappedSpace(
+          partitionSize: 10_790_264_832,
+          containerCeiling: 8_000_000_000,
+          containerFree: 424_943_616
+        ),
+        install: nil
+      )
+      let tightPlan = try OmarchyRemovalPlan(disks: tightDisk)
+      let expectedTightNotch = ((UInt64(10_790_264_832) - (256 << 20)) / (1 << 20)) * (1 << 20)
+      XCTAssertEqual(tightPlan.trappedSpace?.notchBytes, expectedTightNotch)
+      try OmarchyRemovalExecutor(disks: tightDisk).execute(tightPlan) { _ in }
+      XCTAssertEqual(
+        tightDisk.operations,
+        ["resize:\(F.mac):\(expectedTightNotch)", "grow:\(F.mac)"]
+      )
+      XCTAssertEqual(tightDisk.state.partitions.first { $0.uuid == F.mac }?.size, 10_790_264_832)
+      XCTAssertEqual(tightDisk.state.macOSContainerCeiling, 10_790_264_832)
 
       // T1.4-21: If execution is interrupted after Step 1 succeeds, the helper
       // retains the incomplete removal-<id>.json record for operator review by

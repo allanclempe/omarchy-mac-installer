@@ -441,6 +441,18 @@
       self.inspectEngine = inspectEngine
     }
 
+    public static func trappedNotchBlockedByLowFreeSpace(
+      partitionSize: UInt64,
+      containerCeiling: UInt64,
+      containerFreeBytes: UInt64
+    ) -> Bool {
+      RemovalLayout.isTrappedNotchBlockedByLowFreeSpace(
+        partitionSize: partitionSize,
+        containerCeiling: containerCeiling,
+        containerFreeBytes: containerFreeBytes
+      )
+    }
+
     public func run(
       engineUnavailableMessage: String,
       engineIdentityMismatchMessage: String
@@ -477,7 +489,8 @@
         let topology = await inspectTrappedTopology(host)
         let notchBytes = RemovalLayout.trappedSpaceNotchBytes(
           partitionSize: host.storage.physicalStoreSizeBytes,
-          containerCeiling: host.storage.containerCeilingBytes
+          containerCeiling: host.storage.containerCeilingBytes,
+          containerFreeBytes: host.storage.containerFreeBytes
         )
         let canRecoverViaRemoval: Bool
         switch topology {

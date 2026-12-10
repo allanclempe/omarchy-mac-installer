@@ -174,6 +174,11 @@
     /// `RemovalContainer` so `validate(..., expanded: true)` container equality
     /// never breaks when `growContainer` increases `CapacityCeiling`.
     var macOSContainerCeiling: UInt64?
+    /// APFS `CapacityFree` for the running macOS container, used to size a
+    /// trapped-space Step 1 notch below Apple `storagekitd`'s `-69605` free-space
+    /// check (never compared in `validate(.unchanged)` because live free space
+    /// fluctuates on a running boot volume).
+    var macOSContainerFree: UInt64?
 
     init(
       disk: String,
@@ -183,7 +188,8 @@
       macOSContainerUUID: String,
       partitions: [RemovalPartition],
       containers: [RemovalContainer],
-      macOSContainerCeiling: UInt64? = nil
+      macOSContainerCeiling: UInt64? = nil,
+      macOSContainerFree: UInt64? = nil
     ) {
       self.disk = disk
       self.devicePath = devicePath
@@ -193,6 +199,7 @@
       self.partitions = partitions
       self.containers = containers
       self.macOSContainerCeiling = macOSContainerCeiling
+      self.macOSContainerFree = macOSContainerFree
     }
   }
 
@@ -251,14 +258,22 @@
     /// Non-nil whenever the reviewed macOS APFS container had trapped space
     /// (`0 < C < P`), across `.trappedSpace`, `.freeSpace`, and `.installation`.
     let trappedSpace: TrappedSpacePlan?
+    /// Non-nil when this `.freeSpace` plan resumes Step 2 of a verified
+    /// interrupted tight-notch recovery (`< 1 GiB` gap); revalidated at
+    /// confirmation so clearing the checkpoint revokes any outstanding ticket,
+    /// and retains a self-installed helper on completion.
+    let tightNotchResumeCheckpoint: InterruptedTightNotchCheckpoint?
 
     /// True whenever the reviewed macOS APFS container had trapped space (`C < P`),
     /// regardless of whether removal is `.trappedSpace`, `.freeSpace`, or `.installation`.
     var requiresTrappedSpaceRebootGate: Bool { trappedSpace != nil }
 
-    /// True when the plan is a trapped-space recovery (2-step notch or mixed
-    /// trailing-gap + trapped-ceiling grow) rather than deleting an Omarchy install.
-    var isTrappedSpaceRecovery: Bool { kind == .freeSpace && trappedSpace != nil }
+    /// True when the plan is a trapped-space recovery (2-step notch, mixed
+    /// trailing-gap + trapped-ceiling grow, or resumed Step 2 of a verified
+    /// interrupted tight-notch recovery) rather than deleting an Omarchy install.
+    var isTrappedSpaceRecovery: Bool {
+      kind == .freeSpace && (trappedSpace != nil || tightNotchResumeCheckpoint != nil)
+    }
 
     private static func trappedGeometry(
       in snapshot: RemovalSnapshot,
@@ -287,7 +302,11 @@
       self.snapshot = snapshot
       // When the live macOS container is healthy (not trapped), clear any stale
       // pre-boot trapped-space observation so an earlier externally repaired
-      // incident can never authorize a later same-boot recovery.
+      // incident can never authorize a later same-boot recovery. Also inspect
+      // any tight-notch Step 1 checkpoint: preserve it on an exact match or an
+      // unreadable I/O error (refusing review instead of erasing proof), and
+      // unlink it only on a verified geometry mismatch.
+      var verifiedTightNotchResume: InterruptedTightNotchCheckpoint?
       if let liveMacOS = snapshot.partitions.first(where: { $0.uuid == snapshot.macOSStoreUUID }),
         let ceiling = snapshot.macOSContainerCeiling,
         ceiling == liveMacOS.size
@@ -297,8 +316,41 @@
         } catch {
           throw RemovalFailure(message: RemovalText.rebootStateUnverifiable)
         }
+        let sortedParts = snapshot.partitions.sorted { $0.offset < $1.offset }
+        let candidateTarget: UInt64 = {
+          guard sortedParts.count == 3,
+            sortedParts[0].type == "Apple_APFS_ISC",
+            sortedParts[1].uuid == liveMacOS.uuid,
+            sortedParts[2].type == "Apple_APFS_Recovery",
+            sortedParts[2].offset >= liveMacOS.end
+          else { return liveMacOS.size }
+          return sortedParts[2].offset - liveMacOS.offset
+        }()
+        switch disks.interruptedTightNotchState(
+          macOS: liveMacOS,
+          target: candidateTarget,
+          in: snapshot
+        ) {
+        case .matches(let checkpoint):
+          verifiedTightNotchResume = checkpoint
+        case .unreadable:
+          throw RemovalFailure(message: RemovalText.rebootStateUnverifiable)
+        case .mismatch:
+          do {
+            try disks.clearInterruptedTightNotch()
+          } catch {
+            throw RemovalFailure(message: RemovalText.rebootStateUnverifiable)
+          }
+        case .absent:
+          break
+        }
       }
-      switch try RemovalLayout.recognize(snapshot) {
+      let recognized = try RemovalLayout.recognize(snapshot) { macOS, target in
+        guard let checkpoint = verifiedTightNotchResume else { return false }
+        return checkpoint.postNotchPartitionBytes == macOS.size
+          && checkpoint.targetMacOSBytes == target
+      }
+      switch recognized {
       case .freeSpace(let macOS, let target, let trappedCeiling):
         if let trappedCeiling {
           try disks.requireRebootBeforeTrappedSpaceRecovery(
@@ -323,6 +375,10 @@
         trappedSpace = trappedCeiling.map {
           TrappedSpacePlan(initialCeiling: $0, notchBytes: nil)
         }
+        tightNotchResumeCheckpoint =
+          (trappedCeiling == nil && target > macOS.size
+            && target - macOS.size < RemovalLayout.minimumFreeSpace)
+          ? verifiedTightNotchResume : nil
       case .trappedSpace(let macOS, let ceiling, let notch, let target):
         try disks.requireRebootBeforeTrappedSpaceRecovery(
           for: Self.trappedGeometry(in: snapshot, macOS: macOS, ceiling: ceiling)
@@ -335,6 +391,7 @@
         targetMacOSBytes = target
         startup = nil
         trappedSpace = TrappedSpacePlan(initialCeiling: ceiling, notchBytes: notch)
+        tightNotchResumeCheckpoint = nil
       case .installation(let found, let macOS, let target, let trappedCeiling):
         if let trappedCeiling {
           try disks.requireRebootBeforeTrappedSpaceRecovery(
@@ -366,6 +423,7 @@
         trappedSpace = trappedCeiling.map {
           TrappedSpacePlan(initialCeiling: $0, notchBytes: nil)
         }
+        tightNotchResumeCheckpoint = nil
       }
     }
 
@@ -564,13 +622,18 @@
           throw RemovalFailure(
             message: "macOS APFS container ceiling did not match its partition after step 1.")
         }
+        let expectedGap = macOS.size - notchBytes
+        let requiredGap =
+          expectedGap >= RemovalLayout.minimumFreeSpace
+          ? RemovalLayout.minimumFreeSpace
+          : RemovalLayout.minimumVerifiedNotchGap
         let sorted = current.partitions.sorted { $0.offset < $1.offset }
         guard let recovery = sorted.last,
           recovery.offset >= actual.end,
-          recovery.offset - actual.end >= RemovalLayout.minimumFreeSpace
+          recovery.offset - actual.end >= requiredGap
         else {
           throw RemovalFailure(
-            message: "Step 1 did not leave at least 1 GiB of free space before Apple Recovery.")
+            message: "Step 1 did not leave enough free space before Apple Recovery.")
         }
         expected[index].size = actual.size
       case .trappedComplete:
@@ -616,6 +679,13 @@
       allowRecordingObservation: Bool
     ) throws
     func clearTrappedObservation() throws
+    func recordInterruptedTightNotch(_ checkpoint: InterruptedTightNotchCheckpoint) throws
+    func clearInterruptedTightNotch() throws
+    func interruptedTightNotchState(
+      macOS: RemovalPartition,
+      target: UInt64,
+      in snapshot: RemovalSnapshot
+    ) -> InterruptedTightNotchMatchState
     func snapshot() throws -> RemovalSnapshot
     func evidence(for installation: RemovalInstallation, disk: String) throws -> RemovalEvidence
     func startup(_ snapshot: RemovalSnapshot) throws -> RemovalStartup
@@ -654,6 +724,15 @@
       try requireRebootBeforeTrappedSpaceRecovery(for: geometry, allowRecordingObservation: true)
     }
     func clearTrappedObservation() throws {}
+    func recordInterruptedTightNotch(_ checkpoint: InterruptedTightNotchCheckpoint) throws {}
+    func clearInterruptedTightNotch() throws {}
+    func interruptedTightNotchState(
+      macOS: RemovalPartition,
+      target: UInt64,
+      in snapshot: RemovalSnapshot
+    ) -> InterruptedTightNotchMatchState {
+      .absent
+    }
     func resizeContainer(
       _ macOS: RemovalPartition,
       expectedContainerUUID: String,
@@ -695,6 +774,22 @@
           ),
           allowRecordingObservation: false
         )
+      }
+      if let expectedCheckpoint = plan.tightNotchResumeCheckpoint {
+        let liveMacOS = try plan.live(plan.macOS, in: first)
+        guard
+          disks.interruptedTightNotchState(
+            macOS: liveMacOS,
+            target: plan.targetMacOSBytes,
+            in: first
+          ) == .matches(expectedCheckpoint)
+        else {
+          throw RemovalFailure(
+            message:
+              "The earlier trapped-space recovery checkpoint changed or was cleared. Close this window and review removal again.",
+            nothingDeleted: true
+          )
+        }
       }
       if let notchBytes = plan.trappedSpace?.notchBytes {
         try reclaimTrappedSpace(
@@ -806,6 +901,19 @@
       else {
         throw RemovalFailure(message: "The disk layout changed unexpectedly. Removal stopped.")
       }
+      if plan.targetMacOSBytes > postNotchMacOS.size,
+        plan.targetMacOSBytes - postNotchMacOS.size < RemovalLayout.minimumFreeSpace
+      {
+        try disks.recordInterruptedTightNotch(
+          InterruptedTightNotchCheckpoint(
+            storeUUID: afterStep1.macOSStoreUUID,
+            containerUUID: afterStep1.macOSContainerUUID,
+            partitionOffset: postNotchMacOS.offset,
+            postNotchPartitionBytes: postNotchMacOS.size,
+            targetMacOSBytes: plan.targetMacOSBytes
+          )
+        )
+      }
       try record("returning-space-to-macos")
       guard !disks.hasActiveResizeProcess() else {
         throw RemovalFailure(message: RemovalText.activeResizeRunningStopped)
@@ -824,6 +932,7 @@
         throw RemovalFailure(message: RemovalText.activeResizeRunningStopped)
       }
       try plan.validate(disks.snapshot(), removed: [], macOSMode: .trappedComplete)
+      try? disks.clearInterruptedTightNotch()
       try record("complete")
     }
 
@@ -970,9 +1079,8 @@
         throw RemovalFailure(message: RemovalText.activeResizeRunningStopped)
       }
       try plan.validate(disks.snapshot(), removed: removed, expanded: true)
-      if plan.trappedSpace != nil {
-        try? disks.clearTrappedObservation()
-      }
+      try? disks.clearTrappedObservation()
+      try? disks.clearInterruptedTightNotch()
       try record("complete")
     }
 

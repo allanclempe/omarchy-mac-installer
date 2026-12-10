@@ -44,7 +44,8 @@
     static func snapshot(
       macOSSize: UInt64, _ rows: [Row], extraContainers: [RemovalContainer] = [],
       installs: [Install] = [],
-      macOSContainerCeiling: UInt64? = nil
+      macOSContainerCeiling: UInt64? = nil,
+      macOSContainerFree: UInt64? = nil
     ) -> RemovalSnapshot {
       var offset: UInt64 = 24_576
       var parts = [RemovalPartition]()
@@ -81,11 +82,13 @@
           install.stub, name: install.name, group: install.group, disk: 4 + index,
           uuid: id(800 + index))
       }
+      let ceiling = macOSContainerCeiling ?? macOSSize
       return RemovalSnapshot(
         disk: "disk0", devicePath: "IODeviceTree:/arm-io/ans", diskSize: offset + 20_480,
         macOSStoreUUID: mac, macOSContainerUUID: macContainer, partitions: parts,
         containers: ([macOS] + stubs + extraContainers).sorted { $0.uuid < $1.uuid },
-        macOSContainerCeiling: macOSContainerCeiling ?? macOSSize)
+        macOSContainerCeiling: ceiling,
+        macOSContainerFree: macOSContainerFree ?? ceiling)
     }
 
     static func stubContainer(
@@ -197,12 +200,14 @@
     static func trappedSpace(
       partitionSize: UInt64 = 994_662_584_320,
       containerCeiling: UInt64 = 842_663_104_512,
+      containerFree: UInt64? = nil,
       trailingFree: UInt64 = 0
     ) -> RemovalSnapshot {
       snapshot(
         macOSSize: partitionSize,
         trailingFree > 0 ? [.free(trailingFree)] : [],
-        macOSContainerCeiling: containerCeiling
+        macOSContainerCeiling: containerCeiling,
+        macOSContainerFree: containerFree
       )
     }
 
@@ -355,6 +360,19 @@
     }
     func clearTrappedObservation() throws {
       try safetyProbe.clearTrappedObservation()
+    }
+    func recordInterruptedTightNotch(_ checkpoint: InterruptedTightNotchCheckpoint) throws {
+      try safetyProbe.recordInterruptedTightNotch(checkpoint)
+    }
+    func clearInterruptedTightNotch() throws {
+      try safetyProbe.clearInterruptedTightNotch()
+    }
+    func interruptedTightNotchState(
+      macOS: RemovalPartition,
+      target: UInt64,
+      in snapshot: RemovalSnapshot
+    ) -> InterruptedTightNotchMatchState {
+      safetyProbe.interruptedTightNotchState(macOS: macOS, target: target, in: snapshot)
     }
     func snapshot() throws -> RemovalSnapshot {
       snapshotCalls += 1
