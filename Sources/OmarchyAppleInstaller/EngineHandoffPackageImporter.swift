@@ -318,18 +318,27 @@
       )
       var hasher = SHA256()
       var size: UInt64 = 0
-      while let chunk = try readArtifactChunk(role, sourceHandle, 1_048_576),
-        !chunk.isEmpty
-      {
-        let (updatedSize, overflow) = size.addingReportingOverflow(
-          UInt64(chunk.count)
-        )
-        guard !overflow, updatedSize <= artifact.sizeBytes else {
-          throw EngineHandoffImportError.sizeMismatch(role)
+      while true {
+        // Drain bridged NSData buffers each iteration so multi-GB imports keep
+        // constant memory instead of pinning the whole payload in the helper.
+        let hasMore: Bool = try autoreleasepool {
+          guard let chunk = try readArtifactChunk(role, sourceHandle, 1_048_576),
+            !chunk.isEmpty
+          else {
+            return false
+          }
+          let (updatedSize, overflow) = size.addingReportingOverflow(
+            UInt64(chunk.count)
+          )
+          guard !overflow, updatedSize <= artifact.sizeBytes else {
+            throw EngineHandoffImportError.sizeMismatch(role)
+          }
+          try targetHandle.write(contentsOf: chunk)
+          hasher.update(data: chunk)
+          size = updatedSize
+          return true
         }
-        try targetHandle.write(contentsOf: chunk)
-        hasher.update(data: chunk)
-        size = updatedSize
+        if !hasMore { break }
       }
       try targetHandle.synchronize()
       try targetHandle.close()

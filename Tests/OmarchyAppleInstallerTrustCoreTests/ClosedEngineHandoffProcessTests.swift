@@ -80,6 +80,77 @@
         ])
     }
 
+    func testNonAlignedMultiChunkPayloadCopiesByteIdenticallyWithoutLeakingFileDescriptors()
+      async throws
+    {
+      // Exceed two 4 MiB clone-verification chunks so the loop reads at least three chunks.
+      let payloadSize = 9 * 1_048_576 + 137
+      var payload = Data(count: payloadSize)
+      payload.withUnsafeMutableBytes { buffer in
+        guard let base = buffer.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
+        for index in 0..<payloadSize {
+          base[index] = UInt8(truncatingIfNeeded: (index &* 17) ^ (index >> 7))
+        }
+      }
+      let fixture = try makeFixture(payloadData: payload)
+      defer { try? FileManager.default.removeItem(at: fixture.root) }
+      let submitter = RecordingHandoffSubmitter(transcript: fixture.executionTranscript)
+      let process = ClosedEngineHandoffProcess(
+        assets: fixture.assets,
+        handoffDirectory: fixture.handoffDirectory,
+        submitter: submitter,
+        authorization: try machineOwnerAuthorization(),
+        restoreImage: fixture.restoreImage,
+        recoveryTemplate: nil
+      )
+
+      let result = try await ClosedEngineProcessAdapter().execute(
+        fixture.request,
+        approval: fixture.approval,
+        authorization: GrantedEngineAuthorization(),
+        process: process
+      )
+
+      XCTAssertEqual(result.completion, .awaitingRecovery)
+      let recordedSnapshot = await submitter.snapshot
+      let snapshot = try XCTUnwrap(recordedSnapshot)
+      XCTAssertEqual(snapshot.payload.count, payloadSize)
+      XCTAssertEqual(snapshot.payload, payload)
+      XCTAssertEqual(
+        try openFileDescriptors(under: fixture.root),
+        [],
+        "Handoff left open file descriptors under the fixture directory"
+      )
+    }
+
+    private func openFileDescriptors(under directory: URL) throws -> [String] {
+      let canonicalDirectory: String
+      if let resolved = realpath(directory.path, nil) {
+        defer { free(resolved) }
+        canonicalDirectory = String(cString: resolved)
+      } else {
+        canonicalDirectory = directory.standardizedFileURL.resolvingSymlinksInPath().path
+      }
+      let prefix =
+        canonicalDirectory.hasSuffix("/") ? canonicalDirectory : canonicalDirectory + "/"
+      let entries = try FileManager.default.contentsOfDirectory(atPath: "/dev/fd")
+      var matches: [String] = []
+      var buffer = [CChar](repeating: 0, count: Int(MAXPATHLEN))
+      for entry in entries {
+        guard let descriptor = Int32(entry) else { continue }
+        let resolvedPath: String? = buffer.withUnsafeMutableBufferPointer { pointer in
+          guard let base = pointer.baseAddress else { return nil }
+          base[0] = 0
+          guard fcntl(descriptor, F_GETPATH, base) == 0 else { return nil }
+          return String(cString: base)
+        }
+        if let resolvedPath, resolvedPath == canonicalDirectory || resolvedPath.hasPrefix(prefix) {
+          matches.append(resolvedPath)
+        }
+      }
+      return matches
+    }
+
     func testRecoveryTemplateOnlyTravelsWithLegacyImage() async throws {
       for imageNativeRecovery in [false, true] {
         let fixture = try makeFixture(imageNativeRecovery: imageNativeRecovery)
@@ -402,187 +473,193 @@
       repair: Bool = false,
       replace: Bool = false,
       strayRepairManifestAsset: Bool = false,
-      imageNativeRecovery: Bool = false
+      imageNativeRecovery: Bool = false,
+      payloadData: Data = Data("payload".utf8)
     ) throws -> HandoffFixture {
       let root = FileManager.default.temporaryDirectory.appendingPathComponent(
         "omarchy-handoff-tests-\(UUID().uuidString.lowercased())",
         isDirectory: true
       )
-      try FileManager.default.createDirectory(
-        at: root,
-        withIntermediateDirectories: false,
-        attributes: [.posixPermissions: 0o700]
-      )
-      let handoffDirectory = root.appendingPathComponent(
-        "handoffs",
-        isDirectory: true
-      )
-      try FileManager.default.createDirectory(
-        at: handoffDirectory,
-        withIntermediateDirectories: false,
-        attributes: [.posixPermissions: 0o700]
-      )
-
-      let engine = Data("engine-a".utf8)
-      let metadata =
-        imageNativeRecovery
-        ? Data(
-          #"{"os_list":[{"omarchy_target":"apple-silicon-full-os","recovery_gui":"omarchy-native-v1"}]}"#
-            .utf8)
-        : Data(#"{"os_list":[{"omarchy_target":"apple-silicon-full-os"}]}"#.utf8)
-      let payload = Data("payload".utf8)
-      let restoreImageBytes = Data("signed decoder".utf8)
-      let restoreImage = root.appendingPathComponent("Helpers/\(RestoreImageHelper.fileName)")
-      try FileManager.default.createDirectory(
-        at: restoreImage.deletingLastPathComponent(), withIntermediateDirectories: false)
-      try restoreImageBytes.write(to: restoreImage)
-      try FileManager.default.setAttributes(
-        [.posixPermissions: 0o755], ofItemAtPath: restoreImage.path)
-      let repairManifest = Data("{\"operation\":\"repair-installed-system\"}".utf8)
-      let engineArtifact = try artifact(
-        role: "engine",
-        name: "engine.tar.gz",
-        data: engine
-      )
-      let metadataArtifact = try artifact(
-        role: "metadata",
-        name: "installer-data.json",
-        data: metadata
-      )
-      let payloadArtifact = try artifact(
-        role: "payload",
-        name: "omarchy.img.zst",
-        data: payload
-      )
-      let repairArtifact = try artifact(
-        role: "repair-manifest",
-        name: "repair.json",
-        data: repairManifest
-      )
-      let engineURL = root.appendingPathComponent(engineArtifact.fileName)
-      let metadataURL = root.appendingPathComponent(metadataArtifact.fileName)
-      let payloadURL = root.appendingPathComponent(payloadArtifact.fileName)
-      let repairURL = root.appendingPathComponent(repairArtifact.fileName)
-      try writePrivate(
-        corruptEngine ? Data("engine-b".utf8) : engine,
-        to: engineURL
-      )
-      try writePrivate(metadata, to: metadataURL)
-      if symlinkPayload {
-        let target = root.appendingPathComponent("payload-target")
-        try writePrivate(payload, to: target)
-        try FileManager.default.createSymbolicLink(
-          at: payloadURL,
-          withDestinationURL: target
+      do {
+        try FileManager.default.createDirectory(
+          at: root,
+          withIntermediateDirectories: false,
+          attributes: [.posixPermissions: 0o700]
         )
-      } else {
-        try writePrivate(payload, to: payloadURL)
-      }
-      if repair || strayRepairManifestAsset {
-        try writePrivate(repairManifest, to: repairURL)
-      }
+        let handoffDirectory = root.appendingPathComponent(
+          "handoffs",
+          isDirectory: true
+        )
+        try FileManager.default.createDirectory(
+          at: handoffDirectory,
+          withIntermediateDirectories: false,
+          attributes: [.posixPermissions: 0o700]
+        )
 
-      let delivery = PinnedInstallerDelivery(
-        engine: engineArtifact,
-        metadata: metadataArtifact,
-        payload: payloadArtifact,
-        repairManifest: repair ? repairArtifact : nil
-      )
-      let record = PinnedInstallerRecord(
-        deviceIdentifier: "apple,j314s",
-        operation: repair ? "repair-installed-system" : "install",
-        asahiInstallerTag: "v0.9.0",
-        asahiInstallerRevision: String(repeating: "a", count: 40),
-        asahiInstallerDataRevision: String(repeating: "b", count: 40),
-        downstreamRevision: String(repeating: "c", count: 40),
-        engineVersion: "v0.9.0-omarchy.2",
-        engineDigest: engineArtifact.expectedDigest,
-        metadataDigest: metadataArtifact.expectedDigest,
-        payloadDigest: payloadArtifact.expectedDigest,
-        repairManifestDigest: repair ? repairArtifact.expectedDigest : nil,
-        evidenceRevision: "evidence-handoff",
-        delivery: delivery
-      )
-      let catalog = catalogPayload(
-        record: record,
-        engine: engineArtifact,
-        metadata: metadataArtifact,
-        payload: payloadArtifact,
-        repairManifest: repair ? repairArtifact : nil
-      )
-      let privateKey = Curve25519.Signing.PrivateKey()
-      let signature = try privateKey.signature(for: catalog)
-      let publicKey = privateKey.publicKey.rawRepresentation
-      let trustRoot = try AppOwnedTrustRoot(
-        rawRepresentation: publicKey,
-        expectedFingerprint: digest(publicKey)
-      )
-      let catalogIdentity = try AcceptedCatalogIdentity(
-        sequence: 40,
-        payloadDigest: digest(catalog)
-      )
-      let transcript = transcript(
-        candidateKind: repair ? "repair" : replace ? "replace" : "free",
-        engineDigest: record.engineDigest,
-        metadataDigest: record.metadataDigest,
-        payloadDigest: record.payloadDigest,
-        repairManifestDigest: record.repairManifestDigest
-      )
-      let request = ClosedEngineCandidateRequest(
-        planningTranscript: transcript.planning,
-        catalogPayload: catalog,
-        catalogSignature: signature,
-        trustRoot: trustRoot,
-        validationTime: now,
-        expectedChannel: nil
-      )
-      let identity = try ClosedEngineProcessAdapter().candidateIdentity(
-        for: request
-      )
-      let assets = PreparedInstallerAssets(
-        catalogIdentity: catalogIdentity,
-        installer: record,
-        engine: StagedInstallerArtifact(
-          artifact: engineArtifact,
-          fileURL: engineURL,
-          reusedExistingFile: false
-        ),
-        metadata: StagedInstallerArtifact(
-          artifact: metadataArtifact,
-          fileURL: metadataURL,
-          reusedExistingFile: false
-        ),
-        payload: StagedInstallerArtifact(
-          artifact: payloadArtifact,
-          fileURL: payloadURL,
-          reusedExistingFile: false
-        ),
-        repairManifest: repair || strayRepairManifestAsset
-          ? StagedInstallerArtifact(
-            artifact: repairArtifact,
-            fileURL: repairURL,
-            reusedExistingFile: false
+        let engine = Data("engine-a".utf8)
+        let metadata =
+          imageNativeRecovery
+          ? Data(
+            #"{"os_list":[{"omarchy_target":"apple-silicon-full-os","recovery_gui":"omarchy-native-v1"}]}"#
+              .utf8)
+          : Data(#"{"os_list":[{"omarchy_target":"apple-silicon-full-os"}]}"#.utf8)
+        let payload = payloadData
+        let restoreImageBytes = Data("signed decoder".utf8)
+        let restoreImage = root.appendingPathComponent("Helpers/\(RestoreImageHelper.fileName)")
+        try FileManager.default.createDirectory(
+          at: restoreImage.deletingLastPathComponent(), withIntermediateDirectories: false)
+        try restoreImageBytes.write(to: restoreImage)
+        try FileManager.default.setAttributes(
+          [.posixPermissions: 0o755], ofItemAtPath: restoreImage.path)
+        let repairManifest = Data("{\"operation\":\"repair-installed-system\"}".utf8)
+        let engineArtifact = try artifact(
+          role: "engine",
+          name: "engine.tar.gz",
+          data: engine
+        )
+        let metadataArtifact = try artifact(
+          role: "metadata",
+          name: "installer-data.json",
+          data: metadata
+        )
+        let payloadArtifact = try artifact(
+          role: "payload",
+          name: "omarchy.img.zst",
+          data: payload
+        )
+        let repairArtifact = try artifact(
+          role: "repair-manifest",
+          name: "repair.json",
+          data: repairManifest
+        )
+        let engineURL = root.appendingPathComponent(engineArtifact.fileName)
+        let metadataURL = root.appendingPathComponent(metadataArtifact.fileName)
+        let payloadURL = root.appendingPathComponent(payloadArtifact.fileName)
+        let repairURL = root.appendingPathComponent(repairArtifact.fileName)
+        try writePrivate(
+          corruptEngine ? Data("engine-b".utf8) : engine,
+          to: engineURL
+        )
+        try writePrivate(metadata, to: metadataURL)
+        if symlinkPayload {
+          let target = root.appendingPathComponent("payload-target")
+          try writePrivate(payload, to: target)
+          try FileManager.default.createSymbolicLink(
+            at: payloadURL,
+            withDestinationURL: target
           )
-          : nil
-      )
-      return HandoffFixture(
-        root: root,
-        handoffDirectory: handoffDirectory,
-        request: request,
-        approval: CandidateBoundPlanApproval(
-          identity: identity,
-          approvedBindingDigest: identity.bindingDigest
-        ),
-        assets: assets,
-        executionTranscript: transcript.execution,
-        planDigest: transcript.planDigest,
-        engine: engine,
-        metadata: metadata,
-        payload: payload,
-        repairManifest: repair ? repairManifest : nil,
-        restoreImage: restoreImage,
-        restoreImageBytes: restoreImageBytes
-      )
+        } else {
+          try writePrivate(payload, to: payloadURL)
+        }
+        if repair || strayRepairManifestAsset {
+          try writePrivate(repairManifest, to: repairURL)
+        }
+
+        let delivery = PinnedInstallerDelivery(
+          engine: engineArtifact,
+          metadata: metadataArtifact,
+          payload: payloadArtifact,
+          repairManifest: repair ? repairArtifact : nil
+        )
+        let record = PinnedInstallerRecord(
+          deviceIdentifier: "apple,j314s",
+          operation: repair ? "repair-installed-system" : "install",
+          asahiInstallerTag: "v0.9.0",
+          asahiInstallerRevision: String(repeating: "a", count: 40),
+          asahiInstallerDataRevision: String(repeating: "b", count: 40),
+          downstreamRevision: String(repeating: "c", count: 40),
+          engineVersion: "v0.9.0-omarchy.2",
+          engineDigest: engineArtifact.expectedDigest,
+          metadataDigest: metadataArtifact.expectedDigest,
+          payloadDigest: payloadArtifact.expectedDigest,
+          repairManifestDigest: repair ? repairArtifact.expectedDigest : nil,
+          evidenceRevision: "evidence-handoff",
+          delivery: delivery
+        )
+        let catalog = catalogPayload(
+          record: record,
+          engine: engineArtifact,
+          metadata: metadataArtifact,
+          payload: payloadArtifact,
+          repairManifest: repair ? repairArtifact : nil
+        )
+        let privateKey = Curve25519.Signing.PrivateKey()
+        let signature = try privateKey.signature(for: catalog)
+        let publicKey = privateKey.publicKey.rawRepresentation
+        let trustRoot = try AppOwnedTrustRoot(
+          rawRepresentation: publicKey,
+          expectedFingerprint: digest(publicKey)
+        )
+        let catalogIdentity = try AcceptedCatalogIdentity(
+          sequence: 40,
+          payloadDigest: digest(catalog)
+        )
+        let transcript = transcript(
+          candidateKind: repair ? "repair" : replace ? "replace" : "free",
+          engineDigest: record.engineDigest,
+          metadataDigest: record.metadataDigest,
+          payloadDigest: record.payloadDigest,
+          repairManifestDigest: record.repairManifestDigest
+        )
+        let request = ClosedEngineCandidateRequest(
+          planningTranscript: transcript.planning,
+          catalogPayload: catalog,
+          catalogSignature: signature,
+          trustRoot: trustRoot,
+          validationTime: now,
+          expectedChannel: nil
+        )
+        let identity = try ClosedEngineProcessAdapter().candidateIdentity(
+          for: request
+        )
+        let assets = PreparedInstallerAssets(
+          catalogIdentity: catalogIdentity,
+          installer: record,
+          engine: StagedInstallerArtifact(
+            artifact: engineArtifact,
+            fileURL: engineURL,
+            reusedExistingFile: false
+          ),
+          metadata: StagedInstallerArtifact(
+            artifact: metadataArtifact,
+            fileURL: metadataURL,
+            reusedExistingFile: false
+          ),
+          payload: StagedInstallerArtifact(
+            artifact: payloadArtifact,
+            fileURL: payloadURL,
+            reusedExistingFile: false
+          ),
+          repairManifest: repair || strayRepairManifestAsset
+            ? StagedInstallerArtifact(
+              artifact: repairArtifact,
+              fileURL: repairURL,
+              reusedExistingFile: false
+            )
+            : nil
+        )
+        return HandoffFixture(
+          root: root,
+          handoffDirectory: handoffDirectory,
+          request: request,
+          approval: CandidateBoundPlanApproval(
+            identity: identity,
+            approvedBindingDigest: identity.bindingDigest
+          ),
+          assets: assets,
+          executionTranscript: transcript.execution,
+          planDigest: transcript.planDigest,
+          engine: engine,
+          metadata: metadata,
+          payload: payload,
+          repairManifest: repair ? repairManifest : nil,
+          restoreImage: restoreImage,
+          restoreImageBytes: restoreImageBytes
+        )
+      } catch {
+        try? FileManager.default.removeItem(at: root)
+        throw error
+      }
     }
 
     private func artifact(

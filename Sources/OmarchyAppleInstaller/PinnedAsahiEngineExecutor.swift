@@ -590,11 +590,18 @@
         )
         var hasher = SHA256()
         var bytesRead: UInt64 = 0
-        while let chunk = try handle.read(upToCount: 1_048_576),
-          !chunk.isEmpty
-        {
-          hasher.update(data: chunk)
-          bytesRead += UInt64(chunk.count)
+        while true {
+          let hasMore: Bool = try autoreleasepool {
+            guard let chunk = try handle.read(upToCount: 1_048_576),
+              !chunk.isEmpty
+            else {
+              return false
+            }
+            hasher.update(data: chunk)
+            bytesRead += UInt64(chunk.count)
+            return true
+          }
+          if !hasMore { break }
         }
         guard bytesRead == UInt64(status.st_size) else {
           throw PinnedAsahiEngineExecutionError.unsafeArchive
