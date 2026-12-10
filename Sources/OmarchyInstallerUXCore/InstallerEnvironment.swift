@@ -33,6 +33,9 @@
     public let activeWork: ActiveWorkDisplay?
     /// True when the installer couldn't verify whether background work is active.
     public let workStateUnknown: Bool
+    /// Distinguishes an unverifiable helper from a failed resize process probe
+    /// so post-update restart advice is never shown for an unreadable `(diskutil)`.
+    public let workStateUnknownReason: HostWorkUnknownReason?
     /// Set when host inspection found `CapacityCeiling < PhysicalStore.Size`
     /// (trapped APFS space after an interrupted shrink).
     public let trappedContainer: TrappedContainerDisplay?
@@ -47,6 +50,7 @@
       unsupportedModel: UnsupportedModelDisplay? = nil,
       activeWork: ActiveWorkDisplay? = nil,
       workStateUnknown: Bool = false,
+      workStateUnknownReason: HostWorkUnknownReason? = nil,
       trappedContainer: TrappedContainerDisplay? = nil,
       powerButtonGuide: MacPowerButtonGuide = .generic
     ) {
@@ -59,7 +63,9 @@
       self.spaceShortfall = spaceShortfall
       self.unsupportedModel = unsupportedModel
       self.activeWork = activeWork
-      self.workStateUnknown = workStateUnknown
+      self.workStateUnknown = workStateUnknown || workStateUnknownReason != nil
+      self.workStateUnknownReason =
+        workStateUnknownReason ?? (workStateUnknown ? .helperUnverifiable : nil)
       self.trappedContainer = trappedContainer
     }
 

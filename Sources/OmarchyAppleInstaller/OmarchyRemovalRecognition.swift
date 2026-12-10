@@ -738,7 +738,7 @@
     }
 
     static let activeResizeRunning =
-      "A macOS APFS disk resize is still running in the background, or its status couldn’t be verified. Wait for any disk resize to finish (or restart your Mac if it stopped responding) before opening Remove Omarchy. Nothing was changed."
+      "A macOS APFS disk resize is still running in the background, or its status couldn’t be verified. Wait for any disk resize to finish (or check Activity Monitor / contact support if it appears stuck) before opening Remove Omarchy. Nothing was changed."
 
     static let activeResizeRunningStopped =
       "Another macOS APFS disk resize started or couldn’t be verified before this step could run."

@@ -11,6 +11,24 @@
     struct ProcessSnapshot: Sendable, Equatable {
       let observation: InstallerHelperWorkObservation
       let helperAliveWithoutChild: Bool
+      /// True only when `launchctl print` confirmed the helper job is loaded
+      /// and currently stopped (`state = not running`, zero PID).
+      let helperLoadedButStopped: Bool
+
+      init(
+        observation: InstallerHelperWorkObservation,
+        helperAliveWithoutChild: Bool,
+        helperLoadedButStopped: Bool = false
+      ) {
+        self.observation = observation
+        self.helperAliveWithoutChild = helperAliveWithoutChild
+        self.helperLoadedButStopped = helperLoadedButStopped
+      }
+    }
+
+    public struct DetailedObservation: Sendable, Equatable {
+      public let work: InstallerHelperWorkObservation
+      public let helperLoadedButStopped: Bool
     }
 
     private let processObserver: @Sendable () async -> ProcessSnapshot
@@ -35,18 +53,45 @@
     }
 
     public func observeWork() async -> InstallerHelperWorkObservation {
+      await observeDetailed().work
+    }
+
+    public func observeDetailed() async -> DetailedObservation {
       let snapshot = await processObserver()
       guard snapshot.helperAliveWithoutChild else {
-        return snapshot.observation
+        return DetailedObservation(
+          work: snapshot.observation,
+          helperLoadedButStopped: snapshot.helperLoadedButStopped
+        )
       }
       // Strictly fail closed unless the running helper confirms via XPC that no
       // in-process job (credential validation, package import, install, or
       // removal) is active. Never bypass an unverified running daemon into host
       // disk inspection or unload it while an in-process job may still be running.
       guard let reply = await finalizationQuery() else {
-        return .unknown
+        return DetailedObservation(work: .unknown, helperLoadedButStopped: false)
       }
-      return reply == .busy ? .working : .idle
+      return DetailedObservation(
+        work: reply == .busy ? .working : .idle,
+        helperLoadedButStopped: false
+      )
+    }
+
+    public static func installedHelperVersion(
+      label: String = InstallerProductIdentity.helperIdentifier,
+      launchDaemonPath: String = InstallerProductIdentity.systemLaunchDaemonPath
+    ) -> String? {
+      let binaryPath =
+        HelperRemovalFate.jobProgram(atPath: launchDaemonPath)
+        ?? "/Library/PrivilegedHelperTools/\(label)"
+      let helper = URL(fileURLWithPath: binaryPath, isDirectory: false)
+      guard FileManager.default.isExecutableFile(atPath: helper.path),
+        let info = CFBundleCopyInfoDictionaryForURL(helper as CFURL) as? [String: Any],
+        let version = info["CFBundleVersion"] as? String, !version.isEmpty
+      else {
+        return nil
+      }
+      return version
     }
 
     private static func liveProcessSnapshot() async -> ProcessSnapshot {
@@ -73,9 +118,12 @@
           $0.trimmingCharacters(in: .whitespaces).hasPrefix("pid = ")
         }
         guard let line = pidLines.first else {
-          let state: InstallerHelperWorkObservation =
-            launchd.output.contains("state = not running") ? .idle : .unknown
-          return ProcessSnapshot(observation: state, helperAliveWithoutChild: false)
+          let stopped = launchd.output.contains("state = not running")
+          return ProcessSnapshot(
+            observation: stopped ? .idle : .unknown,
+            helperAliveWithoutChild: false,
+            helperLoadedButStopped: stopped
+          )
         }
         let pidText = line.split(separator: "=").last?.trimmingCharacters(in: .whitespaces)
         guard let pid = Int(pidText ?? ""), pid > 0 else {
@@ -113,6 +161,64 @@
     }
   }
 
+  /// Why startup could not verify whether background disk work is running.
+  public enum HostWorkUnknownReason: Equatable, Sendable {
+    /// Helper state could not be verified (while the resize process probe was clear).
+    case helperUnverifiable
+    /// The `diskutil apfs resizeContainer` process probe failed or saw an
+    /// unreadable `(diskutil)` process. Never displays post-update restart advice.
+    case resizeProbeFailed
+  }
+
+  /// Outcome of gating `Remove Omarchy` before probing XPC or calling
+  /// `InstallerHelperProvisioner.ensureCurrent`.
+  public enum RemovalSheetPrecheckOutcome: Equatable, Sendable {
+    /// Helper is verifiably idle and safe to probe via XPC (or install if missing/disabled).
+    case proceedToProbe
+    /// Helper is loaded and confirmed stopped (`state = not running`, zero PID)
+    /// with a different or unversioned binary on disk: ask credentials without
+    /// waking the old helper via XPC ping.
+    case stoppedOutdatedHelperNeedsCredentials
+    /// Active helper work or an active APFS resize process is running.
+    case busy
+    /// A live helper could not confirm inactivity via XPC (never unload it).
+    case helperWorkUnknown
+    /// Active APFS resize status could not be verified.
+    case resizeStatusUnknown
+  }
+
+  public enum RemovalSheetStartGate {
+    public static func evaluate(
+      helperObservation: StartupHelperWorkProbe.DetailedObservation,
+      resizeState: ActiveAPFSResizeDetectionResult,
+      installedVersion: () -> String? = { StartupHelperWorkProbe.installedHelperVersion() },
+      bundledVersion: String? = InstallerHelperProvisioner.bundledHelperVersion()
+    ) -> RemovalSheetPrecheckOutcome {
+      if case .active = resizeState {
+        return .busy
+      }
+      if helperObservation.work == .working {
+        return .busy
+      }
+      if resizeState == .probeFailed {
+        return .resizeStatusUnknown
+      }
+      if helperObservation.work == .unknown {
+        return .helperWorkUnknown
+      }
+      // Helper is verifiably idle and resizeState == .none.
+      // When loaded and stopped (zero PID), avoid waking an outdated binary
+      // with XPC ping before credentialed replacement.
+      if helperObservation.helperLoadedButStopped,
+        let bundled = bundledVersion, !bundled.isEmpty,
+        installedVersion() != bundled
+      {
+        return .stoppedOutdatedHelperNeedsCredentials
+      }
+      return .proceedToProbe
+    }
+  }
+
   /// Outcome of running the startup inspection gate before touching `diskutil`
   /// or invoking the bundled validation engine.
   public enum HostInspectionGateOutcome: Equatable, Sendable {
@@ -120,7 +226,7 @@
     /// apfs resizeContainer`) is active. Zero `diskutil` calls were made.
     case activeWork(helperWorking: Bool, activeResize: ActiveAPFSResizeProcess?)
     /// Could not verify whether background work is running; retryable.
-    case helperWorkUnknown
+    case helperWorkUnknown(reason: HostWorkUnknownReason)
     /// Host inspection found `CapacityCeiling < PhysicalStore.Size` (trapped APFS
     /// space). The engine inspection runner was skipped to avoid crashing into a
     /// generic compatibility error.
@@ -194,13 +300,15 @@
         if let active = resizeState.firstActiveProcess {
           return .activeWork(helperWorking: false, activeResize: active)
         }
-        return .helperWorkUnknown
+        return .helperWorkUnknown(
+          reason: resizeState == .probeFailed ? .resizeProbeFailed : .helperUnverifiable
+        )
       case .idle:
         switch resizeState {
         case .active(let processes, _):
           return .activeWork(helperWorking: false, activeResize: processes.first)
         case .probeFailed:
-          return .helperWorkUnknown
+          return .helperWorkUnknown(reason: .resizeProbeFailed)
         case .none:
           break
         }

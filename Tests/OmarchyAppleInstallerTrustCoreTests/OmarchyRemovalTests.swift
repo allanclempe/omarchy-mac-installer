@@ -2676,6 +2676,32 @@
         XCTAssertTrue(disk.operations.isEmpty)
         let recordURL = root.appendingPathComponent("removal-\(ticket.id.uuidString).json")
         XCTAssertFalse(FileManager.default.fileExists(atPath: recordURL.path))
+        XCTAssertFalse(RemovalText.activeResizeRunning.lowercased().contains("restart"))
+      }
+
+      // Active resize starting between the first persistent bless write and a
+      // second --nextonly write stops before the second write, deletes nothing,
+      // and reports the persistent startup disk change already made.
+      do {
+        let root = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let disk = FakeRemovalDisk(F.converged(), install: F.convergedInstall)
+        disk.startupState = .other("Omarchy")
+        disk.startupAfterSet = [.success(.nextStartupOverride), .success(.macOS)]
+        disk.flipActiveResizeAfterFirstStartupWrite = true
+        let service = server(root: root, disk: disk)
+        let review = try await service.removal(ticketID: nil, confirmation: "", authorization: nil)
+        let ticket = try XCTUnwrap(review.ticket)
+        let reply = try await service.removal(
+          ticketID: ticket.id, confirmation: ticket.confirmation, authorization: authorization()
+        )
+        XCTAssertFalse(reply.completed)
+        XCTAssertFalse(reply.requiresReview)
+        XCTAssertEqual(disk.startupWrites.count, 1)
+        XCTAssertTrue(disk.operations.isEmpty)
+        XCTAssertTrue(reply.message.contains("startup disk"))
+        XCTAssertTrue(reply.message.contains("Nothing was deleted."))
+        XCTAssertFalse(reply.message.contains("No disk changes were made."))
       }
     }
   }

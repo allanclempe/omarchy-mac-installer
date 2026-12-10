@@ -98,10 +98,19 @@
     }
 
     func testUnknownWorkStateOrFailedProcessProbeFailsClosedAsRetryable() async throws {
-      for (work, resize) in [
-        (InstallerHelperWorkObservation.unknown, ActiveAPFSResizeDetectionResult.none),
-        (InstallerHelperWorkObservation.unknown, ActiveAPFSResizeDetectionResult.probeFailed),
-        (InstallerHelperWorkObservation.idle, ActiveAPFSResizeDetectionResult.probeFailed),
+      for (work, resize, expectedReason) in [
+        (
+          InstallerHelperWorkObservation.unknown, ActiveAPFSResizeDetectionResult.none,
+          HostWorkUnknownReason.helperUnverifiable
+        ),
+        (
+          InstallerHelperWorkObservation.unknown, ActiveAPFSResizeDetectionResult.probeFailed,
+          HostWorkUnknownReason.resizeProbeFailed
+        ),
+        (
+          InstallerHelperWorkObservation.idle, ActiveAPFSResizeDetectionResult.probeFailed,
+          HostWorkUnknownReason.resizeProbeFailed
+        ),
       ] {
         let counts = CallCounter()
         let gate = HostInspectionGate(
@@ -121,7 +130,7 @@
           engineUnavailableMessage: "unavailable",
           engineIdentityMismatchMessage: "mismatch"
         )
-        XCTAssertEqual(outcome, .helperWorkUnknown)
+        XCTAssertEqual(outcome, .helperWorkUnknown(reason: expectedReason))
         XCTAssertEqual(counts.hostCalls, 0)
         XCTAssertEqual(counts.engineCalls, 0)
       }
@@ -393,6 +402,90 @@
         finalizationQuery: { .unknown }
       ).observeWork()
       XCTAssertEqual(childObs, .working)
+    }
+
+    func testRemovalSheetStartGateBlocksUnverifiedLiveHelperAndAvoidsWakingStoppedOutdatedHelper() {
+      let resize = ActiveAPFSResizeProcess(
+        pid: 42, startTime: nil, storeIdentifier: "disk0s2", targetBytes: nil,
+        commandLine: "/usr/sbin/diskutil apfs resizeContainer disk0s2 0"
+      )
+      // Live unqueryable helper MUST refuse (.helperWorkUnknown) so it is never unloaded.
+      XCTAssertEqual(
+        RemovalSheetStartGate.evaluate(
+          helperObservation: .init(work: .unknown, helperLoadedButStopped: false),
+          resizeState: .none,
+          installedVersion: { "2.3.0" },
+          bundledVersion: "2.4.0"
+        ),
+        .helperWorkUnknown
+      )
+      // Unreadable resize probe returns .resizeStatusUnknown (no restart advice) even if helper is unknown.
+      XCTAssertEqual(
+        RemovalSheetStartGate.evaluate(
+          helperObservation: .init(work: .unknown, helperLoadedButStopped: false),
+          resizeState: .probeFailed,
+          installedVersion: { "2.3.0" },
+          bundledVersion: "2.4.0"
+        ),
+        .resizeStatusUnknown
+      )
+      // Active resize or working helper returns .busy.
+      XCTAssertEqual(
+        RemovalSheetStartGate.evaluate(
+          helperObservation: .init(work: .idle, helperLoadedButStopped: true),
+          resizeState: .active([resize]),
+          installedVersion: { "2.3.0" },
+          bundledVersion: "2.4.0"
+        ),
+        .busy
+      )
+      XCTAssertEqual(
+        RemovalSheetStartGate.evaluate(
+          helperObservation: .init(work: .working, helperLoadedButStopped: false),
+          resizeState: .none,
+          installedVersion: { "2.4.0" },
+          bundledVersion: "2.4.0"
+        ),
+        .busy
+      )
+      // Stopped outdated (or unversioned) helper routes straight to credentials without waking it.
+      XCTAssertEqual(
+        RemovalSheetStartGate.evaluate(
+          helperObservation: .init(work: .idle, helperLoadedButStopped: true),
+          resizeState: .none,
+          installedVersion: { "2.3.0" },
+          bundledVersion: "2.4.0"
+        ),
+        .stoppedOutdatedHelperNeedsCredentials
+      )
+      XCTAssertEqual(
+        RemovalSheetStartGate.evaluate(
+          helperObservation: .init(work: .idle, helperLoadedButStopped: true),
+          resizeState: .none,
+          installedVersion: { nil },
+          bundledVersion: "2.4.0"
+        ),
+        .stoppedOutdatedHelperNeedsCredentials
+      )
+      // Stopped matching helper or live idle current helper proceeds to probe.
+      XCTAssertEqual(
+        RemovalSheetStartGate.evaluate(
+          helperObservation: .init(work: .idle, helperLoadedButStopped: true),
+          resizeState: .none,
+          installedVersion: { "2.4.0" },
+          bundledVersion: "2.4.0"
+        ),
+        .proceedToProbe
+      )
+      XCTAssertEqual(
+        RemovalSheetStartGate.evaluate(
+          helperObservation: .init(work: .idle, helperLoadedButStopped: false),
+          resizeState: .none,
+          installedVersion: { "2.4.0" },
+          bundledVersion: "2.4.0"
+        ),
+        .proceedToProbe
+      )
     }
 
     private static func sampleHost(

@@ -145,12 +145,13 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
         )
       )
 
-    case .helperWorkUnknown:
+    case .helperWorkUnknown(let reason):
       resetInspectionState()
       return HostDisplay(
         chipAndSpace: "",
         supported: false,
-        workStateUnknown: true
+        workStateUnknown: true,
+        workStateUnknownReason: reason
       )
 
     case .trappedContainer(let host, let topology, _, let canRecoverViaRemoval):

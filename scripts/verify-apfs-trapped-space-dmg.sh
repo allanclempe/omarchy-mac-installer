@@ -52,12 +52,12 @@ try:
         if not isinstance(image, dict):
             raise SystemExit(2)
         path = image.get("image-path")
-        if path is not None and not isinstance(path, str):
+        if not isinstance(path, str) or not path:
             raise SystemExit(2)
         entities = image.get("system-entities")
         if entities is not None and not isinstance(entities, list):
             raise SystemExit(2)
-        if not path or os.path.realpath(path) != expected_image:
+        if os.path.realpath(path) != expected_image:
             continue
         for entity in entities or []:
             if not isinstance(entity, dict):
@@ -96,9 +96,9 @@ try:
         if not isinstance(image, dict):
             raise SystemExit(2)
         path = image.get("image-path")
-        if path is not None and not isinstance(path, str):
+        if not isinstance(path, str) or not path:
             raise SystemExit(2)
-        if path and os.path.realpath(path) == expected_image:
+        if os.path.realpath(path) == expected_image:
             raise SystemExit(0)
     raise SystemExit(10)
 except SystemExit:

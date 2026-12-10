@@ -317,6 +317,7 @@
     var preCommandRefusalOnGrow: RemovalFailure?
     var preCommandRefusalFlipsActiveResize = false
     var activeResizeAfterOperations: Int?
+    var flipActiveResizeAfterFirstStartupWrite = false
     let failAt: Int?
     let skipGrowth: Bool
 
@@ -369,6 +370,9 @@
       startupPasswords.append(authorization.password)
       guard !startupAfterSet.isEmpty else { throw RemovalStartupRefusal(reason: "unexpected") }
       startupState = try startupAfterSet.removeFirst().get()
+      if flipActiveResizeAfterFirstStartupWrite && startupWrites.count == 1 {
+        safetyProbe = StubRemovalHostSafetyProbe(activeResize: true)
+      }
     }
     func growLimit(_ macOS: RemovalPartition, disk: String) throws -> UInt64 {
       if let limitOverride { return limitOverride }

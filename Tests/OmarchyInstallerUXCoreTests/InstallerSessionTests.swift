@@ -300,11 +300,13 @@
       XCTAssertTrue(busyFailure.plainDetail.contains("another copy"))
       XCTAssertTrue(busyFailure.plainDetail.contains("background"))
       XCTAssertTrue(session.canInspect)
+      XCTAssertFalse(session.canOpenRemoval)
 
       environment.host = HostDisplay(
         chipAndSpace: "",
         supported: false,
-        workStateUnknown: true
+        workStateUnknown: true,
+        workStateUnknownReason: .helperUnverifiable
       )
       await session.inspect()
       guard case .unsupported(let unknownFailure) = session.phase else {
@@ -313,6 +315,23 @@
       XCTAssertEqual(unknownFailure.headline, PlainLanguage.workStateUnknown.headline)
       XCTAssertTrue(unknownFailure.remedy?.contains("restart your Mac") == true)
       XCTAssertTrue(session.canInspect)
+      XCTAssertFalse(session.canOpenRemoval)
+
+      // Failed resize probe shows dedicated copy with ZERO post-update restart advice.
+      environment.host = HostDisplay(
+        chipAndSpace: "",
+        supported: false,
+        workStateUnknown: true,
+        workStateUnknownReason: .resizeProbeFailed
+      )
+      await session.inspect()
+      guard case .unsupported(let resizeUnknownFailure) = session.phase else {
+        return XCTFail("Expected .unsupported for unreadable resize status")
+      }
+      XCTAssertEqual(resizeUnknownFailure.headline, PlainLanguage.resizeStatusUnknown.headline)
+      XCTAssertFalse(resizeUnknownFailure.remedy?.lowercased().contains("restart") == true)
+      XCTAssertTrue(session.canInspect)
+      XCTAssertFalse(session.canOpenRemoval)
 
       // Extended-wait guidance is direction-neutral and never recommends Force
       // Quit or Restart during an active install or unverified relaunch resize.

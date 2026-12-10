@@ -566,10 +566,23 @@
     public static let workStateUnknown = FailureDisplay(
       headline: "Couldn’t confirm whether another disk operation is running",
       plainDetail:
-        "The installer couldn’t verify whether the installation service or a macOS disk resize is currently active, so disk checks paused safely.",
+        "The installer couldn’t verify whether the installation service is currently active, so disk checks paused safely.",
       remedy:
         "Wait for any earlier installation or removal to finish and choose Check again. If you recently updated \(windowTitle) and this message persists, restart your Mac so the previous service stops cleanly, then reopen \(windowTitle)."
     )
+
+    public static let resizeStatusUnknown = FailureDisplay(
+      headline: "Couldn’t confirm whether a macOS disk resize is running",
+      plainDetail:
+        "The installer couldn’t verify whether macOS is currently resizing a disk, so disk checks paused safely.",
+      remedy: "Wait for any disk operation to finish and choose Check again."
+    )
+
+    public static let removalWorkStateUnknown =
+      "Couldn’t confirm whether the installation service is currently active. Wait for any earlier installation or removal to finish and try again. If you recently updated \(windowTitle) and this persists, restart your Mac so the previous service stops cleanly, then reopen \(windowTitle)."
+
+    public static let removalResizeStatusUnknown =
+      "Couldn’t confirm whether macOS is currently resizing a disk. Wait for any disk operation to finish and try again."
 
     public static func trappedContainer(_ trapped: TrappedContainerDisplay) -> FailureDisplay {
       let container = bytes(trapped.containerBytes)

@@ -297,6 +297,31 @@ struct OmarchyRemovalSheet: View {
       }
     #endif
     if !keepingAccount {
+      // Check helper/resize activity BEFORE probing XPC so a live helper that
+      // cannot confirm inactivity is never unloaded and a stopped older helper
+      // is not woken before credentialed replacement.
+      let precheck = await removalStartPrecheck()
+      switch precheck {
+      case .busy:
+        message = PlainLanguage.removalServiceBusy
+        return
+      case .helperWorkUnknown:
+        message = PlainLanguage.removalWorkStateUnknown
+        return
+      case .resizeStatusUnknown:
+        message = PlainLanguage.removalResizeStatusUnknown
+        return
+      case .stoppedOutdatedHelperNeedsCredentials:
+        if InstallerHelperSetup.canInstall {
+          needsAccountFirst = true
+          message = PlainLanguage.removalCredentialsFirst
+        } else {
+          message = PlainLanguage.removalServiceMissing
+        }
+        return
+      case .proceedToProbe:
+        break
+      }
       // No model is refused by name; removal recognises an installation by
       // its own records on any Mac the installer could have installed.
       switch RemovalHelperStart(helper: await InstallerHelperSetup.probeDisplay()) {
@@ -349,6 +374,25 @@ struct OmarchyRemovalSheet: View {
     }
     busy = true
     message = "Setting up the removal service…"
+    switch await removalStartPrecheck() {
+    case .proceedToProbe, .stoppedOutdatedHelperNeedsCredentials:
+      break
+    case .busy:
+      busy = false
+      password = ""
+      message = PlainLanguage.removalServiceBusy
+      return
+    case .helperWorkUnknown:
+      busy = false
+      password = ""
+      message = PlainLanguage.removalWorkStateUnknown
+      return
+    case .resizeStatusUnknown:
+      busy = false
+      password = ""
+      message = PlainLanguage.removalResizeStatusUnknown
+      return
+    }
     do {
       try await InstallerHelperSetup.ensure(
         authorization, reenablingSwitchedOff: reenablingHelper)
@@ -362,6 +406,19 @@ struct OmarchyRemovalSheet: View {
     needsAccountFirst = false
     reenablingHelper = false
     await prepare(keepingAccount: true)
+  }
+
+  private func removalStartPrecheck() async -> RemovalSheetPrecheckOutcome {
+    let helperObservation = await StartupHelperWorkProbe(
+      submitter: InstallerHelperSetup.submitter
+    ).observeDetailed()
+    let resizeState = await Task.detached(priority: .userInitiated) {
+      ActiveAPFSResizeDetector().detect()
+    }.value
+    return RemovalSheetStartGate.evaluate(
+      helperObservation: helperObservation,
+      resizeState: resizeState
+    )
   }
 
   @MainActor private func remove() async {

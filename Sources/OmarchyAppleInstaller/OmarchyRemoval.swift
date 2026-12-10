@@ -971,6 +971,13 @@
       }
       var now = try disks.startup(snapshot)
       if now == .nextStartupOverride {
+        guard !disks.hasActiveResizeProcess() else {
+          throw RemovalFailure(
+            message:
+              "\(RemovalText.activeResizeRunningStopped) “\(name)” is now set as the startup disk, but its one-time next-startup override couldn’t be cleared safely. Nothing was deleted.",
+            complete: true
+          )
+        }
         do {
           try disks.setMacOSStartup(snapshot, nextOnly: true, authorization: authorization)
         } catch {

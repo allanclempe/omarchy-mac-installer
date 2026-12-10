@@ -90,8 +90,16 @@
     /// An installation waiting for its Recovery step can still be removed:
     /// that is the one the person may want gone. So can one whose run failed
     /// after it changed the disk; the plan itself still can't run again.
+    /// While startup is paused for active background work or an unverified
+    /// helper/resize state, Remove Omarchy stays disabled.
     public var canOpenRemoval: Bool {
-      (canInspect || failedRunMayBeRemoved) && !isEditingSize && credentialSheet.context == nil
+      if case .unsupported(let failure) = phase,
+        failure.device?.activeWork != nil || failure.device?.workStateUnknown == true
+      {
+        return false
+      }
+      return (canInspect || failedRunMayBeRemoved) && !isEditingSize
+        && credentialSheet.context == nil
     }
     private var failedRunMayBeRemoved: Bool {
       guard case .failed = phase, engineExitedAfterStarting else { return false }
@@ -254,6 +262,8 @@
         recoveryAccount = nil
         if let activeWork = host.activeWork {
           phase = .unsupported(PlainLanguage.activeWork(activeWork).on(host))
+        } else if host.workStateUnknownReason == .resizeProbeFailed {
+          phase = .unsupported(PlainLanguage.resizeStatusUnknown.on(host))
         } else if host.workStateUnknown {
           phase = .unsupported(PlainLanguage.workStateUnknown.on(host))
         } else if let trapped = host.trappedContainer {
