@@ -358,6 +358,78 @@ class EngineRuntimeTests(unittest.TestCase):
         )
         run_stage1.assert_not_called()
 
+    def test_clean_abort_rolls_back_to_three_lines_and_allows_unmodified_runtime_retry(
+        self,
+    ):
+        self._write_execution_inputs()
+        environment = self._install_environment()
+
+        class CleanAbortOnceAdapter:
+            def __init__(self, fail_once):
+                self.fail_once = fail_once
+                self.clean = False
+
+            def preflight(self, plan):
+                pass
+
+            def preflight_stage(self, stage_name, plan):
+                pass
+
+            def prepare_target(self, plan):
+                if self.fail_once:
+                    self.clean = True
+                    raise RuntimeError("diskutil refused resize")
+                return b"target-evidence"
+
+            def consume_clean_abort(self, stage_name, plan):
+                result = self.clean and stage_name == "prepare_target"
+                self.clean = False
+                return result
+
+            def install_stub_and_esp(self, plan):
+                return b"installed-evidence"
+
+            def prepare_recovery_handoff(self, plan):
+                return b"recovery-evidence"
+
+        first_runtime = EngineRuntime.from_environment(environment)
+        first_runtime.inspect("j314sap", True)
+        with patch(
+            "omarchy_runtime.omarchy_planner.collect_inventory",
+            return_value=self._copy_inventory(),
+        ), patch(
+            "omarchy_runtime.omarchy_asahi.AsahiStage1Adapter",
+            return_value=CleanAbortOnceAdapter(fail_once=True),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "diskutil refused resize"):
+                self._run_layout(first_runtime)
+
+        after_abort = Journal(str(self.journal_path))
+        self.assertEqual(
+            [record["type"] for record in after_abort.records],
+            ["inspection", "inventory", "plan"],
+        )
+
+        # Retry on the same journal (even with live minimum_install_bytes updated)
+        # completes with the exact 10-line transcript via unmodified EngineRuntime.
+        updated_live = self._copy_inventory()
+        updated_live["candidates"][0]["minimum_install_bytes"] += 4096
+        second_runtime = EngineRuntime.from_environment(environment)
+        second_runtime.inspect("j314sap", True)
+        with patch(
+            "omarchy_runtime.omarchy_planner.collect_inventory",
+            return_value=updated_live,
+        ), patch(
+            "omarchy_runtime.omarchy_asahi.AsahiStage1Adapter",
+            return_value=CleanAbortOnceAdapter(fail_once=False),
+        ):
+            outcome = self._run_layout(second_runtime)
+
+        self.assertEqual(outcome, "awaiting_recovery")
+        completed = Journal(str(self.journal_path))
+        self.assertEqual(len(completed.records), 10)
+        self.assertEqual(completed.completion_outcome, "awaiting_recovery")
+
     def test_explicit_repair_uses_only_repair_inventory_and_dispatch(self):
         repair_inventory = {
             "system_store_identifier": "disk0",

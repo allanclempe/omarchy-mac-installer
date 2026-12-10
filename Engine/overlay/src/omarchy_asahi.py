@@ -60,6 +60,10 @@ class AsahiAdapterError(RuntimeError):
     pass
 
 
+class _GeometryConflictError(AsahiAdapterError):
+    """Disk layout or APFS container geometry conflicted during verification."""
+
+
 def verify_default_boot(dutil, group_uuid):
     """Read back the selected APFS group; bless exit status is insufficient."""
     try:
@@ -1416,6 +1420,8 @@ class AsahiStage1Adapter:
         self.target_part = None
         self.store_receipt = None
         self.preflight_complete = False
+        self._prepared_target_preflight = None
+        self._clean_abort = None
 
     def preflight(self, plan):
         if self.preflight_complete:
@@ -1638,31 +1644,228 @@ class AsahiStage1Adapter:
             separators=(",", ":"),
         ).encode("utf-8")
 
-    def prepare_target(self, plan):
+    _CANONICAL_UUID_PATTERN = re.compile(
+        r"^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$"
+    )
+
+    def _partition_snapshot(self):
+        rows = []
+        for part in self.installer.parts:
+            container = getattr(part, "container", None)
+            if isinstance(container, dict):
+                raw_uuid = container.get("APFSContainerUUID")
+                container_uuid = (
+                    raw_uuid.strip().upper()
+                    if isinstance(raw_uuid, str)
+                    and self._CANONICAL_UUID_PATTERN.fullmatch(raw_uuid.strip())
+                    else None
+                )
+                capacity_ceiling = container.get("CapacityCeiling")
+            else:
+                container_uuid = None
+                capacity_ceiling = None
+            raw_part_uuid = getattr(part, "uuid", None)
+            part_uuid = (
+                raw_part_uuid.strip().upper()
+                if isinstance(raw_part_uuid, str) and raw_part_uuid.strip()
+                else None
+            )
+            rows.append(
+                (
+                    part.name,
+                    bool(part.free),
+                    part.type,
+                    part.offset,
+                    part.size,
+                    part_uuid,
+                    container_uuid,
+                    capacity_ceiling,
+                )
+            )
+        return tuple(rows)
+
+    def _check_cur_os_may_mutate_preboot(self):
+        """Return True when upstream Installer.check_cur_os() might run updatePreboot."""
+        cur_os = getattr(self.installer, "cur_os", None)
+        if cur_os is None:
+            return False
+        admin_users = getattr(cur_os, "admin_users", None)
+        if not admin_users or admin_users == ["_mbsetupuser"]:
+            return True
+        sysinfo = getattr(self.installer, "sysinfo", None)
+        boot_mode = getattr(sysinfo, "boot_mode", None)
+        login_user = getattr(sysinfo, "login_user", None)
+        if boot_mode == "macOS":
+            return login_user not in admin_users
+        return boot_mode is None
+
+    def consume_clean_abort(self, stage_name, plan):
+        """Return True once if `stage_name` aborted before any mutating diskutil call."""
+        matched = self._clean_abort == (stage_name, plan.plan_digest)
+        self._clean_abort = None
+        return matched
+
+    def _verify_container_capacity(self, part):
+        container = getattr(part, "container", None)
+        if not isinstance(container, dict):
+            raise _GeometryConflictError(
+                "approved APFS container capacity is unavailable"
+            )
+        raw_uuid = container.get("APFSContainerUUID")
+        if (
+            not isinstance(raw_uuid, str)
+            or self._CANONICAL_UUID_PATTERN.fullmatch(raw_uuid.strip()) is None
+        ):
+            raise _GeometryConflictError(
+                "approved APFS container UUID is unavailable"
+            )
+        ceiling = container.get("CapacityCeiling")
+        if type(ceiling) is not int or ceiling != part.size:
+            raise _GeometryConflictError(
+                "approved APFS container capacity does not match partition size"
+            )
+
+    def _verify_apfs_containers_consistent(self):
+        for part in self.installer.parts:
+            if not part.free and part.type == "Apple_APFS":
+                self._verify_container_capacity(part)
+
+    def _verify_live_resize_limits(self, source, new_size):
+        """Check read-only APFS resize limits before invoking resizeContainer."""
+        get_limits = getattr(self.installer.dutil, "get_resize_limits", None)
+        if not callable(get_limits):
+            raise AsahiAdapterError("approved APFS resize limits are unavailable")
+        limits = get_limits(source.name)
+        if not isinstance(limits, dict):
+            raise AsahiAdapterError("approved APFS resize limits are unavailable")
+        current_size = limits.get("CurrentSize")
+        if current_size is not None and (
+            type(current_size) is not int or current_size != source.size
+        ):
+            raise _GeometryConflictError("approved APFS container size changed")
+        container_current = limits.get("ContainerCurrentSize")
+        if container_current is not None and (
+            type(container_current) is not int or container_current != source.size
+        ):
+            raise _GeometryConflictError(
+                "approved APFS container capacity does not match partition size"
+            )
+        min_preferred = limits.get("MinimumSizePreferred")
+        if type(min_preferred) is not int or not (0 < min_preferred <= source.size):
+            raise AsahiAdapterError("approved APFS resize limits are unavailable")
+        required_min = min_preferred
+        min_no_guard = limits.get("MinimumSizeNoGuard")
+        if min_no_guard is not None:
+            if type(min_no_guard) is not int or not (0 < min_no_guard <= source.size):
+                raise AsahiAdapterError(
+                    "approved APFS resize limits are unavailable"
+                )
+            if min_no_guard > required_min:
+                required_min = min_no_guard
+        if new_size < required_min:
+            raise AsahiAdapterError(
+                "resize would cross the approved minimum"
+            )
+
+    def preflight_stage(self, stage_name, plan):
+        """Run strictly read-only stage validation before the journal records intent."""
+        if stage_name != "prepare_target":
+            return
         self._require_preflight()
-        self.installer.check_cur_os()
+        self._prepared_target_preflight = None
+        # Do NOT call installer.check_cur_os() here: upstream main.py can run
+        # `diskutil apfs updatePreboot` inside check_cur_os(), which mutates
+        # Preboot before apfs_preparation_started is recorded. Only perform the
+        # read-only primary-OS presence check before intent.
+        if getattr(self.installer, "cur_os", None) is None:
+            raise AsahiAdapterError("unable to determine primary macOS")
         self._refresh_parts()
+        self._verify_apfs_containers_consistent()
         if plan.candidate_kind == "resize":
             source = self._find_partition(
                 name=plan.source_identifier,
                 free=False,
             )
+            self._verify_container_capacity(source)
+            if source.offset + source.size - plan.length_bytes != plan.offset_bytes:
+                raise AsahiAdapterError("approved source geometry changed")
             new_size = source.size - plan.length_bytes
             if new_size < plan.minimum_container_bytes:
                 raise AsahiAdapterError(
                     "resize would cross the approved minimum"
                 )
-            self.installer.dutil.resizeContainer(source.name, new_size)
+            self._verify_live_resize_limits(source, new_size)
+        else:
+            self._find_free_extent(plan)
+        snapshot = self._partition_snapshot()
+        self._prepared_target_preflight = (plan.plan_digest, snapshot)
+
+    def prepare_target(self, plan):
+        self._require_preflight()
+        self._clean_abort = None
+        preflight_snapshot = self._prepared_target_preflight
+        self._prepared_target_preflight = None
+        preboot_may_mutate = self._check_cur_os_may_mutate_preboot()
+        mutation_attempted = False
+        try:
+            self.installer.check_cur_os()
+            # Always re-read live partition geometry and APFS container ceilings
+            # after check_cur_os() and immediately before any disk mutation.
             self._refresh_parts()
-        free = self._find_free_extent(plan)
-        self.target_part = self.installer.dutil.addPartition(
-            free.name,
-            "apfs",
-            self.osins.name,
-            self.stub_size,
-        )
-        self.installer.part = self.target_part
-        return self._target_evidence(plan)
+            if (
+                preflight_snapshot is not None
+                and preflight_snapshot[0] == plan.plan_digest
+                and self._partition_snapshot() != preflight_snapshot[1]
+            ):
+                raise _GeometryConflictError("approved disk layout changed before mutation")
+            self._verify_apfs_containers_consistent()
+            if plan.candidate_kind == "resize":
+                source = self._find_partition(
+                    name=plan.source_identifier,
+                    free=False,
+                )
+                self._verify_container_capacity(source)
+                if source.offset + source.size - plan.length_bytes != plan.offset_bytes:
+                    raise _GeometryConflictError("approved source geometry changed")
+                new_size = source.size - plan.length_bytes
+                if new_size < plan.minimum_container_bytes:
+                    raise AsahiAdapterError(
+                        "resize would cross the approved minimum"
+                    )
+                self._verify_live_resize_limits(source, new_size)
+                # Once resizeContainer starts, diskutil can exit non-zero after
+                # mutating APFS internals even when partition geometry still
+                # looks unchanged, so every post-start failure must fail closed.
+                mutation_attempted = True
+                self.installer.dutil.resizeContainer(source.name, new_size)
+                self._refresh_parts()
+            free = self._find_free_extent(plan)
+            mutation_attempted = True
+            self.target_part = self.installer.dutil.addPartition(
+                free.name,
+                "apfs",
+                self.osins.name,
+                self.stub_size,
+            )
+            self.installer.part = self.target_part
+            return self._target_evidence(plan)
+        except Exception as exc:
+            if (
+                not isinstance(exc, _GeometryConflictError)
+                and plan.candidate_kind != "replace"
+                and not preboot_may_mutate
+                and not mutation_attempted
+                and preflight_snapshot is not None
+                and preflight_snapshot[0] == plan.plan_digest
+            ):
+                try:
+                    self._refresh_parts()
+                    self._verify_apfs_containers_consistent()
+                    if self._partition_snapshot() == preflight_snapshot[1]:
+                        self._clean_abort = ("prepare_target", plan.plan_digest)
+                except Exception:
+                    pass
+            raise
 
     def install_stub_and_esp(self, plan):
         self._require_preflight()
@@ -1996,7 +2199,7 @@ class AsahiStage1Adapter:
             if part.name == name and part.free is free
         ]
         if len(matches) != 1:
-            raise AsahiAdapterError("approved source partition changed")
+            raise _GeometryConflictError("approved source partition changed")
         return matches[0]
 
     def _find_free_extent(self, plan):
@@ -2008,7 +2211,7 @@ class AsahiStage1Adapter:
             and part.size >= plan.length_bytes
         ]
         if len(matches) != 1:
-            raise AsahiAdapterError("approved free extent changed")
+            raise _GeometryConflictError("approved free extent changed")
         return matches[0]
 
     def _find_prepared_target(self, plan):

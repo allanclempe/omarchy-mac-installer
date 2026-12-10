@@ -141,7 +141,7 @@
     }
   },
   "downstream_overlay": {
-    "version": "v0.9.2-omarchy.20261203.4e75d3ffd238",
+    "version": "v0.9.2-omarchy.20261210.011d17428953",
     "capability": "candidate_bound_full_os_stage_one_authenticated_recovery",
     "minimum_app_version": "2.3.0",
     "engine_modes": [
@@ -157,217 +157,260 @@
       {
         "path": "overlay/m1n1/data/bootlogo_128.bin",
         "destination": "m1n1/data/bootlogo_128.bin",
-        "sha256": "b19cb017645c7a9068ea0be9b6bb394131d7ca11b28093cf6caa1ffca74b0a4e"
+        "sha256": "b19cb017645c7a9068ea0be9b6bb394131d7ca11b28093cf6caa1ffca74b0a4e",
+        "size_bytes": 65536
       },
       {
         "path": "overlay/m1n1/data/bootlogo_256.bin",
         "destination": "m1n1/data/bootlogo_256.bin",
-        "sha256": "9c659b392aacfa31c62c638003d2257abfdbe17919b5c90cde4c4e62f87addab"
+        "sha256": "9c659b392aacfa31c62c638003d2257abfdbe17919b5c90cde4c4e62f87addab",
+        "size_bytes": 262144
       },
       {
         "path": "overlay/m1n1/data/bootlogo_48.bin",
         "destination": "m1n1/data/bootlogo_48.bin",
-        "sha256": "6668050653645711ad7523fe2abeb4cbe85a92c875f3eec754b6db23cea2191c"
+        "sha256": "6668050653645711ad7523fe2abeb4cbe85a92c875f3eec754b6db23cea2191c",
+        "size_bytes": 9216
       },
       {
         "path": "overlay/src/omarchy_asahi.py",
         "destination": "src/omarchy_asahi.py",
-        "sha256": "d928dd8a2604d1994179cc29127e6a7015eb7fbc962d87ec988152556dc07adb"
+        "sha256": "23d6bd7e91a7063439d155737737778bea0cd49ed650fc3d739418dc4e964887",
+        "size_bytes": 110427
       },
       {
         "path": "overlay/src/omarchy_contract.py",
         "destination": "src/omarchy_contract.py",
-        "sha256": "4a96ef193ad6bf6af620943ef4e20d80cc7a7cd72e34e691adca3a3ec132db74"
+        "sha256": "4a96ef193ad6bf6af620943ef4e20d80cc7a7cd72e34e691adca3a3ec132db74",
+        "size_bytes": 30128
       },
       {
         "path": "overlay/src/omarchy_execution.py",
         "destination": "src/omarchy_execution.py",
-        "sha256": "a39f16b3c9be64b4c6e61549ac98d7221d19222fe054789a34fe7e440f9304d3"
+        "sha256": "a39f16b3c9be64b4c6e61549ac98d7221d19222fe054789a34fe7e440f9304d3",
+        "size_bytes": 15739
       },
       {
         "path": "overlay/src/omarchy_planner.py",
         "destination": "src/omarchy_planner.py",
-        "sha256": "2611104e3c1c06475ae79d83792ede36960abaeee9f2d5ca718cd21734f34ca4"
+        "sha256": "2611104e3c1c06475ae79d83792ede36960abaeee9f2d5ca718cd21734f34ca4",
+        "size_bytes": 12664
       },
       {
         "path": "overlay/src/omarchy_repair.py",
         "destination": "src/omarchy_repair.py",
-        "sha256": "145feb79909ca056b6baf9bc6b67560f3714b97a63deaf95c2bbcf68979a10f9"
+        "sha256": "145feb79909ca056b6baf9bc6b67560f3714b97a63deaf95c2bbcf68979a10f9",
+        "size_bytes": 18827
       },
       {
         "path": "overlay/src/omarchy_runtime.py",
         "destination": "src/omarchy_runtime.py",
-        "sha256": "e823c59bf7ddff001ce38ac53080c7363e8dda853aedde4270c53f5455adfead"
+        "sha256": "e823c59bf7ddff001ce38ac53080c7363e8dda853aedde4270c53f5455adfead",
+        "size_bytes": 11758
       },
       {
         "path": "overlay/src/omarchy_stage1.py",
         "destination": "src/omarchy_stage1.py",
-        "sha256": "1b4ff8f356e3bdfb4ced7546bfff8cb081cd25a1571a4dc0f49447b42f29d910"
+        "sha256": "af204dcecdef5462e7db51e5b8e196120946e3eea13eee812ee866ca957c6baa",
+        "size_bytes": 12548
       },
       {
         "path": "overlay/tests/test_omarchy_asahi.py",
         "destination": "tests/test_omarchy_asahi.py",
-        "sha256": "661abe1153e1be309e38cf1ae6f3d2867e652508af2a212a2774e34ca1018c1a"
+        "sha256": "76ddfb17d30f7791aa1bd3fe1f313d3fdf0685b9019ced61515d7a890c195186",
+        "size_bytes": 168986
       },
       {
         "path": "overlay/tests/test_omarchy_contract.py",
         "destination": "tests/test_omarchy_contract.py",
-        "sha256": "2be8c79bdf7e93dda45547b6e3289cb34859ed273b4cf2a89d6f91ce9584494c"
+        "sha256": "2be8c79bdf7e93dda45547b6e3289cb34859ed273b4cf2a89d6f91ce9584494c",
+        "size_bytes": 12785
       },
       {
         "path": "overlay/tests/test_omarchy_execution.py",
         "destination": "tests/test_omarchy_execution.py",
-        "sha256": "14d061c98652e3b9f96eb9b0428a83297073e159c3e54290a3855845434b90f0"
+        "sha256": "14d061c98652e3b9f96eb9b0428a83297073e159c3e54290a3855845434b90f0",
+        "size_bytes": 14844
       },
       {
         "path": "overlay/tests/test_omarchy_planner.py",
         "destination": "tests/test_omarchy_planner.py",
-        "sha256": "ce6495c605a986e3d31d23b64aa79e528dea736b619735de9f706dd3504b953b"
+        "sha256": "ce6495c605a986e3d31d23b64aa79e528dea736b619735de9f706dd3504b953b",
+        "size_bytes": 19292
       },
       {
         "path": "overlay/tests/test_omarchy_repair.py",
         "destination": "tests/test_omarchy_repair.py",
-        "sha256": "e88084083405308ccf5ea2a08383bf02c18a4d6d15e441a7b7d44afe37c4234b"
+        "sha256": "e88084083405308ccf5ea2a08383bf02c18a4d6d15e441a7b7d44afe37c4234b",
+        "size_bytes": 14947
       },
       {
         "path": "overlay/tests/test_omarchy_replace.py",
         "destination": "tests/test_omarchy_replace.py",
-        "sha256": "0e9d212468411258086d54b63d616d8959fa124ab2606918ec5569b7af349835"
+        "sha256": "0e9d212468411258086d54b63d616d8959fa124ab2606918ec5569b7af349835",
+        "size_bytes": 22502
       },
       {
         "path": "overlay/tests/test_omarchy_runtime.py",
         "destination": "tests/test_omarchy_runtime.py",
-        "sha256": "5e5ca67136ea6227806d5db8911b86ece4a189bc612a523654973a8184d88287"
+        "sha256": "a26328374c53c949883c7127f6eb4b281db786813acad23a354db57fe0f588c4",
+        "size_bytes": 31296
       },
       {
         "path": "overlay/tests/test_omarchy_stage1.py",
         "destination": "tests/test_omarchy_stage1.py",
-        "sha256": "fdcba7ba684b3dffd370390ba8bca79ef1f73dc4866b7168ca0f508b68afdbc7"
+        "sha256": "e1c0ccd7dbe5f3de8b84997c872ed699d39b985ca4a144bdc929ff29b2cb7e81",
+        "size_bytes": 23767
       },
       {
         "path": "overlay/src/omarchy_image.py",
         "destination": "src/omarchy_image.py",
-        "sha256": "1d40e30d3481af101ba27edaa6d4003f4d5fd71b7b359899d7a754c8963f76a0"
+        "sha256": "1d40e30d3481af101ba27edaa6d4003f4d5fd71b7b359899d7a754c8963f76a0",
+        "size_bytes": 4130
       },
       {
         "path": "overlay/tests/test_omarchy_image.py",
         "destination": "tests/test_omarchy_image.py",
-        "sha256": "2d8ebe63c25b290f24fb70d5195f50743c79baf9eb70e8a8bba3ab5f95d5e97f"
+        "sha256": "2d8ebe63c25b290f24fb70d5195f50743c79baf9eb70e8a8bba3ab5f95d5e97f",
+        "size_bytes": 4782
       },
       {
         "path": "overlay/src/omarchy_mt7932.py",
         "destination": "src/omarchy_mt7932.py",
-        "sha256": "02551b86ad7182e0a0dadb8f291063a6324773a30a8eedc0d6b26bdb6ba95743"
+        "sha256": "02551b86ad7182e0a0dadb8f291063a6324773a30a8eedc0d6b26bdb6ba95743",
+        "size_bytes": 12551
       },
       {
         "path": "overlay/tests/test_omarchy_mt7932.py",
         "destination": "tests/test_omarchy_mt7932.py",
-        "sha256": "93733e39106f2366932811dc9dcc55baec180277131cd46acc38f391bee1dad5"
+        "sha256": "93733e39106f2366932811dc9dcc55baec180277131cd46acc38f391bee1dad5",
+        "size_bytes": 12603
       },
       {
         "path": "overlay/src/omarchy_mt7932_policy.py",
         "destination": "src/omarchy_mt7932_policy.py",
-        "sha256": "3ca7c2c7ac407a322c009937e0497c5ac386130edce1cf8e8a0e2c05621a42e5"
+        "sha256": "3ca7c2c7ac407a322c009937e0497c5ac386130edce1cf8e8a0e2c05621a42e5",
+        "size_bytes": 51851
       },
       {
         "path": "overlay/tests/test_omarchy_mt7932_policy.py",
         "destination": "tests/test_omarchy_mt7932_policy.py",
-        "sha256": "5a878cefbd7c1019ff5eff4fa455a7eaa31f39f16899000cd5b494cdc87aa86a"
+        "sha256": "5a878cefbd7c1019ff5eff4fa455a7eaa31f39f16899000cd5b494cdc87aa86a",
+        "size_bytes": 34361
       },
       {
         "path": "overlay/src/omarchy_mesa.py",
         "destination": "src/omarchy_mesa.py",
-        "sha256": "25bbc6d1cfcbdd1b91e918fa110fa233e4aaef5608dd2b10a603bdd6c98bb171"
+        "sha256": "25bbc6d1cfcbdd1b91e918fa110fa233e4aaef5608dd2b10a603bdd6c98bb171",
+        "size_bytes": 17128
       },
       {
         "path": "overlay/tests/test_omarchy_mesa.py",
         "destination": "tests/test_omarchy_mesa.py",
-        "sha256": "ed81b57738b06954ee4c331768297a13cfb101bf0b2f89f664add5e631655bb5"
+        "sha256": "ed81b57738b06954ee4c331768297a13cfb101bf0b2f89f664add5e631655bb5",
+        "size_bytes": 8686
       },
       {
         "path": "overlay/src/omarchy_firmware.py",
         "destination": "src/omarchy_firmware.py",
-        "sha256": "f49c7a60f7301c206a231df9f446e85b14715e243d0d61e7d9d5bc9c7cbfbc40"
+        "sha256": "f49c7a60f7301c206a231df9f446e85b14715e243d0d61e7d9d5bc9c7cbfbc40",
+        "size_bytes": 4418
       },
       {
         "path": "overlay/tests/test_omarchy_firmware.py",
         "destination": "tests/test_omarchy_firmware.py",
-        "sha256": "31305b9c6e92f7086b4510ecbb1086cf9376c0122df5f8bb8e7f624cbf9837bb"
+        "sha256": "31305b9c6e92f7086b4510ecbb1086cf9376c0122df5f8bb8e7f624cbf9837bb",
+        "size_bytes": 15318
       },
       {
         "path": "overlay/src/omarchy_als.py",
         "destination": "src/omarchy_als.py",
-        "sha256": "0147beac04426336ee16ed2488f5eb8862e2be77d738fcd4141aa9d0608e0f6b"
+        "sha256": "0147beac04426336ee16ed2488f5eb8862e2be77d738fcd4141aa9d0608e0f6b",
+        "size_bytes": 3253
       },
       {
         "path": "overlay/src/omarchy_isp.py",
         "destination": "src/omarchy_isp.py",
-        "sha256": "bbb156702c3a9dd61c4069871d130de48f8e6ad506a6c682197c3e809b9d97ce"
+        "sha256": "bbb156702c3a9dd61c4069871d130de48f8e6ad506a6c682197c3e809b9d97ce",
+        "size_bytes": 3848
       },
       {
         "path": "overlay/src/omarchy_wifi.py",
         "destination": "src/omarchy_wifi.py",
-        "sha256": "c3f89b7857a75b1d6c0fea979b0bd1a89eec52a09be8d5df7c8b89b5a9631ca5"
+        "sha256": "c3f89b7857a75b1d6c0fea979b0bd1a89eec52a09be8d5df7c8b89b5a9631ca5",
+        "size_bytes": 19093
       },
       {
         "path": "overlay/src/omarchy_recovery.py",
         "destination": "src/omarchy_recovery.py",
-        "sha256": "7d46919aac0b6f85730bbc2be2dc53a98eed07557205e353314ec1e6e89b10bc"
+        "sha256": "7d46919aac0b6f85730bbc2be2dc53a98eed07557205e353314ec1e6e89b10bc",
+        "size_bytes": 24745
       },
       {
         "path": "overlay/src/omarchy_apple_aea.py",
         "destination": "src/omarchy_apple_aea.py",
-        "sha256": "11ce796504dc4f80252d81202ad29c2bc3c9c14c54dc5d6b9cda214625f1f785"
+        "sha256": "11ce796504dc4f80252d81202ad29c2bc3c9c14c54dc5d6b9cda214625f1f785",
+        "size_bytes": 61398
       },
       {
         "path": "overlay/tests/test_omarchy_apple_aea.py",
         "destination": "tests/test_omarchy_apple_aea.py",
-        "sha256": "83e58a26d28d9ad6bc92612e438a5c06f7866a514d6c96dbff1ef19f5615c05a"
+        "sha256": "83e58a26d28d9ad6bc92612e438a5c06f7866a514d6c96dbff1ef19f5615c05a",
+        "size_bytes": 10483
       },
       {
         "path": "overlay/tests/test_omarchy_als.py",
         "destination": "tests/test_omarchy_als.py",
-        "sha256": "e6e621ea70dde8d5eba1ab89fa85fd4ca2b637237a35d932ef3c7667cfe4ffba"
+        "sha256": "e6e621ea70dde8d5eba1ab89fa85fd4ca2b637237a35d932ef3c7667cfe4ffba",
+        "size_bytes": 4502
       },
       {
         "path": "overlay/tests/test_omarchy_isp.py",
         "destination": "tests/test_omarchy_isp.py",
-        "sha256": "9458c0dc1b5218b38601bd1bde1177b9de6c56096c1ba53cb47b92662f75be60"
+        "sha256": "9458c0dc1b5218b38601bd1bde1177b9de6c56096c1ba53cb47b92662f75be60",
+        "size_bytes": 4432
       },
       {
         "path": "overlay/tests/test_omarchy_wifi.py",
         "destination": "tests/test_omarchy_wifi.py",
-        "sha256": "2bfb766dea23e0aa111f90b30ad18feefa2755d7496507378b98637d3f352637"
+        "sha256": "2bfb766dea23e0aa111f90b30ad18feefa2755d7496507378b98637d3f352637",
+        "size_bytes": 29529
       },
       {
         "path": "overlay/tests/test_omarchy_recovery.py",
         "destination": "tests/test_omarchy_recovery.py",
-        "sha256": "a4a828533b83aa093db1bb30e8eeb334a4562882ecf3b0c956ec5545680cc764"
+        "sha256": "a4a828533b83aa093db1bb30e8eeb334a4562882ecf3b0c956ec5545680cc764",
+        "size_bytes": 30773
       },
       {
         "path": "overlay/src/omarchy_chip.py",
         "destination": "src/omarchy_chip.py",
-        "sha256": "e380666d6f3c01b54978933148fa9ae5d47871bc52b45d07484ea16235997567"
+        "sha256": "e380666d6f3c01b54978933148fa9ae5d47871bc52b45d07484ea16235997567",
+        "size_bytes": 1922
       },
       {
         "path": "overlay/tests/test_omarchy_chip.py",
         "destination": "tests/test_omarchy_chip.py",
-        "sha256": "2a7baa535d33404d396669e00fefc836fd3d12d2b978670bb2eaafdce3f16ed7"
+        "sha256": "2a7baa535d33404d396669e00fefc836fd3d12d2b978670bb2eaafdce3f16ed7",
+        "size_bytes": 2439
       },
       {
         "path": "overlay/src/omarchy_macho.py",
         "destination": "src/omarchy_macho.py",
-        "sha256": "84971a42de233d49cff353d932aaa013afd63861bd3d3a5bfb5ff2682af21a2c"
+        "sha256": "84971a42de233d49cff353d932aaa013afd63861bd3d3a5bfb5ff2682af21a2c",
+        "size_bytes": 9760
       },
       {
         "path": "overlay/tests/test_omarchy_macho.py",
         "destination": "tests/test_omarchy_macho.py",
-        "sha256": "c30a59a97297e70887a5041e50de6923437a349f19315cf57e07478bcf31d317"
+        "sha256": "c30a59a97297e70887a5041e50de6923437a349f19315cf57e07478bcf31d317",
+        "size_bytes": 3938
       },
       {
         "path": "overlay/tests/macho_fixture.py",
         "destination": "tests/macho_fixture.py",
-        "sha256": "9cd22283871cfdf6a01349473eacb8595b514b13de0f5b04c4b580da351fba2f"
+        "sha256": "9cd22283871cfdf6a01349473eacb8595b514b13de0f5b04c4b580da351fba2f",
+        "size_bytes": 1959
       }
     ]
   },
@@ -502,9 +545,9 @@
     }
   ],
   "validation_artifact": {
-    "filename": "installer-v0.9.2-omarchy.20261203.4e75d3ffd238.tar.gz",
-    "size_bytes": 17917250,
-    "sha256": "fdc4b00fd645aa028450ef93b91fb2bf16d1dca0e0153b8296f727341f5aaf72",
+    "filename": "installer-v0.9.2-omarchy.20261210.011d17428953.tar.gz",
+    "size_bytes": 17921046,
+    "sha256": "717038cab47a1615a6b74262bb946fc8255a0f31771f8e49ec32e97efc225b3b",
     "reproducibility_scope": "two-identical-python-overlay-repacks-authenticated-base",
     "signature": "absent",
     "metadata_sha256": "2e6181ce6b6e17c11039e04bfadade8d10ae0e11889885ad8c9960b68f179a5d"
