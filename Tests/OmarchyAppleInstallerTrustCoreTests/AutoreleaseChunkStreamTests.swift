@@ -6,32 +6,26 @@
 
   @testable import OmarchyAppleInstallerTrustCore
 
-  func openFileDescriptors(under directory: URL) throws -> [String] {
-    let canonicalDirectory: String
-    if let resolved = realpath(directory.path, nil) {
-      defer { free(resolved) }
-      canonicalDirectory = String(cString: resolved)
-    } else {
-      canonicalDirectory = directory.standardizedFileURL.resolvingSymlinksInPath().path
-    }
-    let prefix =
-      canonicalDirectory.hasSuffix("/") ? canonicalDirectory : canonicalDirectory + "/"
+  struct OpenRegularFileID: Hashable {
+    let device: dev_t
+    let inode: UInt64
+  }
+
+  /// Captures `(st_dev, st_ino)` for every currently open regular-file
+  /// descriptor via `fstat`. Unlike `F_GETPATH`, `fstat` still identifies
+  /// leaked descriptors whose files were already unlinked.
+  func openRegularFileDescriptors() throws -> Set<OpenRegularFileID> {
     let entries = try FileManager.default.contentsOfDirectory(atPath: "/dev/fd")
-    var matches: [String] = []
-    var buffer = [CChar](repeating: 0, count: Int(MAXPATHLEN))
+    var result = Set<OpenRegularFileID>()
     for entry in entries {
       guard let descriptor = Int32(entry) else { continue }
-      let resolvedPath: String? = buffer.withUnsafeMutableBufferPointer { pointer in
-        guard let base = pointer.baseAddress else { return nil }
-        base[0] = 0
-        guard fcntl(descriptor, F_GETPATH, base) == 0 else { return nil }
-        return String(cString: base)
-      }
-      if let resolvedPath, resolvedPath == canonicalDirectory || resolvedPath.hasPrefix(prefix) {
-        matches.append(resolvedPath)
-      }
+      var status = stat()
+      guard fstat(descriptor, &status) == 0,
+        (status.st_mode & S_IFMT) == S_IFREG
+      else { continue }
+      result.insert(OpenRegularFileID(device: status.st_dev, inode: status.st_ino))
     }
-    return matches
+    return result
   }
 
   final class AutoreleaseChunkStreamTests: XCTestCase {
@@ -106,9 +100,15 @@
       )
       defer { try? FileManager.default.removeItem(at: root) }
 
+      let beforeFDs = try openRegularFileDescriptors()
       let sourceURL = root.appendingPathComponent("source.bin")
       let destinationURL = root.appendingPathComponent("destination.bin")
       let expectedDigest = try writeLargeFile(at: sourceURL, byteCount: payloadBytes)
+      XCTAssertEqual(
+        try openRegularFileDescriptors().subtracting(beforeFDs),
+        [],
+        "Parent fixture writer leaked an open regular-file descriptor"
+      )
 
       // Execute the 256 MiB stream in a fresh child xctest process so Mach's
       // monotonic `ledger_phys_footprint_peak` measures exclusively this run.
@@ -152,7 +152,6 @@
         outputText.contains("OMARCHY_STREAM_MEASURED_OK"),
         "Isolated child process did not complete measured streaming assertion:\n\(outputText)"
       )
-      XCTAssertEqual(try openFileDescriptors(under: root), [])
     }
 
     func testStreamingArtifactFilesUseAutoreleaseChunkStreamWithoutFNoCache() throws {
@@ -214,6 +213,7 @@
       }
       defer { try? FileManager.default.removeItem(at: destinationURL) }
 
+      let beforeFDs = try openRegularFileDescriptors()
       let before = try Self.memorySnapshot()
       var hasher = SHA256()
       var copiedBytes: UInt64 = 0
@@ -230,6 +230,11 @@
         try writer.synchronize()
       }
       let after = try Self.memorySnapshot()
+      XCTAssertEqual(
+        try openRegularFileDescriptors().subtracting(beforeFDs),
+        [],
+        "Child 256 MiB stream leaked an open regular-file descriptor"
+      )
 
       XCTAssertEqual(copiedBytes, payloadBytes)
       let digest = "sha256:" + hasher.finalize().map { String(format: "%02x", $0) }.joined()

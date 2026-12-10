@@ -80,9 +80,13 @@ final class VerifiedArtifactStagerTests: XCTestCase {
     data.withUnsafeMutableBytes { buffer in
       guard let base = buffer.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
       for index in 0..<payloadSize {
-        base[index] = UInt8(truncatingIfNeeded: (index &* 31) ^ (index >> 8))
+        let mixed = (index &* 31) ^ (index >> 8) ^ (index >> 16) ^ ((index >> 20) &* 43)
+        base[index] = UInt8(truncatingIfNeeded: mixed)
       }
     }
+    #if os(macOS)
+      let beforeFDs = try openRegularFileDescriptors()
+    #endif
     let fixture = try partsFixture(data: data, count: 3)
     let directory = temporaryDirectory()
     defer { try? FileManager.default.removeItem(at: directory) }
@@ -97,9 +101,9 @@ final class VerifiedArtifactStagerTests: XCTestCase {
     XCTAssertEqual(digest(staged), fixture.artifact.expectedDigest)
     #if os(macOS)
       XCTAssertEqual(
-        try openFileDescriptors(under: directory),
+        try openRegularFileDescriptors().subtracting(beforeFDs),
         [],
-        "Stager left open file descriptors under the staging directory"
+        "Stager left open regular-file descriptors"
       )
     #endif
   }

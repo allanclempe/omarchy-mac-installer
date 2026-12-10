@@ -83,15 +83,18 @@
     func testNonAlignedMultiChunkPayloadCopiesByteIdenticallyWithoutLeakingFileDescriptors()
       async throws
     {
-      // Exceed two 4 MiB clone-verification chunks so the loop reads at least three chunks.
+      // Exceed two 4 MiB clone-verification chunks so the loop reads at least three
+      // chunks, with a non-repeating per-MiB-mixed byte pattern so chunk replay fails.
       let payloadSize = 9 * 1_048_576 + 137
       var payload = Data(count: payloadSize)
       payload.withUnsafeMutableBytes { buffer in
         guard let base = buffer.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
         for index in 0..<payloadSize {
-          base[index] = UInt8(truncatingIfNeeded: (index &* 17) ^ (index >> 7))
+          let mixed = (index &* 17) ^ (index >> 7) ^ (index >> 15) ^ ((index >> 20) &* 53)
+          base[index] = UInt8(truncatingIfNeeded: mixed)
         }
       }
+      let beforeFDs = try openRegularFileDescriptors()
       let fixture = try makeFixture(payloadData: payload)
       defer { try? FileManager.default.removeItem(at: fixture.root) }
       let submitter = RecordingHandoffSubmitter(transcript: fixture.executionTranscript)
@@ -117,9 +120,9 @@
       XCTAssertEqual(snapshot.payload.count, payloadSize)
       XCTAssertEqual(snapshot.payload, payload)
       XCTAssertEqual(
-        try openFileDescriptors(under: fixture.root),
+        try openRegularFileDescriptors().subtracting(beforeFDs),
         [],
-        "Handoff left open file descriptors under the fixture directory"
+        "Handoff left open regular-file descriptors"
       )
     }
 
