@@ -352,11 +352,18 @@ struct OmarchyRemovalSheet: View {
       return
     }
     do {
-      let submitter = try InstallerHelperSetup.submitter()
-      client = submitter
+      let submitter = try InstallerHelperSetup.removalSubmitter()
       let reply = try await submitter.removal()
+      client = submitter
       ticket = reply.ticket
       message = reply.message
+    } catch EngineXPCSubmissionError.invalidCodeSigningRequirement {
+      message = PlainLanguage.removalServiceMismatch
+    } catch EngineXPCSubmissionError.notSubmitted {
+      let fallback =
+        InstallerHelperSetup.canInstall
+        ? PlainLanguage.removalServiceNotResponding : PlainLanguage.removalServiceMissing
+      message = await unstartedRemovalMessage(fallback: fallback)
     } catch {
       message =
         InstallerHelperSetup.canInstall
@@ -472,6 +479,13 @@ struct OmarchyRemovalSheet: View {
       message = PlainLanguage.removalNotStarted
       return
     }
+    guard
+      RemovalSheetStartGate.canSendRemovalRPC(canInstall: InstallerHelperSetup.canInstall)
+    else {
+      submitted = false
+      message = PlainLanguage.removalServiceMismatch
+      return
+    }
     do {
       let reply = try await client.removal(
         ticket: ticket, confirmation: ticket.confirmation, authorization: authorization)
@@ -481,7 +495,7 @@ struct OmarchyRemovalSheet: View {
     } catch EngineXPCSubmissionError.notSubmitted {
       // Never sent, so nothing started and nothing needs review.
       submitted = false
-      message = PlainLanguage.removalNotStarted
+      message = await unstartedRemovalMessage(fallback: PlainLanguage.removalNotStarted)
     } catch {
       let helperRetired = await RemovalOutcomeProbe.helperRetired()
       let helperStays = RemovalOutcomeProbe.helperStaysAfterRemoval(
@@ -515,6 +529,16 @@ struct OmarchyRemovalSheet: View {
         connectionLost()
       }
     }
+  }
+
+  private func unstartedRemovalMessage(fallback: String) async -> String {
+    if InstallerHelperSetup.canInstall,
+      let unpinned = try? InstallerHelperSetup.submitter(),
+      await unpinned.pingResult(timeout: .seconds(2)) == .answered
+    {
+      return PlainLanguage.removalRunningServiceMismatch
+    }
+    return fallback
   }
 
   private func connectionLost() {

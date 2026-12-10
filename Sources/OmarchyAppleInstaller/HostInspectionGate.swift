@@ -162,6 +162,63 @@
       }
     }
 
+    /// Builds a strict XPC peer code-signing requirement by pinning
+    /// `baseRequirement` to the exact `cdhash` of the helper binary bundled
+    /// inside `bundleURL`. Passing this requirement to
+    /// `AuthenticatedEngineXPCSubmitter` causes macOS XPC to verify the live
+    /// peer process in kernel memory on every connection (closing the in-place
+    /// app-upgrade window where an older same-version daemon is still running).
+    /// Returns `nil` (fail closed) if the bundled helper is missing, unsigned,
+    /// invalid, or the combined requirement fails to parse.
+    public static func bundledHelperPinnedCodeSigningRequirement(
+      baseRequirement: String,
+      bundleURL: URL = Bundle.main.bundleURL,
+      label: String = InstallerProductIdentity.helperIdentifier,
+      codeHashResolver: ((URL) -> String?)? = nil
+    ) -> String? {
+      let trimmedBase = baseRequirement.trimmingCharacters(in: .whitespacesAndNewlines)
+      guard EngineCodeSigningRequirement.isValid(trimmedBase) else { return nil }
+      let bundled =
+        bundleURL
+        .appendingPathComponent("Contents/Library/LaunchServices", isDirectory: true)
+        .appendingPathComponent(label, isDirectory: false)
+      let resolveHash = codeHashResolver ?? Self.staticCodeHash(at:)
+      guard let hash = resolveHash(bundled),
+        hash.count == 40 || hash.count == 64,
+        hash.allSatisfy(\.isHexDigit)
+      else {
+        return nil
+      }
+      let pinned = "(\(trimmedBase)) and cdhash H\"\(hash)\""
+      guard EngineCodeSigningRequirement.isValid(pinned) else {
+        return nil
+      }
+      return pinned
+    }
+
+    private static func staticCodeHash(at url: URL) -> String? {
+      var code: SecStaticCode?
+      guard SecStaticCodeCreateWithPath(url as CFURL, [], &code) == errSecSuccess,
+        let code,
+        SecStaticCodeCheckValidity(code, SecCSFlags(rawValue: kSecCSCheckAllArchitectures), nil)
+          == errSecSuccess
+      else {
+        return nil
+      }
+      var information: CFDictionary?
+      guard
+        SecCodeCopySigningInformation(
+          code, SecCSFlags(rawValue: kSecCSSigningInformation), &information)
+          == errSecSuccess,
+        let information = information as? [String: Any],
+        let digest = information[kSecCodeInfoUnique as String] as? Data,
+        !digest.isEmpty
+      else {
+        return nil
+      }
+      return digest.map { String(format: "%02x", $0) }.joined()
+    }
+
     private static func codeSatisfiesRequirement(bundleURL: URL, requirementText: String) -> Bool {
       var requirement: SecRequirement?
       guard

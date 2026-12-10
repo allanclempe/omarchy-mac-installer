@@ -1,5 +1,6 @@
 #if os(macOS)
   import Foundation
+  import Security
   import XCTest
 
   @testable import OmarchyAppleInstallerTrustCore
@@ -654,6 +655,104 @@
           satisfiesClientRequirement: { _, _ in false }
         )
       )
+
+      // Live XPC peer cdhash pinning: wraps base requirement with the bundled
+      // helper's exact cdhash, fails closed on missing/unsigned/malformed inputs,
+      // and matches only the exact signed binary via Security framework.
+      let pinnedSynthetic = StartupHelperWorkProbe.bundledHelperPinnedCodeSigningRequirement(
+        baseRequirement: "identifier \"com.omarchy.apple-installer.helper\"",
+        bundleURL: appBundle,
+        label: label,
+        codeHashResolver: { _ in "0123456789abcdef0123456789abcdef01234567" }
+      )
+      XCTAssertEqual(
+        pinnedSynthetic,
+        "(identifier \"com.omarchy.apple-installer.helper\") and cdhash H\"0123456789abcdef0123456789abcdef01234567\""
+      )
+      XCTAssertNil(
+        StartupHelperWorkProbe.bundledHelperPinnedCodeSigningRequirement(
+          baseRequirement: "",
+          bundleURL: appBundle,
+          label: label,
+          codeHashResolver: { _ in "0123456789abcdef0123456789abcdef01234567" }
+        )
+      )
+      XCTAssertNil(
+        StartupHelperWorkProbe.bundledHelperPinnedCodeSigningRequirement(
+          baseRequirement: "not valid syntax ((",
+          bundleURL: appBundle,
+          label: label,
+          codeHashResolver: { _ in "0123456789abcdef0123456789abcdef01234567" }
+        )
+      )
+      XCTAssertNil(
+        StartupHelperWorkProbe.bundledHelperPinnedCodeSigningRequirement(
+          baseRequirement: "identifier \"com.omarchy.apple-installer.helper\"",
+          bundleURL: appBundle,
+          label: label,
+          codeHashResolver: { _ in nil }
+        )
+      )
+      XCTAssertNil(
+        StartupHelperWorkProbe.bundledHelperPinnedCodeSigningRequirement(
+          baseRequirement: "identifier \"com.omarchy.apple-installer.helper\"",
+          bundleURL: appBundle,
+          label: label,
+          codeHashResolver: { _ in "0123456789abcdef" }
+        )
+      )
+      XCTAssertNil(
+        StartupHelperWorkProbe.bundledHelperPinnedCodeSigningRequirement(
+          baseRequirement: "identifier \"com.omarchy.apple-installer.helper\"",
+          bundleURL: appBundle,
+          label: label,
+          codeHashResolver: { _ in "not-hex!" }
+        )
+      )
+
+      // Real Security framework round-trip using Apple-signed /usr/bin/true vs /bin/ls:
+      // real staticCodeHash pins strictly to /usr/bin/true's cdhash, passes
+      // AuthenticatedEngineXPCSubmitter validation, and rejects /bin/ls.
+      let trueCopyBundle = tempRoot.appendingPathComponent("RealSig.app", isDirectory: true)
+      let trueLaunchServices = trueCopyBundle.appendingPathComponent(
+        "Contents/Library/LaunchServices", isDirectory: true
+      )
+      try FileManager.default.createDirectory(
+        at: trueLaunchServices, withIntermediateDirectories: true
+      )
+      let copiedTrue = trueLaunchServices.appendingPathComponent("com.apple.true")
+      try FileManager.default.copyItem(
+        at: URL(fileURLWithPath: "/usr/bin/true"), to: copiedTrue
+      )
+      let realPinned = try XCTUnwrap(
+        StartupHelperWorkProbe.bundledHelperPinnedCodeSigningRequirement(
+          baseRequirement: "anchor apple",
+          bundleURL: trueCopyBundle,
+          label: "com.apple.true"
+        )
+      )
+      XCTAssertNoThrow(
+        try AuthenticatedEngineXPCSubmitter(
+          machServiceName: InstallerProductIdentity.helperIdentifier,
+          helperCodeSigningRequirement: realPinned
+        )
+      )
+      var parsedReq: SecRequirement?
+      XCTAssertEqual(
+        SecRequirementCreateWithString(realPinned as CFString, [], &parsedReq),
+        errSecSuccess
+      )
+      var trueCode: SecStaticCode?
+      XCTAssertEqual(
+        SecStaticCodeCreateWithPath(copiedTrue as CFURL, [], &trueCode), errSecSuccess
+      )
+      XCTAssertEqual(SecStaticCodeCheckValidity(trueCode!, [], parsedReq), errSecSuccess)
+      var lsCode: SecStaticCode?
+      XCTAssertEqual(
+        SecStaticCodeCreateWithPath(URL(fileURLWithPath: "/bin/ls") as CFURL, [], &lsCode),
+        errSecSuccess
+      )
+      XCTAssertNotEqual(SecStaticCodeCheckValidity(lsCode!, [], parsedReq), errSecSuccess)
     }
 
     private static func sampleHost(

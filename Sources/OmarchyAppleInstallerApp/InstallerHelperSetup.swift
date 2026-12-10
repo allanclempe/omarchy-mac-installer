@@ -47,6 +47,31 @@ enum InstallerHelperSetup {
     )
   }
 
+  /// A connection for Remove Omarchy that pins the live XPC peer to the exact
+  /// `cdhash` of this app's bundled helper binary whenever `canInstall` is true,
+  /// preventing a still-running older same-team / same-version daemon from
+  /// servicing review or confirmed removal after an in-place app upgrade.
+  @Sendable static func removalSubmitter() throws -> AuthenticatedEngineXPCSubmitter {
+    let configuration = try InstallerReleaseConfigurationLocator().loadFromMainBundle()
+    let requirement: String
+    if canInstall {
+      guard
+        let pinned = StartupHelperWorkProbe.bundledHelperPinnedCodeSigningRequirement(
+          baseRequirement: configuration.helperCodeSigningRequirement
+        )
+      else {
+        throw EngineXPCSubmissionError.invalidCodeSigningRequirement
+      }
+      requirement = pinned
+    } else {
+      requirement = configuration.helperCodeSigningRequirement
+    }
+    return try AuthenticatedEngineXPCSubmitter(
+      machServiceName: configuration.helperMachServiceName,
+      helperCodeSigningRequirement: requirement
+    )
+  }
+
   /// Makes the helper ready for the action just authorized. Throws
   /// `EngineXPCSubmissionError.machineOwnerCredentialsRejected` for wrong
   /// credentials and `InstallerHelperSetupError` for everything else.

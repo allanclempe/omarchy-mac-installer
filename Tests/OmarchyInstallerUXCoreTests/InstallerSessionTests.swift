@@ -348,6 +348,13 @@
           .contains("couldn’t confirm which disk")
       )
 
+      // Persistent on-disk removal service mismatch never suggests an ineffective
+      // restart; live in-memory service mismatch directs restart or package reinstall.
+      XCTAssertFalse(PlainLanguage.removalServiceMismatch.lowercased().contains("restart"))
+      XCTAssertTrue(PlainLanguage.removalServiceMismatch.contains("matching build"))
+      XCTAssertTrue(PlainLanguage.removalRunningServiceMismatch.contains("Restart your Mac"))
+      XCTAssertTrue(PlainLanguage.removalRunningServiceMismatch.contains("No disk changes"))
+
       let metricsNotice = EngineFailureNotice(
         reason: .inconsistentMacOSResizeMetrics,
         exitStatus: 1,
