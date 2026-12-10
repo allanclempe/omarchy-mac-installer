@@ -1416,6 +1416,7 @@ class AsahiStage1Adapter:
         self.target_part = None
         self.store_receipt = None
         self.preflight_complete = False
+        self._prepared_target_preflight = None
 
     def preflight(self, plan):
         if self.preflight_complete:
@@ -1638,15 +1639,158 @@ class AsahiStage1Adapter:
             separators=(",", ":"),
         ).encode("utf-8")
 
-    def prepare_target(self, plan):
+    _CANONICAL_UUID_PATTERN = re.compile(
+        r"^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$"
+    )
+
+    def _partition_snapshot(self):
+        rows = []
+        for part in self.installer.parts:
+            container = getattr(part, "container", None)
+            if isinstance(container, dict):
+                raw_uuid = container.get("APFSContainerUUID")
+                container_uuid = (
+                    raw_uuid.strip().upper()
+                    if isinstance(raw_uuid, str)
+                    and self._CANONICAL_UUID_PATTERN.fullmatch(raw_uuid.strip())
+                    else None
+                )
+                capacity_ceiling = container.get("CapacityCeiling")
+            else:
+                container_uuid = None
+                capacity_ceiling = None
+            raw_part_uuid = getattr(part, "uuid", None)
+            part_uuid = (
+                raw_part_uuid.strip().upper()
+                if isinstance(raw_part_uuid, str) and raw_part_uuid.strip()
+                else None
+            )
+            rows.append(
+                (
+                    part.name,
+                    bool(part.free),
+                    part.type,
+                    part.offset,
+                    part.size,
+                    part_uuid,
+                    container_uuid,
+                    capacity_ceiling,
+                )
+            )
+        return tuple(rows)
+
+    def _compute_disk_identity_digest(self, snapshot):
+        for row in snapshot:
+            _, is_free, part_type, _, _, part_uuid, container_uuid, _ = row
+            if not is_free and not part_uuid:
+                raise AsahiAdapterError("partition UUID is unavailable")
+            if not is_free and part_type == "Apple_APFS" and not container_uuid:
+                raise AsahiAdapterError("approved APFS container UUID is unavailable")
+        payload = {
+            "system_disk": self.installer.sys_disk,
+            "partitions": [list(row) for row in snapshot],
+        }
+        canonical = json.dumps(
+            payload,
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode("utf-8")
+        return "sha256:" + hashlib.sha256(canonical).hexdigest()
+
+    def disk_identity_digest(self, plan):
+        """Return a canonical digest of live partition & APFS container identities."""
         self._require_preflight()
-        self.installer.check_cur_os()
+        cached = self._prepared_target_preflight
+        if cached is not None and cached[0] == plan.plan_digest:
+            return cached[2]
         self._refresh_parts()
+        self._verify_apfs_containers_consistent()
+        return self._compute_disk_identity_digest(self._partition_snapshot())
+
+    def _verify_container_capacity(self, part):
+        container = getattr(part, "container", None)
+        if not isinstance(container, dict):
+            raise AsahiAdapterError(
+                "approved APFS container capacity is unavailable"
+            )
+        raw_uuid = container.get("APFSContainerUUID")
+        if (
+            not isinstance(raw_uuid, str)
+            or self._CANONICAL_UUID_PATTERN.fullmatch(raw_uuid.strip()) is None
+        ):
+            raise AsahiAdapterError(
+                "approved APFS container UUID is unavailable"
+            )
+        ceiling = container.get("CapacityCeiling")
+        if type(ceiling) is not int or ceiling != part.size:
+            raise AsahiAdapterError(
+                "approved APFS container capacity does not match partition size"
+            )
+
+    def _verify_apfs_containers_consistent(self):
+        for part in self.installer.parts:
+            if not part.free and part.type == "Apple_APFS":
+                self._verify_container_capacity(part)
+
+    def preflight_stage(self, stage_name, plan):
+        """Run strictly read-only stage validation before the journal records intent."""
+        if stage_name != "prepare_target":
+            return
+        self._require_preflight()
+        self._prepared_target_preflight = None
+        # Do NOT call installer.check_cur_os() here: upstream main.py can run
+        # `diskutil apfs updatePreboot` inside check_cur_os(), which mutates
+        # Preboot before apfs_preparation_started is recorded. Only perform the
+        # read-only primary-OS presence check before intent.
+        if getattr(self.installer, "cur_os", None) is None:
+            raise AsahiAdapterError("unable to determine primary macOS")
+        self._refresh_parts()
+        self._verify_apfs_containers_consistent()
         if plan.candidate_kind == "resize":
             source = self._find_partition(
                 name=plan.source_identifier,
                 free=False,
             )
+            self._verify_container_capacity(source)
+            if source.offset + source.size - plan.length_bytes != plan.offset_bytes:
+                raise AsahiAdapterError("approved source geometry changed")
+            new_size = source.size - plan.length_bytes
+            if new_size < plan.minimum_container_bytes:
+                raise AsahiAdapterError(
+                    "resize would cross the approved minimum"
+                )
+        else:
+            self._find_free_extent(plan)
+        snapshot = self._partition_snapshot()
+        self._prepared_target_preflight = (
+            plan.plan_digest,
+            snapshot,
+            self._compute_disk_identity_digest(snapshot),
+        )
+
+    def prepare_target(self, plan):
+        self._require_preflight()
+        preflight_snapshot = self._prepared_target_preflight
+        self._prepared_target_preflight = None
+        self.installer.check_cur_os()
+        # Always re-read live partition geometry and APFS container ceilings
+        # after check_cur_os() and immediately before any disk mutation.
+        self._refresh_parts()
+        if (
+            preflight_snapshot is not None
+            and preflight_snapshot[0] == plan.plan_digest
+            and self._partition_snapshot() != preflight_snapshot[1]
+        ):
+            raise AsahiAdapterError("approved disk layout changed before mutation")
+        self._verify_apfs_containers_consistent()
+        if plan.candidate_kind == "resize":
+            source = self._find_partition(
+                name=plan.source_identifier,
+                free=False,
+            )
+            self._verify_container_capacity(source)
+            if source.offset + source.size - plan.length_bytes != plan.offset_bytes:
+                raise AsahiAdapterError("approved source geometry changed")
             new_size = source.size - plan.length_bytes
             if new_size < plan.minimum_container_bytes:
                 raise AsahiAdapterError(

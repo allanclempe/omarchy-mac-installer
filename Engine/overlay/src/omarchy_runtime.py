@@ -223,12 +223,25 @@ class EngineRuntime:
             )
             return "planned"
 
+        unchanged_apfs_retry = (
+            self.mode == "install"
+            and omarchy_stage1.is_stranded_apfs_preparation(self.journal)
+            and self.journal.plan_payload.get("candidate_kind") in ("free", "resize")
+            and isinstance(self.journal.inventory_payload, dict)
+            and live["system_store_identifier"]
+            == self.journal.inventory_payload.get("system_store_identifier")
+            and live["layout_digest"]
+            == self.journal.inventory_payload.get("layout_digest")
+        )
         admission_inventory = self.journal.inventory_payload
         if (
-            self.journal.plan_payload is not None
-            and not self.journal.events
-            and not self.journal.checkpoints
-            and self.journal.completion_outcome is None
+            (
+                self.journal.plan_payload is not None
+                and not self.journal.events
+                and not self.journal.checkpoints
+                and self.journal.completion_outcome is None
+            )
+            or unchanged_apfs_retry
         ):
             admission_inventory = live
 
@@ -263,10 +276,26 @@ class EngineRuntime:
                 plan,
                 self.journal,
             )
-        completed = omarchy_stage1.validate_stage1_resume(
-            plan,
-            self.journal,
-        )
+
+        retry_rebooted = None
+        if unchanged_apfs_retry:
+            # Capture the reboot check before timing("preflight") writes to
+            # .performance.jsonl inside execution-journals/.
+            retry_rebooted = omarchy_stage1.has_rebooted_since_interrupted_attempt(
+                self.journal.path
+            )
+            completed = omarchy_stage1.validate_stage1_resume(
+                plan,
+                self.journal,
+                live_inventory=live,
+                allow_unchanged_apfs_retry=True,
+                has_rebooted=lambda _path: retry_rebooted,
+            )
+        else:
+            completed = omarchy_stage1.validate_stage1_resume(
+                plan,
+                self.journal,
+            )
         if completed is not None:
             if self.mode == "retry-recovery-authorization":
                 raise EngineRuntimeError(
@@ -292,6 +321,15 @@ class EngineRuntime:
                 plan,
                 self.journal,
                 adapter,
+            )
+        if unchanged_apfs_retry:
+            return omarchy_stage1.run_stage1(
+                plan,
+                self.journal,
+                adapter,
+                live_inventory=live,
+                allow_unchanged_apfs_retry=True,
+                has_rebooted=lambda _path: retry_rebooted,
             )
         return omarchy_stage1.run_stage1(
             plan,

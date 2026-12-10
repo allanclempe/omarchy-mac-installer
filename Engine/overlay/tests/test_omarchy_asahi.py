@@ -838,6 +838,267 @@ class AsahiStage1AdapterTests(unittest.TestCase):
         )
         self.assertEqual(dutil.add_calls[0][0], "disk0s3")
 
+    def test_preflight_stage_runs_validation_once_and_hands_off_to_prepare_target(self):
+        source = FakePart(
+            "disk0s2",
+            offset=1 * GIB,
+            size=500 * GIB,
+            free=False,
+        )
+        resized_free = FakePart(
+            "disk0s3",
+            offset=421 * GIB,
+            size=80 * GIB,
+            free=True,
+            part_type="Free space",
+        )
+        plan = SimpleNamespace(
+            **{
+                **self.plan.__dict__,
+                "candidate_kind": "resize",
+                "source_identifier": "disk0s2",
+                "offset_bytes": resized_free.offset,
+                "minimum_container_bytes": 320 * GIB,
+            }
+        )
+        dutil = FakeDiskUtil([[source], [source], [resized_free]])
+        installer = FakeInstaller(dutil)
+        adapter = self._adapter(installer)
+
+        adapter.preflight(plan)
+        adapter.preflight_stage("prepare_target", plan)
+        # check_cur_os() can invoke `diskutil apfs updatePreboot` (a Preboot
+        # mutation), so it must NOT run before apfs_preparation_started.
+        self.assertEqual(installer.check_cur_os_calls, 0)
+        self.assertEqual(dutil.round, 1)
+        self.assertEqual(dutil.resize_calls, [])
+        self.assertEqual(dutil.add_calls, [])
+
+        adapter.prepare_target(plan)
+        self.assertEqual(installer.check_cur_os_calls, 1)
+        # Fresh live refresh right after check_cur_os() before resizeContainer,
+        # plus post-resize refresh before addPartition.
+        self.assertEqual(dutil.round, 3)
+        self.assertEqual(dutil.resize_calls, [("disk0s2", 420 * GIB)])
+        self.assertEqual(dutil.add_calls[0][0], "disk0s3")
+
+        # Missing primary macOS fails read-only inside preflight_stage.
+        missing_os_installer = FakeInstaller(FakeDiskUtil([[source]]))
+        missing_os_installer.cur_os = None
+        missing_adapter = self._adapter(missing_os_installer)
+        missing_adapter.preflight(plan)
+        with self.assertRaisesRegex(
+            AsahiAdapterError,
+            "unable to determine primary macOS",
+        ):
+            missing_adapter.preflight_stage("prepare_target", plan)
+        self.assertEqual(missing_os_installer.check_cur_os_calls, 0)
+
+    def test_unconditional_double_shrink_guard_rejects_already_shrunk_source(self):
+        # Source was already shrunk by 80 GiB (500 GiB -> 420 GiB), so
+        # source.offset + source.size - plan.length_bytes != plan.offset_bytes.
+        already_shrunk = FakePart(
+            "disk0s2",
+            offset=1 * GIB,
+            size=420 * GIB,
+            free=False,
+        )
+        plan = SimpleNamespace(
+            **{
+                **self.plan.__dict__,
+                "candidate_kind": "resize",
+                "source_identifier": "disk0s2",
+                "offset_bytes": 421 * GIB,
+                "minimum_container_bytes": 320 * GIB,
+            }
+        )
+        dutil = FakeDiskUtil([[already_shrunk]])
+        adapter = self._adapter(FakeInstaller(dutil))
+        adapter.preflight(plan)
+
+        with self.assertRaisesRegex(
+            AsahiAdapterError,
+            "approved source geometry changed",
+        ):
+            adapter.preflight_stage("prepare_target", plan)
+        self.assertEqual(dutil.resize_calls, [])
+
+        with self.assertRaisesRegex(
+            AsahiAdapterError,
+            "approved source geometry changed",
+        ):
+            adapter.prepare_target(plan)
+        self.assertEqual(dutil.resize_calls, [])
+
+        # If an external shrink completes after preflight_stage (or during
+        # check_cur_os), prepare_target's live refresh rejects it before resize.
+        original = FakePart(
+            "disk0s2",
+            offset=1 * GIB,
+            size=500 * GIB,
+            free=False,
+            uuid="ORIG-UUID",
+        )
+        dutil2 = FakeDiskUtil([[original], [already_shrunk]])
+        adapter2 = self._adapter(FakeInstaller(dutil2))
+        adapter2.preflight(plan)
+        adapter2.preflight_stage("prepare_target", plan)
+        with self.assertRaisesRegex(
+            AsahiAdapterError,
+            "approved disk layout changed before mutation",
+        ):
+            adapter2.prepare_target(plan)
+        self.assertEqual(dutil2.resize_calls, [])
+
+        # A recreated container with identical offset/size but a new UUID is
+        # also caught by prepare_target's post-check_cur_os live refresh.
+        recreated = FakePart(
+            "disk0s2",
+            offset=1 * GIB,
+            size=500 * GIB,
+            free=False,
+            uuid="RECREATED-UUID",
+        )
+        dutil_recreated = FakeDiskUtil([[original], [recreated]])
+        adapter_recreated = self._adapter(FakeInstaller(dutil_recreated))
+        adapter_recreated.preflight(plan)
+        adapter_recreated.preflight_stage("prepare_target", plan)
+        with self.assertRaisesRegex(
+            AsahiAdapterError,
+            "approved disk layout changed before mutation",
+        ):
+            adapter_recreated.prepare_target(plan)
+        self.assertEqual(dutil_recreated.resize_calls, [])
+
+        # A trapped APFS container (CapacityCeiling != partition size), missing
+        # APFS container metadata (container=None), OR missing APFSContainerUUID
+        # (even when ContainerReference is present) is rejected before
+        # resizeContainer and before addPartition on free plans.
+        trapped = FakePart(
+            "disk0s2",
+            offset=1 * GIB,
+            size=500 * GIB,
+            free=False,
+            uuid="11111111-1111-4111-8111-111111111111",
+            container={
+                "APFSContainerUUID": "22222222-2222-4222-8222-222222222222",
+                "CapacityCeiling": 420 * GIB,
+            },
+        )
+        dutil_trapped = FakeDiskUtil([[trapped]])
+        adapter_trapped = self._adapter(FakeInstaller(dutil_trapped))
+        adapter_trapped.preflight(plan)
+        with self.assertRaisesRegex(
+            AsahiAdapterError,
+            "APFS container capacity does not match partition size",
+        ):
+            adapter_trapped.preflight_stage("prepare_target", plan)
+        with self.assertRaisesRegex(
+            AsahiAdapterError,
+            "APFS container capacity does not match partition size",
+        ):
+            adapter_trapped.prepare_target(plan)
+        self.assertEqual(dutil_trapped.resize_calls, [])
+
+        missing_uuid = FakePart(
+            "disk0s2",
+            offset=1 * GIB,
+            size=500 * GIB,
+            free=False,
+            uuid="11111111-1111-4111-8111-111111111111",
+            container={
+                "ContainerReference": "disk3",
+                "CapacityCeiling": 500 * GIB,
+            },
+        )
+        dutil_missing_uuid = FakeDiskUtil([[missing_uuid]])
+        adapter_missing_uuid = self._adapter(FakeInstaller(dutil_missing_uuid))
+        adapter_missing_uuid.preflight(plan)
+        with self.assertRaisesRegex(
+            AsahiAdapterError,
+            "APFS container UUID is unavailable",
+        ):
+            adapter_missing_uuid.preflight_stage("prepare_target", plan)
+        with self.assertRaisesRegex(
+            AsahiAdapterError,
+            "APFS container UUID is unavailable",
+        ):
+            adapter_missing_uuid.prepare_target(plan)
+        self.assertEqual(dutil_missing_uuid.resize_calls, [])
+
+        missing_container = FakePart(
+            "disk0s2",
+            offset=1 * GIB,
+            size=500 * GIB,
+            free=False,
+            uuid="ORIG-UUID",
+            container=None,
+        )
+        for target_plan, parts_round in (
+            (plan, [missing_container]),
+            (self.plan, [missing_container, self.free]),
+        ):
+            dutil_missing = FakeDiskUtil([parts_round])
+            adapter_missing = self._adapter(FakeInstaller(dutil_missing))
+            adapter_missing.preflight(target_plan)
+            with self.assertRaisesRegex(
+                AsahiAdapterError,
+                "APFS container capacity is unavailable",
+            ):
+                adapter_missing.preflight_stage("prepare_target", target_plan)
+            with self.assertRaisesRegex(
+                AsahiAdapterError,
+                "APFS container capacity is unavailable",
+            ):
+                adapter_missing.prepare_target(target_plan)
+            self.assertEqual(dutil_missing.resize_calls, [])
+            self.assertEqual(dutil_missing.add_calls, [])
+
+        dutil_free_trapped = FakeDiskUtil([[trapped, self.free]])
+        adapter_free_trapped = self._adapter(FakeInstaller(dutil_free_trapped))
+        adapter_free_trapped.preflight(self.plan)
+        with self.assertRaisesRegex(
+            AsahiAdapterError,
+            "APFS container capacity does not match partition size",
+        ):
+            adapter_free_trapped.prepare_target(self.plan)
+        self.assertEqual(dutil_free_trapped.add_calls, [])
+
+        # disk_identity_digest distinguishes two partitions with identical name,
+        # offset, and size when either partition UUID or container UUID changes.
+        dutil_id_a = FakeDiskUtil([[original]])
+        adapter_id_a = self._adapter(FakeInstaller(dutil_id_a))
+        adapter_id_a.preflight(plan)
+        adapter_id_a.preflight_stage("prepare_target", plan)
+        digest_a = adapter_id_a.disk_identity_digest(plan)
+
+        dutil_id_b = FakeDiskUtil([[recreated]])
+        adapter_id_b = self._adapter(FakeInstaller(dutil_id_b))
+        adapter_id_b.preflight(plan)
+        adapter_id_b.preflight_stage("prepare_target", plan)
+        digest_b = adapter_id_b.disk_identity_digest(plan)
+        self.assertNotEqual(digest_a, digest_b)
+
+        # Free-path layout mutation between preflight_stage and prepare_target
+        # is rejected before addPartition.
+        moved_free = FakePart(
+            "disk0s3",
+            offset=self.free.offset + GIB,
+            size=self.free.size,
+            free=True,
+            part_type="Free space",
+        )
+        dutil_free_changed = FakeDiskUtil([[self.free], [moved_free]])
+        adapter_free_changed = self._adapter(FakeInstaller(dutil_free_changed))
+        adapter_free_changed.preflight(self.plan)
+        adapter_free_changed.preflight_stage("prepare_target", self.plan)
+        with self.assertRaisesRegex(
+            AsahiAdapterError,
+            "approved disk layout changed before mutation",
+        ):
+            adapter_free_changed.prepare_target(self.plan)
+        self.assertEqual(dutil_free_changed.add_calls, [])
+
     def test_changed_free_extent_is_rejected_before_partition_creation(self):
         changed = FakePart(
             "disk0s3",
@@ -1471,6 +1732,9 @@ class AsahiInPlaceRepairAdapterTests(unittest.TestCase):
         return PartitionAccess(self.content[identifier], "w" in mode or "+" in mode)
 
 
+_DEFAULT_CONTAINER = object()
+
+
 class FakePart:
     def __init__(
         self,
@@ -1480,7 +1744,8 @@ class FakePart:
         size,
         free,
         part_type="Apple_APFS",
-        uuid="PART-UUID",
+        uuid="11111111-1111-4111-8111-111111111111",
+        container=_DEFAULT_CONTAINER,
     ):
         self.name = name
         self.offset = offset
@@ -1488,6 +1753,21 @@ class FakePart:
         self.free = free
         self.type = part_type
         self.uuid = uuid
+        if container is _DEFAULT_CONTAINER:
+            if not free and part_type == "Apple_APFS":
+                ctnr_uuid = (
+                    "22222222-2222-4222-8222-222222222222"
+                    if uuid == "11111111-1111-4111-8111-111111111111"
+                    else "33333333-3333-4333-8333-333333333333"
+                )
+                self.container = {
+                    "APFSContainerUUID": ctnr_uuid,
+                    "CapacityCeiling": size,
+                }
+            else:
+                self.container = None
+        else:
+            self.container = container
 
 
 class FakeDiskUtil:

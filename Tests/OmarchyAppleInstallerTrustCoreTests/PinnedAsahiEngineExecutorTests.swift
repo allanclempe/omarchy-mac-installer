@@ -540,6 +540,140 @@
       )
     }
 
+    func testPythonUnchangedDiskRetryTranscriptIsEligibleForRecoveryAuthorizationRetry() throws {
+      let repositoryRoot = URL(fileURLWithPath: #filePath)
+        .deletingLastPathComponent()
+        .deletingLastPathComponent()
+        .deletingLastPathComponent()
+      let overlaySource = repositoryRoot.appendingPathComponent(
+        "Engine/overlay/src",
+        isDirectory: true
+      )
+      let scratch = FileManager.default.temporaryDirectory.appendingPathComponent(
+        "omarchy-pr2-cross-contract-\(UUID().uuidString)",
+        isDirectory: true
+      )
+      try FileManager.default.createDirectory(at: scratch, withIntermediateDirectories: true)
+      defer { try? FileManager.default.removeItem(at: scratch) }
+
+      let journalPath = scratch.appendingPathComponent("engine.jsonl")
+      let script = """
+        import sys
+        from types import SimpleNamespace
+        sys.path.insert(0, sys.argv[1])
+        from omarchy_contract import Journal
+        from omarchy_stage1 import run_stage1
+
+        journal_path = sys.argv[2]
+        journal = Journal(journal_path)
+        journal.inspection("apple,j314s", "supported")
+        candidate = {
+            "kind": "resize",
+            "source_identifier": "disk0s2",
+            "offset_bytes": 1073741824,
+            "length_bytes": 536870912000,
+            "minimum_install_bytes": 68719476736,
+            "minimum_container_bytes": 343597383680,
+        }
+        layout = journal.inventory("disk0", [candidate])
+        digest = journal.plan(
+            device_identifier="apple,j314s",
+            layout_digest=layout,
+            candidate_kind="resize",
+            source_identifier="disk0s2",
+            requested_length_bytes=85899345920,
+            engine_version="v0.9.2-omarchy.test",
+            engine_digest="sha256:" + "d" * 64,
+            metadata_digest="sha256:" + "e" * 64,
+            payload_digest="sha256:" + "f" * 64,
+            required_human_steps=["enterOneTrueRecovery", "authenticateMachineOwner"],
+        )
+        journal.event("apfs_preparation_started")
+        with open(journal_path + ".disk-identity", "w", encoding="utf-8") as handle:
+            handle.write("sha256:" + "a" * 64 + "\\n")
+        live = dict(journal.inventory_payload)
+        plan = SimpleNamespace(
+            plan_digest=digest,
+            candidate_kind="resize",
+            store_identifier="disk0",
+            layout_digest=layout,
+        )
+
+        class PausingAdapter:
+            def preflight_stage(self, stage_name, admitted):
+                pass
+            def disk_identity_digest(self, admitted):
+                return "sha256:" + "a" * 64
+            def prepare_target(self, admitted):
+                return b"target-evidence"
+            def install_stub_and_esp(self, admitted):
+                return b"installed-evidence"
+            def prepare_recovery_handoff(self, admitted):
+                raise RuntimeError("pause-at-recovery-handoff")
+
+        resumed = Journal(journal_path)
+        try:
+            run_stage1(
+                plan,
+                resumed,
+                PausingAdapter(),
+                live_inventory=live,
+                allow_unchanged_apfs_retry=True,
+                has_active_resize=lambda: False,
+                has_rebooted=lambda _path: True,
+            )
+        except RuntimeError as error:
+            if str(error) != "pause-at-recovery-handoff":
+                raise
+        print(digest)
+        """
+
+      let pythonURL =
+        ["/opt/homebrew/bin/python3", "/usr/local/bin/python3", "/usr/bin/python3"]
+        .first { FileManager.default.isExecutableFile(atPath: $0) }
+        .map { URL(fileURLWithPath: $0) } ?? URL(fileURLWithPath: "/usr/bin/python3")
+
+      let process = Process()
+      process.executableURL = pythonURL
+      process.arguments = ["-c", script, overlaySource.path, journalPath.path]
+      let stdout = Pipe()
+      let stderr = Pipe()
+      process.standardOutput = stdout
+      process.standardError = stderr
+      try process.run()
+      let outputData = stdout.fileHandleForReading.readDataToEndOfFile()
+      let errorData = stderr.fileHandleForReading.readDataToEndOfFile()
+      process.waitUntilExit()
+      XCTAssertEqual(
+        process.terminationStatus,
+        0,
+        "Python helper failed: \(String(decoding: errorData, as: UTF8.self))"
+      )
+
+      let planDigest = String(decoding: outputData, as: UTF8.self)
+        .trimmingCharacters(in: .whitespacesAndNewlines)
+      let transcript = try Data(contentsOf: journalPath)
+      let targetEvidence = try Data(
+        contentsOf: URL(fileURLWithPath: journalPath.path + ".apfs-target-prepared.evidence")
+      )
+      let installedEvidence = try Data(
+        contentsOf: URL(fileURLWithPath: journalPath.path + ".stub-and-esp-installed.evidence")
+      )
+
+      XCTAssertTrue(
+        RecoveryAuthorizationRetryCheckpoint.isEligible(
+          transcript: transcript,
+          planDigest: planDigest,
+          deviceIdentifier: "apple,j314s",
+          storeIdentifier: "disk0",
+          checkpointEvidence: [
+            "apfs-target-prepared": targetEvidence,
+            "stub-and-esp-installed": installedEvidence,
+          ]
+        )
+      )
+    }
+
     func testTruncatedTranscriptIsRejected() async throws {
       let fixture = try makeFixture(transcript: Data("truncated".utf8))
       defer { try? FileManager.default.removeItem(at: fixture.root) }
