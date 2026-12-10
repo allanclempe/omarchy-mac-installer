@@ -35,6 +35,15 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
 
   func inspectRecoveryAccount() async throws -> RecoveryAccountReply? {
     guard refreshHelperStatus().isReady else { return nil }
+    // Never wake a stopped incompatible helper during this optional startup
+    // check (including package-managed builds whose older helper may predate
+    // `removalFinalization`).
+    let observation = await StartupHelperWorkProbe(
+      submitter: InstallerHelperSetup.submitter
+    ).observeDetailed()
+    guard !StartupHelperWorkProbe.shouldSkipOptionalRecoveryLookup(observation: observation) else {
+      return nil
+    }
     // A helper another build installed refuses this app until helper setup
     // replaces it; until then it has no installation to report.
     guard await probeHelperStatus().isCurrent else { return nil }

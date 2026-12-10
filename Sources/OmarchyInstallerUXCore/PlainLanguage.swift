@@ -584,6 +584,9 @@
     public static let removalResizeStatusUnknown =
       "Couldn’t confirm whether macOS is currently resizing a disk. Wait for any disk operation to finish and try again."
 
+    public static let removalServiceMismatch =
+      "The installed removal service doesn’t match this build of \(windowTitle) and wasn’t replaced. Install the matching version of \(windowTitle) or restart your Mac and try again."
+
     public static func trappedContainer(_ trapped: TrappedContainerDisplay) -> FailureDisplay {
       let container = bytes(trapped.containerBytes)
       let partition = bytes(trapped.partitionBytes)

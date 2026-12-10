@@ -344,6 +344,13 @@ struct OmarchyRemovalSheet: View {
         return
       }
     }
+    guard
+      RemovalSheetStartGate.canSendRemovalRPC(canInstall: InstallerHelperSetup.canInstall)
+    else {
+      password = ""
+      message = PlainLanguage.removalServiceMismatch
+      return
+    }
     do {
       let submitter = try InstallerHelperSetup.submitter()
       client = submitter
@@ -400,6 +407,16 @@ struct OmarchyRemovalSheet: View {
       busy = false
       password = ""
       message = PlainLanguage.removalHelperSetupMessage(for: error)
+      return
+    }
+    guard
+      RemovalSheetStartGate.canSendRemovalRPC(canInstall: InstallerHelperSetup.canInstall)
+    else {
+      busy = false
+      password = ""
+      needsAccountFirst = false
+      reenablingHelper = false
+      message = PlainLanguage.removalServiceMismatch
       return
     }
     busy = false

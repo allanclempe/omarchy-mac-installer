@@ -526,8 +526,52 @@
         .busy
       )
 
+      // Optional startup recovery lookup MUST skip waking any stopped
+      // incompatible helper even for package-managed builds (`canInstall == false`),
+      // and must skip active/unknown helper states.
+      XCTAssertTrue(
+        StartupHelperWorkProbe.shouldSkipOptionalRecoveryLookup(
+          observation: .init(work: .idle, helperLoadedButStopped: true),
+          installedMatchesCurrentApp: { false }
+        )
+      )
+      XCTAssertFalse(
+        StartupHelperWorkProbe.shouldSkipOptionalRecoveryLookup(
+          observation: .init(work: .idle, helperLoadedButStopped: true),
+          installedMatchesCurrentApp: { true }
+        )
+      )
+      XCTAssertTrue(
+        StartupHelperWorkProbe.shouldSkipOptionalRecoveryLookup(
+          observation: .init(work: .unknown, helperLoadedButStopped: false),
+          installedMatchesCurrentApp: { true }
+        )
+      )
+
+      // Removal RPC guard refuses sending removal() on self-installing builds
+      // if installed helper identity still mismatches after ensureCurrent (e.g.
+      // two same-team builds with equal CFBundleVersion).
+      XCTAssertFalse(
+        RemovalSheetStartGate.canSendRemovalRPC(
+          canInstall: true,
+          installedMatchesCurrentApp: { false }
+        )
+      )
+      XCTAssertTrue(
+        RemovalSheetStartGate.canSendRemovalRPC(
+          canInstall: true,
+          installedMatchesCurrentApp: { true }
+        )
+      )
+      XCTAssertTrue(
+        RemovalSheetStartGate.canSendRemovalRPC(
+          canInstall: false,
+          installedMatchesCurrentApp: { false }
+        )
+      )
+
       // File-level verification of installedHelperMatchesCurrentApp: compares
-      // helper binary SHA-256 AND LaunchDaemon clientRequirement (ad-hoc CDHash).
+      // helper binary SHA-256 AND requires a nonempty LaunchDaemon clientRequirement.
       let tempRoot = FileManager.default.temporaryDirectory
         .appendingPathComponent("helper-match-\(UUID().uuidString)", isDirectory: true)
       try FileManager.default.createDirectory(at: tempRoot, withIntermediateDirectories: true)
@@ -559,29 +603,41 @@
         try data.write(to: daemonPlist)
       }
 
-      // Identical binary + no client requirement -> matches.
+      // Missing or empty client requirement MUST return false (helper exits
+      // before opening its XPC listener without a nonempty requirement).
       try writePlist(clientRequirement: nil)
-      XCTAssertTrue(
-        StartupHelperWorkProbe.installedHelperMatchesCurrentApp(
-          bundleURL: appBundle,
-          label: label,
-          launchDaemonPath: daemonPlist.path
-        )
-      )
-
-      // Different binary bytes (even with equal CFBundleVersion) -> mismatch!
-      try Data("helper-v1-sig-B".utf8).write(to: installedBinary)
       XCTAssertFalse(
         StartupHelperWorkProbe.installedHelperMatchesCurrentApp(
           bundleURL: appBundle,
           label: label,
-          launchDaemonPath: daemonPlist.path
+          launchDaemonPath: daemonPlist.path,
+          satisfiesClientRequirement: { _, _ in true }
+        )
+      )
+      try writePlist(clientRequirement: "")
+      XCTAssertFalse(
+        StartupHelperWorkProbe.installedHelperMatchesCurrentApp(
+          bundleURL: appBundle,
+          label: label,
+          launchDaemonPath: daemonPlist.path,
+          satisfiesClientRequirement: { _, _ in true }
         )
       )
 
-      // Identical binary + ad-hoc pinned client requirement satisfied vs rejected.
-      try Data("helper-v1-sig-A".utf8).write(to: installedBinary)
+      // Different binary bytes (even with equal CFBundleVersion & valid req) -> mismatch!
+      try Data("helper-v1-sig-B".utf8).write(to: installedBinary)
       try writePlist(clientRequirement: "identifier \"app\" and cdhash H\"deadbeef\"")
+      XCTAssertFalse(
+        StartupHelperWorkProbe.installedHelperMatchesCurrentApp(
+          bundleURL: appBundle,
+          label: label,
+          launchDaemonPath: daemonPlist.path,
+          satisfiesClientRequirement: { _, _ in true }
+        )
+      )
+
+      // Identical binary + nonempty client requirement satisfied vs rejected.
+      try Data("helper-v1-sig-A".utf8).write(to: installedBinary)
       XCTAssertTrue(
         StartupHelperWorkProbe.installedHelperMatchesCurrentApp(
           bundleURL: appBundle,

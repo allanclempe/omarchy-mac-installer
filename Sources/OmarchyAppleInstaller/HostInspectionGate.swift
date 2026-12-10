@@ -113,14 +113,34 @@
       guard SHA256.hash(data: installedData) == SHA256.hash(data: bundledData) else {
         return false
       }
-      if let env = plist["EnvironmentVariables"] as? [String: String],
+      // The helper exits before opening its XPC listener without a nonempty
+      // client signing requirement (main.swift), so a missing or empty value
+      // is never a valid match.
+      guard let env = plist["EnvironmentVariables"] as? [String: String],
         let requirement = env[InstallerProductIdentity.clientRequirementEnvironmentVariable],
         !requirement.isEmpty
-      {
-        let check = satisfiesClientRequirement ?? Self.codeSatisfiesRequirement
-        return check(bundleURL, requirement)
+      else {
+        return false
       }
-      return true
+      let check = satisfiesClientRequirement ?? Self.codeSatisfiesRequirement
+      return check(bundleURL, requirement)
+    }
+
+    /// Returns true when the optional startup Recovery-account lookup must not
+    /// wake or query the helper (either work is active/unverifiable, or a
+    /// stopped helper does not match the current app — including `canInstall == false`
+    /// package-managed builds whose older helper may predate `removalFinalization`).
+    public static func shouldSkipOptionalRecoveryLookup(
+      observation: DetailedObservation,
+      installedMatchesCurrentApp: () -> Bool = { installedHelperMatchesCurrentApp() }
+    ) -> Bool {
+      guard observation.work == .idle else {
+        return true
+      }
+      if observation.helperLoadedButStopped && !installedMatchesCurrentApp() {
+        return true
+      }
+      return false
     }
 
     /// Passive status override before calling XPC `probeDisplay()` from startup
@@ -284,6 +304,19 @@
         return .stoppedOutdatedHelperNeedsCredentials
       }
       return .proceedToProbe
+    }
+
+    /// Verifies that a self-installing build (`canInstall == true`) never sends
+    /// `removal()` to a helper whose installed binary/requirement still does not
+    /// match the bundled helper (for example two same-team builds that share a
+    /// `CFBundleVersion` where `ensureCurrent` returned `.alreadyCurrent`).
+    public static func canSendRemovalRPC(
+      canInstall: Bool,
+      installedMatchesCurrentApp: () -> Bool = {
+        StartupHelperWorkProbe.installedHelperMatchesCurrentApp()
+      }
+    ) -> Bool {
+      !canInstall || installedMatchesCurrentApp()
     }
   }
 
