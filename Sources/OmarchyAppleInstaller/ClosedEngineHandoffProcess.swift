@@ -262,20 +262,13 @@
       )
       var hasher = SHA256()
       var size: UInt64 = 0
-      while true {
-        let hasMore: Bool = try autoreleasepool {
-          guard let chunk = try sourceHandle.read(upToCount: 1_048_576), !chunk.isEmpty else {
-            return false
-          }
-          size += UInt64(chunk.count)
-          guard size <= RestoreImageHelper.maximumBytes else {
-            throw ClosedEngineHandoffError.artifactSizeMismatch("restore-image")
-          }
-          try destinationHandle.write(contentsOf: chunk)
-          hasher.update(data: chunk)
-          return true
+      try streamChunksAutoreleased(from: sourceHandle) { chunk in
+        size += UInt64(chunk.count)
+        guard size <= RestoreImageHelper.maximumBytes else {
+          throw ClosedEngineHandoffError.artifactSizeMismatch("restore-image")
         }
-        if !hasMore { break }
+        try destinationHandle.write(contentsOf: chunk)
+        hasher.update(data: chunk)
       }
       try destinationHandle.synchronize()
       guard size == UInt64(status.st_size) else {
@@ -359,16 +352,9 @@
         defer { try? snapshot.close() }
         var hasher = SHA256()
         var size: UInt64 = 0
-        while true {
-          let hasMore: Bool = try autoreleasepool {
-            guard let chunk = try snapshot.read(upToCount: 4 * 1_048_576), !chunk.isEmpty else {
-              return false
-            }
-            size += UInt64(chunk.count)
-            hasher.update(data: chunk)
-            return true
-          }
-          if !hasMore { break }
+        try streamChunksAutoreleased(from: snapshot, chunkBytes: 4 * 1_048_576) { chunk in
+          size += UInt64(chunk.count)
+          hasher.update(data: chunk)
         }
         guard size == staged.artifact.expectedSizeBytes else {
           throw ClosedEngineHandoffError.artifactSizeMismatch(role)
@@ -404,25 +390,16 @@
       )
       var hasher = SHA256()
       var size: UInt64 = 0
-      while true {
-        let hasMore: Bool = try autoreleasepool {
-          guard let chunk = try sourceHandle.read(upToCount: 1_048_576),
-            !chunk.isEmpty
-          else {
-            return false
-          }
-          try destinationHandle.write(contentsOf: chunk)
-          hasher.update(data: chunk)
-          let (updatedSize, overflow) = size.addingReportingOverflow(
-            UInt64(chunk.count)
-          )
-          guard !overflow else {
-            throw ClosedEngineHandoffError.artifactSizeMismatch(role)
-          }
-          size = updatedSize
-          return true
+      try streamChunksAutoreleased(from: sourceHandle) { chunk in
+        try destinationHandle.write(contentsOf: chunk)
+        hasher.update(data: chunk)
+        let (updatedSize, overflow) = size.addingReportingOverflow(
+          UInt64(chunk.count)
+        )
+        guard !overflow else {
+          throw ClosedEngineHandoffError.artifactSizeMismatch(role)
         }
-        if !hasMore { break }
+        size = updatedSize
       }
       try destinationHandle.synchronize()
       try destinationHandle.close()

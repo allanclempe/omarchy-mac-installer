@@ -605,24 +605,15 @@ public struct VerifiedArtifactStager: Sendable {
       for part in parts {
         let reader = try FileHandle(forReadingFrom: part)
         defer { try? reader.close() }
-        while true {
-          let hasMore: Bool = try autoreleasepool {
-            guard let chunk = try reader.read(upToCount: Self.chunkBytes),
-              !chunk.isEmpty
-            else {
-              return false
-            }
-            try Task.checkCancellation()
-            try writer.write(contentsOf: chunk)
-            hasher.update(data: chunk)
-            let total = size.addingReportingOverflow(UInt64(chunk.count))
-            guard !total.overflow else {
-              throw ArtifactStageError.invalidExpectedSize
-            }
-            size = total.partialValue
-            return true
+        try streamChunksAutoreleased(from: reader, chunkBytes: Self.chunkBytes) { chunk in
+          try Task.checkCancellation()
+          try writer.write(contentsOf: chunk)
+          hasher.update(data: chunk)
+          let total = size.addingReportingOverflow(UInt64(chunk.count))
+          guard !total.overflow else {
+            throw ArtifactStageError.invalidExpectedSize
           }
-          if !hasMore { break }
+          size = total.partialValue
         }
       }
       try writer.close()
@@ -796,23 +787,14 @@ public struct VerifiedArtifactStager: Sendable {
     var hasher = SHA256()
     var size: UInt64 = 0
 
-    while true {
-      let hasMore: Bool = try autoreleasepool {
-        guard let chunk = try handle.read(upToCount: Self.chunkBytes),
-          !chunk.isEmpty
-        else {
-          return false
-        }
-        try Task.checkCancellation()
-        let addition = UInt64(chunk.count)
-        guard !size.addingReportingOverflow(addition).overflow else {
-          throw ArtifactStageError.invalidExpectedSize
-        }
-        size += addition
-        hasher.update(data: chunk)
-        return true
+    try streamChunksAutoreleased(from: handle, chunkBytes: Self.chunkBytes) { chunk in
+      try Task.checkCancellation()
+      let addition = UInt64(chunk.count)
+      guard !size.addingReportingOverflow(addition).overflow else {
+        throw ArtifactStageError.invalidExpectedSize
       }
-      if !hasMore { break }
+      size += addition
+      hasher.update(data: chunk)
     }
 
     let digest = SHA256Digest.prefixedHex(hasher.finalize())

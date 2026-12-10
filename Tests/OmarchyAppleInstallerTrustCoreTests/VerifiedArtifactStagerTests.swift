@@ -104,36 +104,6 @@ final class VerifiedArtifactStagerTests: XCTestCase {
     #endif
   }
 
-  #if os(macOS)
-    private func openFileDescriptors(under directory: URL) throws -> [String] {
-      let canonicalDirectory: String
-      if let resolved = realpath(directory.path, nil) {
-        defer { free(resolved) }
-        canonicalDirectory = String(cString: resolved)
-      } else {
-        canonicalDirectory = directory.standardizedFileURL.resolvingSymlinksInPath().path
-      }
-      let prefix =
-        canonicalDirectory.hasSuffix("/") ? canonicalDirectory : canonicalDirectory + "/"
-      let entries = try FileManager.default.contentsOfDirectory(atPath: "/dev/fd")
-      var matches: [String] = []
-      var buffer = [CChar](repeating: 0, count: Int(MAXPATHLEN))
-      for entry in entries {
-        guard let descriptor = Int32(entry) else { continue }
-        let resolvedPath: String? = buffer.withUnsafeMutableBufferPointer { pointer in
-          guard let base = pointer.baseAddress else { return nil }
-          base[0] = 0
-          guard fcntl(descriptor, F_GETPATH, base) == 0 else { return nil }
-          return String(cString: base)
-        }
-        if let resolvedPath, resolvedPath == canonicalDirectory || resolvedPath.hasPrefix(prefix) {
-          matches.append(resolvedPath)
-        }
-      }
-      return matches
-    }
-  #endif
-
   func testBundledEngineIsVerifiedWithoutDownloadAndRemainsInBundle() async throws {
     let data = Data("bundled engine".utf8)
     let artifact = try descriptor(data: data)
