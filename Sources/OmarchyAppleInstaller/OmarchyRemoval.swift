@@ -341,6 +341,9 @@
             for: Self.trappedGeometry(in: snapshot, macOS: macOS, ceiling: trappedCeiling)
           )
         }
+        guard !disks.hasActiveResizeProcess() else {
+          throw RemovalFailure(message: RemovalText.activeResizeRunning)
+        }
         let evidence: RemovalEvidence
         do { evidence = try disks.evidence(for: found, disk: snapshot.disk) } catch {
           let detail = (error as? RemovalFailure)?.message ?? "macOS couldn't read them"
@@ -705,6 +708,9 @@
       if let installation = plan.installation {
         // The ticket may be minutes old: the files that proved this is one
         // installation, and the startup choice, must still be exactly as approved.
+        guard !disks.hasActiveResizeProcess() else {
+          throw RemovalFailure(message: RemovalText.activeResizeRunning)
+        }
         guard let live = installation.live(in: first),
           try disks.evidence(for: live, disk: first.disk) == plan.evidence
         else {
@@ -765,6 +771,9 @@
       let macOS = try plan.live(plan.macOS, in: initialSnapshot)
       guard let expectedCeiling = plan.trappedSpace?.initialCeiling else {
         throw RemovalFailure(message: "macOS storage state is inconsistent. Removal stopped.")
+      }
+      guard !disks.hasActiveResizeProcess() else {
+        throw RemovalFailure(message: RemovalText.activeResizeRunning)
       }
       try record("reclaiming-trapped-space-step1")
       do {
@@ -903,6 +912,13 @@
       let current = try disks.snapshot()
       try plan.validate(current, removed: removed)
       let macOS = try plan.live(plan.macOS, in: current)
+      guard !disks.hasActiveResizeProcess() else {
+        throw RemovalFailure(
+          message: plan.members.isEmpty
+            ? RemovalText.activeResizeRunning
+            : RemovalText.activeResizeRunningStopped
+        )
+      }
       let limit = try disks.growLimit(macOS, disk: current.disk)
       guard limit.addingReportingOverflow(1_048_576).partialValue >= plan.targetMacOSBytes else {
         throw RemovalFailure(
@@ -931,6 +947,9 @@
           )
         }
       } else {
+        guard !disks.hasActiveResizeProcess() else {
+          throw RemovalFailure(message: RemovalText.activeResizeRunningStopped)
+        }
         do {
           try disks.growContainer(
             macOS,
@@ -957,6 +976,7 @@
     private func refusedDelete(_ plan: OmarchyRemovalPlan, _ error: Error) -> Error {
       guard !disks.hasActiveResizeProcess(),
         let installation = plan.installation, let now = try? disks.snapshot(),
+        !disks.hasActiveResizeProcess(),
         (try? plan.validate(now, removed: [])) != nil, let live = installation.live(in: now),
         (try? disks.evidence(for: live, disk: now.disk)) == plan.evidence
       else { return error }

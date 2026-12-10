@@ -303,6 +303,7 @@
     var snapshotCalls = 0
     var evidenceReads = 0
     var limitOverride: UInt64?
+    var afterSnapshot: ((FakeRemovalDisk, Int) -> Void)?
     var afterReviewEvidence: ((FakeRemovalDisk) -> Void)?
     var afterPlanning: ((FakeRemovalDisk) -> Void)?
     var safetyProbe: any RemovalHostSafetyProbing = StubRemovalHostSafetyProbe()
@@ -321,6 +322,7 @@
     var flipActiveResizeAfterFirstStartupWrite = false
     var flipActiveResizeAfterSecondStartupWrite = false
     var startupReads = 0
+    var growLimitCalls = 0
     let failAt: Int?
     let skipGrowth: Bool
 
@@ -355,7 +357,9 @@
     }
     func snapshot() throws -> RemovalSnapshot {
       snapshotCalls += 1
-      return state
+      let current = state
+      afterSnapshot?(self, snapshotCalls)
+      return current
     }
     func evidence(for installation: RemovalInstallation, disk: String) throws -> RemovalEvidence {
       evidenceReads += 1
@@ -385,6 +389,7 @@
       }
     }
     func growLimit(_ macOS: RemovalPartition, disk: String) throws -> UInt64 {
+      growLimitCalls += 1
       if let limitOverride { return limitOverride }
       let next = state.partitions.filter { $0.offset > macOS.offset }.map(\.offset).min()!
       return next - macOS.offset

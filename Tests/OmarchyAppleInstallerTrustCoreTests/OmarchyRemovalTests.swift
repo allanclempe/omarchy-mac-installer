@@ -2655,6 +2655,81 @@
         XCTAssertTrue(FileManager.default.fileExists(atPath: recordURL.path))
       }
 
+      // Active resize becoming visible as the review snapshot returns refuses
+      // immediately BEFORE evidence collection (`diskutil info`/read-only mount).
+      do {
+        let root = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let disk = FakeRemovalDisk(F.converged(), install: F.convergedInstall)
+        disk.afterSnapshot = { disk, count in
+          if count == 1 { disk.safetyProbe = StubRemovalHostSafetyProbe(activeResize: true) }
+        }
+        let service = server(root: root, disk: disk)
+        do {
+          _ = try await service.removal(ticketID: nil, confirmation: "", authorization: nil)
+          XCTFail("Expected activeResizeRunning refusal before review evidence read")
+        } catch let failure as RemovalFailure {
+          XCTAssertEqual(failure.message, RemovalText.activeResizeRunning)
+        }
+        XCTAssertEqual(disk.evidenceReads, 0)
+        XCTAssertEqual(disk.startupReads, 0)
+      }
+
+      // Active resize becoming visible as the execution initial snapshot returns
+      // refuses immediately BEFORE execution evidence revalidation.
+      do {
+        let root = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let disk = FakeRemovalDisk(F.converged(), install: F.convergedInstall)
+        let service = server(root: root, disk: disk)
+        let review = try await service.removal(ticketID: nil, confirmation: "", authorization: nil)
+        let ticket = try XCTUnwrap(review.ticket)
+        let evidenceAfterReview = disk.evidenceReads
+        let snapshotsAfterReview = disk.snapshotCalls
+        disk.afterSnapshot = { disk, count in
+          if count == snapshotsAfterReview + 1 {
+            disk.safetyProbe = StubRemovalHostSafetyProbe(activeResize: true)
+          }
+        }
+        let reply = try await service.removal(
+          ticketID: ticket.id, confirmation: ticket.confirmation, authorization: authorization()
+        )
+        XCTAssertFalse(reply.completed)
+        XCTAssertFalse(reply.requiresReview)
+        XCTAssertEqual(disk.evidenceReads, evidenceAfterReview)
+        XCTAssertTrue(disk.operations.isEmpty)
+        let recordURL = root.appendingPathComponent("removal-\(ticket.id.uuidString).json")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: recordURL.path))
+      }
+
+      // Active resize becoming visible as the pre-grow snapshot returns stops
+      // immediately BEFORE `growLimit` (`diskutil apfs resizeContainer ... limits`).
+      do {
+        let root = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let disk = FakeRemovalDisk(F.freeSpaceOnly(), install: nil)
+        let service = server(root: root, disk: disk)
+        let review = try await service.removal(ticketID: nil, confirmation: "", authorization: nil)
+        let ticket = try XCTUnwrap(review.ticket)
+        let growLimitsAfterReview = disk.growLimitCalls
+        let snapshotsAfterReview = disk.snapshotCalls
+        // Free-space execute takes snapshot #2 (`first`) and snapshot #3 (`current` before growLimit).
+        disk.afterSnapshot = { disk, count in
+          if count == snapshotsAfterReview + 2 {
+            disk.safetyProbe = StubRemovalHostSafetyProbe(activeResize: true)
+          }
+        }
+        let reply = try await service.removal(
+          ticketID: ticket.id, confirmation: ticket.confirmation, authorization: authorization()
+        )
+        XCTAssertFalse(reply.completed)
+        XCTAssertFalse(reply.requiresReview)
+        XCTAssertEqual(disk.growLimitCalls, growLimitsAfterReview)
+        XCTAssertTrue(disk.operations.isEmpty)
+        let recordURL = root.appendingPathComponent("removal-\(ticket.id.uuidString).json")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: recordURL.path))
+      }
+
       // Active resize starting during review-time evidence collection refuses
       // immediately BEFORE calling `disks.startup(snapshot)` (`diskutil info`)
       // and never issues a ticket.
