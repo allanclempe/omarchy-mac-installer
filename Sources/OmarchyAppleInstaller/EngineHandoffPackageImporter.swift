@@ -318,19 +318,20 @@
       )
       var hasher = SHA256()
       var size: UInt64 = 0
-      while let chunk = try readArtifactChunk(role, sourceHandle, 1_048_576),
-        !chunk.isEmpty
-      {
-        let (updatedSize, overflow) = size.addingReportingOverflow(
-          UInt64(chunk.count)
-        )
-        guard !overflow, updatedSize <= artifact.sizeBytes else {
-          throw EngineHandoffImportError.sizeMismatch(role)
+      try streamChunksAutoreleased(
+        readNext: { try readArtifactChunk(role, sourceHandle, 1_048_576) },
+        body: { chunk in
+          let (updatedSize, overflow) = size.addingReportingOverflow(
+            UInt64(chunk.count)
+          )
+          guard !overflow, updatedSize <= artifact.sizeBytes else {
+            throw EngineHandoffImportError.sizeMismatch(role)
+          }
+          try targetHandle.write(contentsOf: chunk)
+          hasher.update(data: chunk)
+          size = updatedSize
         }
-        try targetHandle.write(contentsOf: chunk)
-        hasher.update(data: chunk)
-        size = updatedSize
-      }
+      )
       try targetHandle.synchronize()
       try targetHandle.close()
       targetOpen = false

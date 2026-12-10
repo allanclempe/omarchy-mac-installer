@@ -605,9 +605,7 @@ public struct VerifiedArtifactStager: Sendable {
       for part in parts {
         let reader = try FileHandle(forReadingFrom: part)
         defer { try? reader.close() }
-        while let chunk = try reader.read(upToCount: Self.chunkBytes),
-          !chunk.isEmpty
-        {
+        try streamChunksAutoreleased(from: reader, chunkBytes: Self.chunkBytes) { chunk in
           try Task.checkCancellation()
           try writer.write(contentsOf: chunk)
           hasher.update(data: chunk)
@@ -789,9 +787,7 @@ public struct VerifiedArtifactStager: Sendable {
     var hasher = SHA256()
     var size: UInt64 = 0
 
-    while let chunk = try handle.read(upToCount: Self.chunkBytes),
-      !chunk.isEmpty
-    {
+    try streamChunksAutoreleased(from: handle, chunkBytes: Self.chunkBytes) { chunk in
       try Task.checkCancellation()
       let addition = UInt64(chunk.count)
       guard !size.addingReportingOverflow(addition).overflow else {

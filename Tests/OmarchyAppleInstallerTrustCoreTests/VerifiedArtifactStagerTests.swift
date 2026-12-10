@@ -74,6 +74,40 @@ final class VerifiedArtifactStagerTests: XCTestCase {
     )
   }
 
+  func testNonAlignedMultiChunkAssemblyMatchesBytesAndClosesFileDescriptors() async throws {
+    let payloadSize = 3 * 1_048_576 + 137
+    var data = Data(count: payloadSize)
+    data.withUnsafeMutableBytes { buffer in
+      guard let base = buffer.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
+      for index in 0..<payloadSize {
+        let mixed = (index &* 31) ^ (index >> 8) ^ (index >> 16) ^ ((index >> 20) &* 43)
+        base[index] = UInt8(truncatingIfNeeded: mixed)
+      }
+    }
+    #if os(macOS)
+      let beforeFDs = try openRegularFileDescriptors()
+    #endif
+    let fixture = try partsFixture(data: data, count: 3)
+    let directory = temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: directory) }
+
+    let result = try await VerifiedArtifactStager(
+      downloader: RoutedFixtureDownloader(responses: fixture.responses)
+    ).stage(fixture.artifact, in: directory)
+
+    let staged = try Data(contentsOf: result.fileURL)
+    XCTAssertEqual(staged.count, payloadSize)
+    XCTAssertEqual(staged, data)
+    XCTAssertEqual(digest(staged), fixture.artifact.expectedDigest)
+    #if os(macOS)
+      XCTAssertEqual(
+        try openRegularFileDescriptors().subtracting(beforeFDs),
+        [],
+        "Stager left open regular-file descriptors"
+      )
+    #endif
+  }
+
   func testBundledEngineIsVerifiedWithoutDownloadAndRemainsInBundle() async throws {
     let data = Data("bundled engine".utf8)
     let artifact = try descriptor(data: data)

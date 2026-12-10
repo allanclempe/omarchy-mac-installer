@@ -590,9 +590,7 @@
         )
         var hasher = SHA256()
         var bytesRead: UInt64 = 0
-        while let chunk = try handle.read(upToCount: 1_048_576),
-          !chunk.isEmpty
-        {
+        try streamChunksAutoreleased(from: handle) { chunk in
           hasher.update(data: chunk)
           bytesRead += UInt64(chunk.count)
         }

@@ -80,6 +80,52 @@
         ])
     }
 
+    func testNonAlignedMultiChunkPayloadCopiesByteIdenticallyWithoutLeakingFileDescriptors()
+      async throws
+    {
+      // Exceed two 4 MiB clone-verification chunks so the loop reads at least three
+      // chunks, with a non-repeating per-MiB-mixed byte pattern so chunk replay fails.
+      let payloadSize = 9 * 1_048_576 + 137
+      var payload = Data(count: payloadSize)
+      payload.withUnsafeMutableBytes { buffer in
+        guard let base = buffer.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
+        for index in 0..<payloadSize {
+          let mixed = (index &* 17) ^ (index >> 7) ^ (index >> 15) ^ ((index >> 20) &* 53)
+          base[index] = UInt8(truncatingIfNeeded: mixed)
+        }
+      }
+      let beforeFDs = try openRegularFileDescriptors()
+      let fixture = try makeFixture(payloadData: payload)
+      defer { try? FileManager.default.removeItem(at: fixture.root) }
+      let submitter = RecordingHandoffSubmitter(transcript: fixture.executionTranscript)
+      let process = ClosedEngineHandoffProcess(
+        assets: fixture.assets,
+        handoffDirectory: fixture.handoffDirectory,
+        submitter: submitter,
+        authorization: try machineOwnerAuthorization(),
+        restoreImage: fixture.restoreImage,
+        recoveryTemplate: nil
+      )
+
+      let result = try await ClosedEngineProcessAdapter().execute(
+        fixture.request,
+        approval: fixture.approval,
+        authorization: GrantedEngineAuthorization(),
+        process: process
+      )
+
+      XCTAssertEqual(result.completion, .awaitingRecovery)
+      let recordedSnapshot = await submitter.snapshot
+      let snapshot = try XCTUnwrap(recordedSnapshot)
+      XCTAssertEqual(snapshot.payload.count, payloadSize)
+      XCTAssertEqual(snapshot.payload, payload)
+      XCTAssertEqual(
+        try openRegularFileDescriptors().subtracting(beforeFDs),
+        [],
+        "Handoff left open regular-file descriptors"
+      )
+    }
+
     func testRecoveryTemplateOnlyTravelsWithLegacyImage() async throws {
       for imageNativeRecovery in [false, true] {
         let fixture = try makeFixture(imageNativeRecovery: imageNativeRecovery)
@@ -402,12 +448,19 @@
       repair: Bool = false,
       replace: Bool = false,
       strayRepairManifestAsset: Bool = false,
-      imageNativeRecovery: Bool = false
+      imageNativeRecovery: Bool = false,
+      payloadData: Data = Data("payload".utf8)
     ) throws -> HandoffFixture {
       let root = FileManager.default.temporaryDirectory.appendingPathComponent(
         "omarchy-handoff-tests-\(UUID().uuidString.lowercased())",
         isDirectory: true
       )
+      var fixtureReady = false
+      defer {
+        if !fixtureReady {
+          try? FileManager.default.removeItem(at: root)
+        }
+      }
       try FileManager.default.createDirectory(
         at: root,
         withIntermediateDirectories: false,
@@ -430,7 +483,7 @@
           #"{"os_list":[{"omarchy_target":"apple-silicon-full-os","recovery_gui":"omarchy-native-v1"}]}"#
             .utf8)
         : Data(#"{"os_list":[{"omarchy_target":"apple-silicon-full-os"}]}"#.utf8)
-      let payload = Data("payload".utf8)
+      let payload = payloadData
       let restoreImageBytes = Data("signed decoder".utf8)
       let restoreImage = root.appendingPathComponent("Helpers/\(RestoreImageHelper.fileName)")
       try FileManager.default.createDirectory(
@@ -565,6 +618,7 @@
           )
           : nil
       )
+      fixtureReady = true
       return HandoffFixture(
         root: root,
         handoffDirectory: handoffDirectory,
