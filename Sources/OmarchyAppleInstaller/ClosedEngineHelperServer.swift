@@ -455,7 +455,7 @@
         throw ClosedEngineHelperError.bootSessionUnavailable
       }
       do {
-        try InstallBootSessionMarker.rotateAndWrite(uuid: bootSessionUUID, in: workingDirectory)
+        try InstallBootSessionMarker.write(uuid: bootSessionUUID, in: workingDirectory)
       } catch {
         throw ClosedEngineHelperError.bootSessionUnavailable
       }

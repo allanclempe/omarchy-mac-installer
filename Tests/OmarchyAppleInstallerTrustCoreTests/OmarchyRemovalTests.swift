@@ -1842,11 +1842,17 @@
       let boot2 = "22222222-2222-4222-8222-222222222222"
       let boot3 = "33333333-3333-4333-8333-333333333333"
       let geometry = TrappedSpaceGeometry(
+        disk: "disk0",
+        partitionIdentifier: "disk0s2",
+        partitionOffset: 524_312_576,
         storeUUID: "00000000-0000-0000-0000-000000000002",
         partitionBytes: 994_662_584_320,
         containerCeilingBytes: 842_663_104_512
       )
       let differentGeometry = TrappedSpaceGeometry(
+        disk: "disk0",
+        partitionIdentifier: "disk0s2",
+        partitionOffset: 524_312_576,
         storeUUID: "00000000-0000-0000-0000-000000000002",
         partitionBytes: 994_662_584_320,
         containerCeilingBytes: 700_000_000_000
@@ -1952,66 +1958,194 @@
       )
       XCTAssertThrowsError(try boot3Probe.requireRebootBeforeTrappedSpaceRecovery(for: geometry))
 
-      // 5. Prior-boot journals alone (even an unfinished resize journal that
-      //    reached apfs_preparation_started) NEVER bypass the exact observation
-      //    reboot gate, because pre-resize logs cannot prove when the current
-      //    geometry arose. Same-boot journals still veto even with a prior-boot
-      //    observation!
+      // 5. Pre-boot predicted-geometry journal proof authorizes recovery on the
+      //    FIRST post-reboot attempt (single reboot!) when an owner-trusted
+      //    pre-boot execution journal matches (disk, source, offset, P, P-C)
+      //    with apfs_preparation_started and no checkpoints/completion.
+      //    Same-boot vetoes, mismatched geometry, missing apfs_preparation_started,
+      //    completed apfs-target-prepared, wrong owner, or writable permissions
+      //    all refuse or fall back to trapped-space-observation.json.
       try InstallBootSessionMarker.write(uuid: boot1, in: root)
       let journalsDir = root.appendingPathComponent("execution-journals", isDirectory: true)
-      try FileManager.default.createDirectory(at: journalsDir, withIntermediateDirectories: true)
+      try FileManager.default.createDirectory(
+        at: journalsDir,
+        withIntermediateDirectories: true,
+        attributes: [.posixPermissions: 0o700]
+      )
       let journalFile = journalsDir.appendingPathComponent(
         String(repeating: "a", count: 64) + ".jsonl"
       )
-      let resizePlanLine =
-        #"{"schema_version":1,"sequence":3,"type":"plan","payload":{"candidate_kind":"resize","length_bytes":\#(geometry.trappedBytes)}}"#
-        + "\n"
-      let apfsStartedLine =
-        #"{"schema_version":1,"sequence":4,"type":"event","payload":{"plan_digest":"aaa","name":"apfs_preparation_started"}}"#
-        + "\n"
+      let matchingTranscript = makeResizeJournalTranscript(
+        disk: geometry.disk,
+        sourceIdentifier: geometry.partitionIdentifier,
+        partitionOffset: geometry.partitionOffset,
+        partitionBytes: geometry.partitionBytes,
+        requestedShrinkBytes: geometry.trappedBytes,
+        includeAPFSStarted: true
+      )
       let modified = Date(timeIntervalSince1970: 1_800_000_500)
-      try Data((resizePlanLine + apfsStartedLine).utf8).write(to: journalFile)
+      try matchingTranscript.write(to: journalFile)
       try FileManager.default.setAttributes(
-        [.modificationDate: modified], ofItemAtPath: journalFile.path
+        [.modificationDate: modified, .posixPermissions: 0o600],
+        ofItemAtPath: journalFile.path
       )
 
-      let afterRebootWithJournal = SystemRemovalHostSafetyProbe(
+      let singleRebootProbe = SystemRemovalHostSafetyProbe(
         workingDirectory: root,
         activeResizeDetector: ActiveAPFSResizeDetector(runPS: { idlePS }),
+        expectedJournalOwner: getuid(),
         readBootSessionUUID: { boot2 },
         readBootTime: { Date(timeIntervalSince1970: 1_800_001_000) }
       )
-      // Without a prior-boot observation, even a matching unfinished prior-boot
-      // journal MUST record (boot2, geometry) and require a restart!
+      // Single reboot succeeds immediately and writes no observation fallback.
+      XCTAssertNoThrow(try singleRebootProbe.requireRebootBeforeTrappedSpaceRecovery(for: geometry))
+      XCTAssertEqual(InstallBootSessionMarker.readTrappedObservation(in: root), .absent)
+
+      // Within 4 KiB APFS block tolerance also authorizes; > 4 KiB off falls back.
+      let within4KiB = TrappedSpaceGeometry(
+        disk: geometry.disk,
+        partitionIdentifier: geometry.partitionIdentifier,
+        partitionOffset: geometry.partitionOffset,
+        storeUUID: geometry.storeUUID,
+        partitionBytes: geometry.partitionBytes,
+        containerCeilingBytes: geometry.containerCeilingBytes + 4_096
+      )
+      XCTAssertNoThrow(
+        try singleRebootProbe.requireRebootBeforeTrappedSpaceRecovery(for: within4KiB)
+      )
+
+      let offBy8KiB = TrappedSpaceGeometry(
+        disk: geometry.disk,
+        partitionIdentifier: geometry.partitionIdentifier,
+        partitionOffset: geometry.partitionOffset,
+        storeUUID: geometry.storeUUID,
+        partitionBytes: geometry.partitionBytes,
+        containerCeilingBytes: geometry.containerCeilingBytes + 8_192
+      )
       XCTAssertThrowsError(
-        try afterRebootWithJournal.requireRebootBeforeTrappedSpaceRecovery(for: geometry)
+        try singleRebootProbe.requireRebootBeforeTrappedSpaceRecovery(for: offBy8KiB)
       ) { error in
         XCTAssertEqual(
           (error as? RemovalFailure)?.message,
           RemovalText.restartRequiredBeforeTrappedSpaceRecovery
         )
       }
-      // Once rebooted to boot3 (with boot2 observation on disk and boot3 > modified),
-      // recovery is authorized.
-      XCTAssertNoThrow(try boot3Probe.requireRebootBeforeTrappedSpaceRecovery(for: geometry))
+      try InstallBootSessionMarker.clearTrappedObservation(in: root)
 
-      // Boundary (mtime == bootTime) vetoes even WITH a prior-boot observation!
+      // Same-boot marker STILL vetoes even with a matching pre-boot journal.
+      let sameBootWithMatchingJournal = SystemRemovalHostSafetyProbe(
+        workingDirectory: root,
+        activeResizeDetector: ActiveAPFSResizeDetector(runPS: { idlePS }),
+        expectedJournalOwner: getuid(),
+        readBootSessionUUID: { boot1 },
+        readBootTime: { Date(timeIntervalSince1970: 1_800_001_000) }
+      )
+      XCTAssertThrowsError(
+        try sameBootWithMatchingJournal.requireRebootBeforeTrappedSpaceRecovery(for: geometry)
+      ) { error in
+        XCTAssertEqual(
+          (error as? RemovalFailure)?.message,
+          RemovalText.restartRequiredBeforeTrappedSpaceRecovery
+        )
+      }
+
+      // Wrong journal owner (production uid 0 vs non-root test file) does NOT
+      // authorize via journal -> falls back to recording observation.
+      let rootOwnerOnlyProbe = SystemRemovalHostSafetyProbe(
+        workingDirectory: root,
+        activeResizeDetector: ActiveAPFSResizeDetector(runPS: { idlePS }),
+        expectedJournalOwner: getuid() == 0 ? 1 : 0,
+        readBootSessionUUID: { boot2 },
+        readBootTime: { Date(timeIntervalSince1970: 1_800_001_000) }
+      )
+      XCTAssertThrowsError(
+        try rootOwnerOnlyProbe.requireRebootBeforeTrappedSpaceRecovery(for: geometry)
+      ) { error in
+        XCTAssertEqual(
+          (error as? RemovalFailure)?.message,
+          RemovalText.restartRequiredBeforeTrappedSpaceRecovery
+        )
+      }
+      try InstallBootSessionMarker.clearTrappedObservation(in: root)
+
+      // Group-writable journal file is rejected for pre-boot authorization.
+      try FileManager.default.setAttributes(
+        [.posixPermissions: 0o660],
+        ofItemAtPath: journalFile.path
+      )
+      XCTAssertThrowsError(
+        try singleRebootProbe.requireRebootBeforeTrappedSpaceRecovery(for: geometry)
+      )
+      try InstallBootSessionMarker.clearTrappedObservation(in: root)
+      try FileManager.default.setAttributes(
+        [.posixPermissions: 0o600],
+        ofItemAtPath: journalFile.path
+      )
+
+      // Read-only 3-line plan (no apfs_preparation_started) and completed
+      // apfs-target-prepared checkpoint both refuse single-reboot proof.
+      for nonStalledTranscript in [
+        makeResizeJournalTranscript(
+          disk: geometry.disk,
+          sourceIdentifier: geometry.partitionIdentifier,
+          partitionOffset: geometry.partitionOffset,
+          partitionBytes: geometry.partitionBytes,
+          requestedShrinkBytes: geometry.trappedBytes,
+          includeAPFSStarted: false
+        ),
+        makeResizeJournalTranscript(
+          disk: geometry.disk,
+          sourceIdentifier: geometry.partitionIdentifier,
+          partitionOffset: geometry.partitionOffset,
+          partitionBytes: geometry.partitionBytes,
+          requestedShrinkBytes: geometry.trappedBytes,
+          includeAPFSStarted: true,
+          includeTargetPreparedCheckpoint: true
+        ),
+      ] {
+        try nonStalledTranscript.write(to: journalFile)
+        try FileManager.default.setAttributes(
+          [.modificationDate: modified, .posixPermissions: 0o600],
+          ofItemAtPath: journalFile.path
+        )
+        XCTAssertThrowsError(
+          try singleRebootProbe.requireRebootBeforeTrappedSpaceRecovery(for: geometry)
+        ) { error in
+          XCTAssertEqual(
+            (error as? RemovalFailure)?.message,
+            RemovalText.restartRequiredBeforeTrappedSpaceRecovery
+          )
+        }
+        try InstallBootSessionMarker.clearTrappedObservation(in: root)
+      }
+
+      // Restore matching pre-boot journal to verify Veto 2 boundaries.
+      try matchingTranscript.write(to: journalFile)
+      try FileManager.default.setAttributes(
+        [.modificationDate: modified, .posixPermissions: 0o600],
+        ofItemAtPath: journalFile.path
+      )
+
+      // Boundary (mtime == bootTime) vetoes even WITH a matching journal!
       let boundaryProbe = SystemRemovalHostSafetyProbe(
         workingDirectory: root,
         activeResizeDetector: ActiveAPFSResizeDetector(runPS: { idlePS }),
+        expectedJournalOwner: getuid(),
         readBootSessionUUID: { boot3 },
         readBootTime: { modified }
       )
       XCTAssertThrowsError(try boundaryProbe.requireRebootBeforeTrappedSpaceRecovery(for: geometry))
 
-      // Fresh same-boot .performance.jsonl vetoes even WITH a prior-boot observation!
+      // Fresh same-boot .performance.jsonl vetoes even WITH a matching journal!
       let perfFile = journalsDir.appendingPathComponent("run.performance.jsonl")
       try Data("{\"stage\":\"apfs\"}\n".utf8).write(to: perfFile)
       try FileManager.default.setAttributes(
         [.modificationDate: Date(timeIntervalSince1970: 1_800_002_000)],
         ofItemAtPath: perfFile.path
       )
-      XCTAssertThrowsError(try boot3Probe.requireRebootBeforeTrappedSpaceRecovery(for: geometry))
+      XCTAssertThrowsError(
+        try singleRebootProbe.requireRebootBeforeTrappedSpaceRecovery(for: geometry)
+      )
 
       // 5b. clearTrappedObservation propagates unlink failures (never silently
       //     drops errors before settlement becomes durable).
@@ -2295,15 +2429,18 @@
     }
 
     func testTrappedSpaceExecutorLogsExactDurablePhasesAndRejectsFaults() throws {
-      // Direct executor phase order check.
+      // Direct executor phase order check and snapshot count check (no duplicate
+      // back-to-back snapshot between execute() and reclaimTrappedSpace()).
       let happyDisk = FakeRemovalDisk(F.trappedSpace(), install: nil)
       let happyPlan = try OmarchyRemovalPlan(disks: happyDisk)
+      happyDisk.snapshotCalls = 0
       var phases = [String]()
       try OmarchyRemovalExecutor(disks: happyDisk).execute(happyPlan) { phases.append($0) }
       XCTAssertEqual(
         phases,
         ["reclaiming-trapped-space-step1", "returning-space-to-macos", "complete"]
       )
+      XCTAssertEqual(happyDisk.snapshotCalls, 3)
 
       // T1.4-21: If execution is interrupted after Step 1 succeeds, the helper
       // retains the incomplete removal-<id>.json record for operator review by
@@ -2403,6 +2540,44 @@
           mutatesBeforeFailing
         )
       }
+    }
+
+    private func makeResizeJournalTranscript(
+      disk: String,
+      sourceIdentifier: String,
+      partitionOffset: UInt64,
+      partitionBytes: UInt64,
+      requestedShrinkBytes: UInt64,
+      includeAPFSStarted: Bool,
+      includeTargetPreparedCheckpoint: Bool = false
+    ) -> Data {
+      let sha = "sha256:" + String(repeating: "a", count: 64)
+      let layoutDigest = InstallerDigest.lengthPrefixedSHA256([
+        disk, "resize", sourceIdentifier, String(partitionOffset), String(partitionBytes),
+      ]).rawValue
+      let planOffset = partitionOffset + partitionBytes - requestedShrinkBytes
+      let planDigest = InstallerDigest.lengthPrefixedSHA256([
+        "apple,j314s", disk, layoutDigest, "resize", sourceIdentifier,
+        String(planOffset), String(requestedShrinkBytes),
+        "v0.9.2-omarchy.20261210.aaaaaaaaaaaa", sha, sha, sha,
+        "enterOneTrueRecovery,authenticateMachineOwner",
+      ]).hexadecimal
+      var lines = [
+        #"{"schema_version":1,"sequence":1,"type":"inspection","payload":{"device_identifier":"apple,j314s","support":"supported"}}"#,
+        #"{"schema_version":1,"sequence":2,"type":"inventory","payload":{"layout_digest":"\#(layoutDigest)","system_store_identifier":"\#(disk)","candidates":[{"kind":"resize","source_identifier":"\#(sourceIdentifier)","offset_bytes":\#(partitionOffset),"length_bytes":\#(partitionBytes),"minimum_install_bytes":67501226240,"minimum_container_bytes":201113731072}]}}"#,
+        #"{"schema_version":1,"sequence":3,"type":"plan","payload":{"plan_digest":"\#(planDigest)","device_identifier":"apple,j314s","store_identifier":"\#(disk)","layout_digest":"\#(layoutDigest)","candidate_kind":"resize","source_identifier":"\#(sourceIdentifier)","offset_bytes":\#(planOffset),"length_bytes":\#(requestedShrinkBytes),"engine_version":"v0.9.2-omarchy.20261210.aaaaaaaaaaaa","engine_digest":"\#(sha)","metadata_digest":"\#(sha)","payload_digest":"\#(sha)","required_human_steps":["enterOneTrueRecovery","authenticateMachineOwner"]}}"#,
+      ]
+      if includeAPFSStarted {
+        lines.append(
+          #"{"schema_version":1,"sequence":4,"type":"event","payload":{"plan_digest":"\#(planDigest)","name":"apfs_preparation_started"}}"#
+        )
+      }
+      if includeTargetPreparedCheckpoint {
+        lines.append(
+          #"{"schema_version":1,"sequence":5,"type":"checkpoint","payload":{"plan_digest":"\#(planDigest)","identifier":"apfs-target-prepared","phase":"apfs_preparation","evidence_digest":"\#(sha)"}}"#
+        )
+      }
+      return Data((lines.joined(separator: "\n") + "\n").utf8)
     }
   }
 

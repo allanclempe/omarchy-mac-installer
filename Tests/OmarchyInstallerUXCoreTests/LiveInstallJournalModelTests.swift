@@ -105,7 +105,6 @@
       XCTAssertTrue(model.feed.isEmpty)
       XCTAssertNil(model.completion)
       XCTAssertFalse(model.isShrinkingMacOS)
-      XCTAssertNil(model.targetMacOSContainerBytes)
     }
 
     func testPreEventStageCopyAndResizeShrinkingStateTrackJournalTransitions() throws {
@@ -119,20 +118,43 @@
       }
       XCTAssertEqual(model.phaseTitle, "Checking the disk…")
       XCTAssertFalse(model.isShrinkingMacOS)
-      XCTAssertEqual(model.targetMacOSContainerBytes, 994_662_584_320 - 137_438_953_472)
 
       // Once apfs_preparation_started arrives on a resize plan, isShrinkingMacOS becomes true.
       model.consume(lines[3])
       XCTAssertTrue(model.isShrinkingMacOS)
       XCTAssertEqual(model.display(startedAt: Date()).isShrinkingMacOS, true)
-      XCTAssertEqual(
-        model.display(startedAt: Date()).targetMacOSContainerBytes,
-        994_662_584_320 - 137_438_953_472
-      )
 
       // Once apfs-target-prepared checkpoint arrives, isShrinkingMacOS turns false.
       model.consume(lines[4])
       XCTAssertFalse(model.isShrinkingMacOS)
+    }
+
+    func testResizeEscalationThresholdAndDiskActivitySummaries() {
+      XCTAssertFalse(
+        PlainLanguage.shouldShowResizeEscalation(
+          elapsed: PlainLanguage.resizeEscalationThresholdSeconds - 1
+        )
+      )
+      XCTAssertTrue(
+        PlainLanguage.shouldShowResizeEscalation(
+          elapsed: PlainLanguage.resizeEscalationThresholdSeconds
+        )
+      )
+      XCTAssertEqual(
+        PlainLanguage.diskActivitySummary(throughputBytesPerSecond: nil),
+        "Disk activity: monitoring…"
+      )
+      XCTAssertEqual(
+        PlainLanguage.diskActivitySummary(throughputBytesPerSecond: 12_500_000),
+        "Disk activity: active (12.5 MB/s)"
+      )
+      XCTAssertEqual(
+        PlainLanguage.diskActivitySummary(throughputBytesPerSecond: 250_000),
+        "Disk activity: quiet (0.25 MB/s)"
+      )
+      XCTAssertTrue(PlainLanguage.resizeExtendedWaitGuidance.contains("Remove Omarchy"))
+      XCTAssertFalse(PlainLanguage.resizeExtendedWaitGuidance.contains("one more restart"))
+      XCTAssertFalse(PlainLanguage.resizeExtendedWaitGuidance.contains("Your macOS data is intact"))
     }
 
     func testFreeSpacePlanDoesNotEnterShrinkingMacOSState() throws {
@@ -163,7 +185,6 @@
       model.consume(Data(transcript.utf8))
       XCTAssertFalse(model.degraded)
       XCTAssertFalse(model.isShrinkingMacOS)
-      XCTAssertNil(model.targetMacOSContainerBytes)
     }
   }
 

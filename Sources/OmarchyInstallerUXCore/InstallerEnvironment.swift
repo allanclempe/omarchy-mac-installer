@@ -89,27 +89,21 @@
   }
 
   /// Active background work or another open installer detected before disk
-  /// inspection ran. Carries optional resize process metadata so the relaunch
-  /// screen can run the unprivileged stall observer without calling `diskutil`.
+  /// inspection ran. Carries optional resize metadata so the relaunch screen
+  /// can show elapsed time and disk activity without calling `diskutil`.
   public struct ActiveWorkDisplay: Equatable, Sendable {
     public let helperWorking: Bool
-    public let activeResizePID: Int32?
     public let activeResizeStartTime: Date?
     public let activeResizeStoreIdentifier: String?
-    public let activeResizeTargetBytes: UInt64?
 
     public init(
       helperWorking: Bool,
-      activeResizePID: Int32? = nil,
       activeResizeStartTime: Date? = nil,
-      activeResizeStoreIdentifier: String? = nil,
-      activeResizeTargetBytes: UInt64? = nil
+      activeResizeStoreIdentifier: String? = nil
     ) {
       self.helperWorking = helperWorking
-      self.activeResizePID = activeResizePID
       self.activeResizeStartTime = activeResizeStartTime
       self.activeResizeStoreIdentifier = activeResizeStoreIdentifier
-      self.activeResizeTargetBytes = activeResizeTargetBytes
     }
   }
 
@@ -384,7 +378,6 @@
     public let degraded: Bool
     public let startedAt: Date
     public let isShrinkingMacOS: Bool
-    public let targetMacOSContainerBytes: UInt64?
 
     public init(
       phaseTitle: String,
@@ -392,8 +385,7 @@
       feed: [JournalFeedLine],
       degraded: Bool,
       startedAt: Date,
-      isShrinkingMacOS: Bool = false,
-      targetMacOSContainerBytes: UInt64? = nil
+      isShrinkingMacOS: Bool = false
     ) {
       self.phaseTitle = phaseTitle
       self.stageFractions = stageFractions
@@ -401,7 +393,6 @@
       self.degraded = degraded
       self.startedAt = startedAt
       self.isShrinkingMacOS = isShrinkingMacOS
-      self.targetMacOSContainerBytes = targetMacOSContainerBytes
     }
   }
 

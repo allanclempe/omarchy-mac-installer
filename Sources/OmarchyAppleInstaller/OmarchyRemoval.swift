@@ -224,6 +224,15 @@
     case unknown
   }
 
+  struct TrappedSpacePlan: Codable, Equatable, Sendable {
+    /// Original APFS `CapacityCeiling` (`0 < initialCeiling < macOS.size`).
+    let initialCeiling: UInt64
+    /// Set only for two-step notch recovery (`initialCeiling < notchBytes <
+    /// macOS.size`, leaving `>= 1 GiB` GPT gap); nil when an adjacent
+    /// `>= 1 GiB` free gap already allows a single-step grow.
+    let notchBytes: UInt64?
+  }
+
   struct OmarchyRemovalPlan: Codable, Equatable, Sendable {
     let kind: OmarchyRemovalKind
     let snapshot: RemovalSnapshot
@@ -235,29 +244,31 @@
     /// What the Mac started up from at review when that wasn't the running
     /// macOS. Execution sets macOS as the startup disk before deleting.
     let startup: RemovalStartup?
-    /// Set only when reclaiming trapped APFS space (`CapacityCeiling <
-    /// macOS.size`): Step 1 strictly grows the APFS container to this notch
-    /// (`C < notch < P`, leaving `>= 1 GiB` GPT gap) before Step 2 expands to `0`.
-    let trappedNotchBytes: UInt64?
-    /// Original APFS `CapacityCeiling` whenever `0 < C < P` (both two-step
-    /// notch recovery and single-step growth into an existing `>= 1 GiB` gap
-    /// alongside trapped space). Ensures reboot gating, Step 1 lower-bound
-    /// validation (`actual >= C`), and helper retention apply in both paths.
-    let trappedInitialCeiling: UInt64?
-    /// Exact reclaimed bytes reported on the wire ticket when reclaiming
-    /// trapped space (`targetMacOSBytes - C`).
-    let trappedReclaimBytes: UInt64?
+    /// Non-nil whenever the reviewed macOS APFS container had trapped space
+    /// (`0 < C < P`), across `.trappedSpace`, `.freeSpace`, and `.installation`.
+    let trappedSpace: TrappedSpacePlan?
 
     /// True whenever the reviewed macOS APFS container had trapped space (`C < P`),
     /// regardless of whether removal is `.trappedSpace`, `.freeSpace`, or `.installation`.
-    var requiresTrappedSpaceRebootGate: Bool {
-      trappedNotchBytes != nil || trappedInitialCeiling != nil
-    }
+    var requiresTrappedSpaceRebootGate: Bool { trappedSpace != nil }
 
     /// True when the plan is a trapped-space recovery (2-step notch or mixed
     /// trailing-gap + trapped-ceiling grow) rather than deleting an Omarchy install.
-    var isTrappedSpaceRecovery: Bool {
-      kind == .freeSpace && requiresTrappedSpaceRebootGate
+    var isTrappedSpaceRecovery: Bool { kind == .freeSpace && trappedSpace != nil }
+
+    private static func trappedGeometry(
+      in snapshot: RemovalSnapshot,
+      macOS: RemovalPartition,
+      ceiling: UInt64
+    ) -> TrappedSpaceGeometry {
+      TrappedSpaceGeometry(
+        disk: snapshot.disk,
+        partitionIdentifier: macOS.identifier,
+        partitionOffset: macOS.offset,
+        storeUUID: snapshot.macOSStoreUUID,
+        partitionBytes: macOS.size,
+        containerCeilingBytes: ceiling
+      )
     }
 
     /// Read-only. Every check that can refuse happens here, before a ticket exists.
@@ -273,11 +284,7 @@
       case .freeSpace(let macOS, let target, let trappedCeiling):
         if let trappedCeiling {
           try disks.requireRebootBeforeTrappedSpaceRecovery(
-            for: TrappedSpaceGeometry(
-              storeUUID: snapshot.macOSStoreUUID,
-              partitionBytes: macOS.size,
-              containerCeilingBytes: trappedCeiling
-            )
+            for: Self.trappedGeometry(in: snapshot, macOS: macOS, ceiling: trappedCeiling)
           )
         }
         let limit = try disks.growLimit(macOS, disk: snapshot.disk)
@@ -292,16 +299,12 @@
         self.macOS = macOS
         targetMacOSBytes = target
         startup = nil
-        trappedNotchBytes = nil
-        trappedInitialCeiling = trappedCeiling
-        trappedReclaimBytes = trappedCeiling.map { target - $0 }
+        trappedSpace = trappedCeiling.map {
+          TrappedSpacePlan(initialCeiling: $0, notchBytes: nil)
+        }
       case .trappedSpace(let macOS, let ceiling, let notch, let target):
         try disks.requireRebootBeforeTrappedSpaceRecovery(
-          for: TrappedSpaceGeometry(
-            storeUUID: snapshot.macOSStoreUUID,
-            partitionBytes: macOS.size,
-            containerCeilingBytes: ceiling
-          )
+          for: Self.trappedGeometry(in: snapshot, macOS: macOS, ceiling: ceiling)
         )
         kind = .freeSpace
         installation = nil
@@ -310,17 +313,11 @@
         self.macOS = macOS
         targetMacOSBytes = target
         startup = nil
-        trappedNotchBytes = notch
-        trappedInitialCeiling = ceiling
-        trappedReclaimBytes = target - ceiling
+        trappedSpace = TrappedSpacePlan(initialCeiling: ceiling, notchBytes: notch)
       case .installation(let found, let macOS, let target, let trappedCeiling):
         if let trappedCeiling {
           try disks.requireRebootBeforeTrappedSpaceRecovery(
-            for: TrappedSpaceGeometry(
-              storeUUID: snapshot.macOSStoreUUID,
-              partitionBytes: macOS.size,
-              containerCeilingBytes: trappedCeiling
-            )
+            for: Self.trappedGeometry(in: snapshot, macOS: macOS, ceiling: trappedCeiling)
           )
         }
         let evidence: RemovalEvidence
@@ -339,13 +336,18 @@
         self.macOS = macOS
         targetMacOSBytes = target
         self.startup = startup == .macOS ? nil : startup
-        trappedNotchBytes = nil
-        trappedInitialCeiling = trappedCeiling
-        trappedReclaimBytes = nil
+        trappedSpace = trappedCeiling.map {
+          TrappedSpacePlan(initialCeiling: $0, notchBytes: nil)
+        }
       }
     }
 
-    var reclaimBytes: UInt64 { trappedReclaimBytes ?? (targetMacOSBytes - macOS.size) }
+    var reclaimBytes: UInt64 {
+      if isTrappedSpaceRecovery, let trappedSpace {
+        return targetMacOSBytes - trappedSpace.initialCeiling
+      }
+      return targetMacOSBytes - macOS.size
+    }
 
     var summary: String {
       if let installation {
@@ -356,12 +358,11 @@
         return
           "Found “\(installation.name)”. Removal permanently deletes it and everything stored in it, then returns its space to macOS."
       }
-      if isTrappedSpaceRecovery,
-        let ceiling = trappedInitialCeiling ?? snapshot.macOSContainerCeiling
-      {
+      if isTrappedSpaceRecovery, let trappedSpace {
+        let ceiling = trappedSpace.initialCeiling
         let trapped = macOS.size > ceiling ? macOS.size - ceiling : 0
         let adjacentGap = targetMacOSBytes > macOS.size ? targetMacOSBytes - macOS.size : 0
-        if trappedNotchBytes != nil {
+        if trappedSpace.notchBytes != nil {
           if adjacentGap > 0 {
             return
               "No installation was found, but \(RemovalText.size(trapped)) inside your macOS partition is trapped from an interrupted resize (container \(RemovalText.size(ceiling)) inside a \(RemovalText.size(macOS.size)) partition) alongside \(RemovalText.size(adjacentGap)) of adjacent unallocated space (\(RemovalText.size(reclaimBytes)) total). macOS can reclaim it in two steps. Nothing will be deleted."
@@ -404,11 +405,11 @@
             "An earlier install stopped partway, before it finished writing to its EFI partition. This installer’s own record of that install identifies these partitions."
           )
         }
-      } else if isTrappedSpaceRecovery {
-        let ceiling = trappedInitialCeiling ?? snapshot.macOSContainerCeiling ?? macOS.size
+      } else if isTrappedSpaceRecovery, let trappedSpace {
+        let ceiling = trappedSpace.initialCeiling
         let trapped = macOS.size > ceiling ? macOS.size - ceiling : 0
         let adjacentGap = targetMacOSBytes > macOS.size ? targetMacOSBytes - macOS.size : 0
-        if trappedNotchBytes != nil {
+        if trappedSpace.notchBytes != nil {
           notes.append(
             adjacentGap > 0
               ? "macOS reclaims the \(RemovalText.size(trapped)) trapped inside its partition and \(RemovalText.size(adjacentGap)) of adjacent unallocated space in two resize steps without deleting any files."
@@ -424,7 +425,7 @@
           "macOS takes all the unallocated space directly after it, whatever put it there.")
       }
       let currentMacOSDisplayBytes =
-        isTrappedSpaceRecovery ? (snapshot.macOSContainerCeiling ?? macOS.size) : macOS.size
+        isTrappedSpaceRecovery ? (trappedSpace?.initialCeiling ?? macOS.size) : macOS.size
       let kept = [
         OmarchyRemovalItem(
           title: "macOS “\(macOSName)”",
@@ -509,7 +510,7 @@
       case .trappedStep1(let notchBytes):
         guard let actual = current.partitions.first(where: { $0.uuid == macOS.uuid }),
           let index = expected.firstIndex(where: { $0.uuid == macOS.uuid }),
-          let originalCeiling = trappedInitialCeiling ?? snapshot.macOSContainerCeiling,
+          let originalCeiling = trappedSpace?.initialCeiling,
           actual.offset == macOS.offset,
           actual.type == macOS.type,
           actual.name == macOS.name,
@@ -616,28 +617,27 @@
       guard !disks.hasActiveResizeProcess() else {
         throw RemovalFailure(message: RemovalText.activeResizeRunning)
       }
-      if plan.requiresTrappedSpaceRebootGate {
-        guard let ceiling = plan.trappedInitialCeiling ?? plan.snapshot.macOSContainerCeiling else {
-          throw RemovalFailure(message: RemovalText.rebootStateUnverifiable)
-        }
+      if let trappedSpace = plan.trappedSpace {
         try disks.requireRebootBeforeTrappedSpaceRecovery(
           for: TrappedSpaceGeometry(
+            disk: plan.snapshot.disk,
+            partitionIdentifier: plan.macOS.identifier,
+            partitionOffset: plan.macOS.offset,
             storeUUID: plan.snapshot.macOSStoreUUID,
             partitionBytes: plan.macOS.size,
-            containerCeilingBytes: ceiling
+            containerCeilingBytes: trappedSpace.initialCeiling
           )
         )
       }
       let first = try disks.snapshot()
       try plan.validate(first, removed: [])
-      if let notchBytes = plan.trappedNotchBytes {
-        guard first.macOSContainerCeiling == plan.snapshot.macOSContainerCeiling else {
-          throw RemovalFailure(
-            message:
-              "macOS storage changed since you reviewed recovery. Close this window and review again."
-          )
-        }
-        try reclaimTrappedSpace(plan, notchBytes: notchBytes, record: record)
+      if let notchBytes = plan.trappedSpace?.notchBytes {
+        try reclaimTrappedSpace(
+          plan,
+          initialSnapshot: first,
+          notchBytes: notchBytes,
+          record: record
+        )
         return
       }
       if let installation = plan.installation {
@@ -687,21 +687,14 @@
     /// then Step 2 grows it back to full partition size (`0`).
     private func reclaimTrappedSpace(
       _ plan: OmarchyRemovalPlan,
+      initialSnapshot: RemovalSnapshot,
       notchBytes: UInt64,
       record: (String) throws -> Void
     ) throws {
-      let beforeStep1 = try disks.snapshot()
-      try plan.validate(beforeStep1, removed: [])
-      guard beforeStep1.macOSContainerCeiling == plan.snapshot.macOSContainerCeiling else {
-        throw RemovalFailure(
-          message:
-            "macOS storage changed since you reviewed recovery. Close this window and review again."
-        )
-      }
-      let macOS = try plan.live(plan.macOS, in: beforeStep1)
+      let macOS = try plan.live(plan.macOS, in: initialSnapshot)
       try record("reclaiming-trapped-space-step1")
       do {
-        try disks.resizeContainer(macOS, to: notchBytes, disk: beforeStep1.disk)
+        try disks.resizeContainer(macOS, to: notchBytes, disk: initialSnapshot.disk)
       } catch {
         throw refusedStep1(plan, error)
       }

@@ -247,8 +247,11 @@
           113 Thu Dec 10 11:42:00 2026 ./diskutil apfs resizeContainer disk0s2 500g
         """
 
-      let processes = ActiveAPFSResizeDetector.parsePidStartArgsLines(psOutput)
-      XCTAssertEqual(processes.count, 8)
+      let detector = ActiveAPFSResizeDetector(runPS: { psOutput })
+      guard case .active(let processes) = detector.detect() else {
+        return XCTFail("Expected active resize processes")
+      }
+      XCTAssertEqual(processes.count, 7)
       XCTAssertEqual(processes[0].pid, 101)
       XCTAssertEqual(processes[0].storeIdentifier, "disk0s2")
       XCTAssertEqual(processes[0].targetBytes, 842_663_104_512)
@@ -269,16 +272,24 @@
       XCTAssertEqual(processes[4].pid, 110)
       XCTAssertEqual(processes[4].storeIdentifier, "disk0s2")
 
-      XCTAssertEqual(processes[5].pid, 111)
-      XCTAssertEqual(processes[5].commandLine, "(diskutil)")
+      XCTAssertEqual(processes[5].pid, 112)
+      XCTAssertEqual(processes[5].storeIdentifier, "disk0s2")
+      XCTAssertEqual(processes[5].targetBytes, 842_663_104_512)
 
-      XCTAssertEqual(processes[6].pid, 112)
+      XCTAssertEqual(processes[6].pid, 113)
       XCTAssertEqual(processes[6].storeIdentifier, "disk0s2")
-      XCTAssertEqual(processes[6].targetBytes, 842_663_104_512)
+      XCTAssertNil(processes[6].targetBytes)
 
-      XCTAssertEqual(processes[7].pid, 113)
-      XCTAssertEqual(processes[7].storeIdentifier, "disk0s2")
-      XCTAssertNil(processes[7].targetBytes)
+      // Unreadable `(diskutil)` alone fails closed as `.probeFailed` (retryable
+      // unknown work rather than misreporting an active resize on `disk0`).
+      let unreadableDiskutil = ActiveAPFSResizeDetector(runPS: {
+        """
+          1 Thu Dec 10 11:00:00 2026 /sbin/launchd
+        111 Thu Dec 10 11:40:00 2026 (diskutil)
+        """
+      })
+      XCTAssertEqual(unreadableDiskutil.detect(), .probeFailed)
+      XCTAssertTrue(unreadableDiskutil.hasActiveResizeProcess())
 
       let failedDetector = ActiveAPFSResizeDetector(runPS: {
         throw BoundedProcessError.nonZeroExit(status: 1, stderrLastLine: "denied")
@@ -290,11 +301,10 @@
       let emptyDetector = ActiveAPFSResizeDetector(runPS: { "" })
       XCTAssertEqual(emptyDetector.detect(), .probeFailed)
       XCTAssertTrue(emptyDetector.hasActiveResizeProcess())
-      XCTAssertNil(emptyDetector.sampleProcesses())
 
       let unparseableDetector = ActiveAPFSResizeDetector(runPS: { "malformed line\n" })
       XCTAssertEqual(unparseableDetector.detect(), .probeFailed)
-      XCTAssertNil(unparseableDetector.sampleProcesses())
+      XCTAssertTrue(unparseableDetector.hasActiveResizeProcess())
     }
 
     func testStartupHelperWorkProbeFailsClosedOnMissingRPCAndRespectsBusyState() async {

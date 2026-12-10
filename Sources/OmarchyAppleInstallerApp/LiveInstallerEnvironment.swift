@@ -124,41 +124,19 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
 
     switch outcome {
     case .activeWork(let helperWorking, let activeResize):
-      lock.withLock {
-        hostInspection = nil
-        engineInspection = nil
-        engineInspectionTranscript = nil
-        engineInspectionFailure = nil
-        planReview = nil
-        preparedPlan = nil
-        planApproval = nil
-        releaseConfiguration = nil
-      }
-      cancelPayloadPrefetch()
+      resetInspectionState()
       return HostDisplay(
         chipAndSpace: "",
         supported: false,
         activeWork: ActiveWorkDisplay(
           helperWorking: helperWorking,
-          activeResizePID: activeResize?.pid,
           activeResizeStartTime: activeResize?.startTime,
-          activeResizeStoreIdentifier: activeResize?.storeIdentifier,
-          activeResizeTargetBytes: activeResize?.targetBytes
+          activeResizeStoreIdentifier: activeResize?.storeIdentifier
         )
       )
 
     case .helperWorkUnknown:
-      lock.withLock {
-        hostInspection = nil
-        engineInspection = nil
-        engineInspectionTranscript = nil
-        engineInspectionFailure = nil
-        planReview = nil
-        preparedPlan = nil
-        planApproval = nil
-        releaseConfiguration = nil
-      }
-      cancelPayloadPrefetch()
+      resetInspectionState()
       return HostDisplay(
         chipAndSpace: "",
         supported: false,
@@ -166,17 +144,7 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
       )
 
     case .trappedContainer(let host, let middlePartitionsPresent, let notchBytes):
-      lock.withLock {
-        hostInspection = host
-        engineInspection = nil
-        engineInspectionTranscript = nil
-        engineInspectionFailure = nil
-        planReview = nil
-        preparedPlan = nil
-        planApproval = nil
-        releaseConfiguration = nil
-      }
-      cancelPayloadPrefetch()
+      resetInspectionState(host: host)
       let chipAndFreeSpace =
         "\(host.identity.chip) · \(PlainLanguage.bytes(host.storage.containerFreeBytes)) free"
       return HostDisplay(
@@ -195,17 +163,12 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
       )
 
     case .inspected(let host, let engine, let transcript, let engineFailure):
-      lock.withLock {
-        hostInspection = host
-        engineInspection = engine
-        engineInspectionTranscript = transcript
-        engineInspectionFailure = engineFailure
-        planReview = nil
-        preparedPlan = nil
-        planApproval = nil
-        releaseConfiguration = nil
-      }
-      cancelPayloadPrefetch()
+      resetInspectionState(
+        host: host,
+        engine: engine,
+        transcript: transcript,
+        engineFailure: engineFailure
+      )
 
       var unsupportedModel: UnsupportedModelDisplay?
       let modelRefused = engine?.support == .unsupported
@@ -221,6 +184,25 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
         host: host, engine: engine, engineFailure: engineFailure,
         unsupportedModel: unsupportedModel)
     }
+  }
+
+  private func resetInspectionState(
+    host: AppleSiliconHostInspection? = nil,
+    engine: ValidatedEngineTranscript? = nil,
+    transcript: Data? = nil,
+    engineFailure: String? = nil
+  ) {
+    lock.withLock {
+      hostInspection = host
+      engineInspection = engine
+      engineInspectionTranscript = transcript
+      engineInspectionFailure = engineFailure
+      planReview = nil
+      preparedPlan = nil
+      planApproval = nil
+      releaseConfiguration = nil
+    }
+    cancelPayloadPrefetch()
   }
 
   /// The signed catalog's model list for the unsupported-Mac message. Any

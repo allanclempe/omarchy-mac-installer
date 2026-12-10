@@ -296,7 +296,7 @@
       }
     }
 
-    func testSubmitRotatesPreviousAndLastBootSessionMarkers() async throws {
+    func testSubmitRecordsCurrentBootSessionMarker() async throws {
       let fixture = try makeFixture()
       defer { try? FileManager.default.removeItem(at: fixture.root) }
       let boot1 = "11111111-1111-4111-8111-111111111111"
@@ -321,14 +321,6 @@
       defer { try? firstSource.close() }
       _ = try await server.submit(packageDirectory: firstSource, authorization: auth)
       XCTAssertEqual(
-        try String(
-          contentsOf: fixture.destination.appendingPathComponent(
-            InstallBootSessionMarker.previousFileName),
-          encoding: .utf8
-        ).trimmingCharacters(in: .whitespacesAndNewlines),
-        "absent"
-      )
-      XCTAssertEqual(
         InstallBootSessionMarker.read(in: fixture.destination),
         .present(boot1)
       )
@@ -337,14 +329,6 @@
       let secondSource = try openDirectory(fixture.source)
       defer { try? secondSource.close() }
       _ = try await server.submit(packageDirectory: secondSource, authorization: auth)
-      XCTAssertEqual(
-        try String(
-          contentsOf: fixture.destination.appendingPathComponent(
-            InstallBootSessionMarker.previousFileName),
-          encoding: .utf8
-        ).trimmingCharacters(in: .whitespacesAndNewlines),
-        boot1
-      )
       XCTAssertEqual(
         InstallBootSessionMarker.read(in: fixture.destination),
         .present(boot2)
@@ -1003,7 +987,6 @@
         includingPropertiesForKeys: nil
       ).filter {
         $0.lastPathComponent != InstallBootSessionMarker.fileName
-          && $0.lastPathComponent != InstallBootSessionMarker.previousFileName
       }
     }
 

@@ -978,7 +978,8 @@ private struct InstallPanel: View {
   let isSimulation: Bool
   @State private var estimate = InstallationProgressEstimate(
     expectedSeconds: InstallationTimingHistory.expectedSeconds)
-  @State private var monitor = ResizeActivityMonitor(mode: .live)
+  @State private var monitor = ResizeActivityMonitor()
+  @State private var shrinkStartedAt: Date?
 
   var body: some View {
     Panel {
@@ -989,24 +990,35 @@ private struct InstallPanel: View {
           .truncationMode(.tail)
         TimelineView(.periodic(from: progress.startedAt, by: 1)) { context in
           let elapsed = max(0, context.date.timeIntervalSince(progress.startedAt))
-          VStack(alignment: .leading, spacing: 6) {
-            ProgressTrack(fraction: estimate.fraction, height: 18)
-            Group {
-              if progress.isShrinkingMacOS {
-                VStack(alignment: .leading, spacing: 4) {
-                  Text(PlainLanguage.elapsedTime(elapsed))
-                  Text(PlainLanguage.installShrinkingMacOSGuidance)
+          let shrinkElapsed = max(
+            0,
+            context.date.timeIntervalSince(shrinkStartedAt ?? progress.startedAt)
+          )
+          VStack(alignment: .leading, spacing: 8) {
+            VStack(alignment: .leading, spacing: 6) {
+              ProgressTrack(fraction: estimate.fraction, height: 18)
+              Group {
+                if progress.isShrinkingMacOS {
+                  VStack(alignment: .leading, spacing: 4) {
+                    Text(PlainLanguage.elapsedTime(elapsed))
+                    Text(PlainLanguage.installShrinkingMacOSGuidance)
+                  }
+                } else if let minutes = estimate.remainingMinutes(
+                  elapsed: elapsed, isShrinkingMacOS: false)
+                {
+                  Text("About \(minutes) min remaining")
+                } else {
+                  Text("Taking longer than estimated")
                 }
-              } else if let minutes = estimate.remainingMinutes(
-                elapsed: elapsed, isShrinkingMacOS: false)
-              {
-                Text("About \(minutes) min remaining")
-              } else {
-                Text("Taking longer than estimated")
               }
+              .font(OmarchyTheme.detail)
+              .foregroundStyle(OmarchyTheme.secondaryText)
             }
-            .font(OmarchyTheme.detail)
-            .foregroundStyle(OmarchyTheme.secondaryText)
+            if progress.isShrinkingMacOS,
+              PlainLanguage.shouldShowResizeEscalation(elapsed: shrinkElapsed)
+            {
+              ResizeExtendedWaitBanner()
+            }
           }
           .onChange(of: context.date, initial: true) { _, date in
             estimate.update(
@@ -1014,15 +1026,16 @@ private struct InstallPanel: View {
               completedStages: progress.stageFractions.filter { $0 >= 1 }.count)
           }
         }
-        if progress.isShrinkingMacOS, case .likelyStalled = monitor.state {
-          ResizeStallAdvisoryBanner()
-        }
         DisclosureGroup("View activity") {
           VStack(alignment: .leading, spacing: 4) {
             if progress.isShrinkingMacOS && !isSimulation {
-              Text(PlainLanguage.diskActivitySummary(for: monitor.state))
-                .font(OmarchyTheme.technical)
-                .foregroundStyle(OmarchyTheme.secondaryText)
+              Text(
+                PlainLanguage.diskActivitySummary(
+                  throughputBytesPerSecond: monitor.throughputBytesPerSecond
+                )
+              )
+              .font(OmarchyTheme.technical)
+              .foregroundStyle(OmarchyTheme.secondaryText)
             }
             ForEach(progress.feed) { line in
               Text(line.text).font(OmarchyTheme.technical).textSelection(.enabled)
@@ -1037,9 +1050,15 @@ private struct InstallPanel: View {
       .padding(.vertical, 4)
     }
     .onChange(of: progress.isShrinkingMacOS, initial: true) { _, shrinking in
-      if shrinking && !isSimulation {
-        monitor.start(targetContainerBytes: progress.targetMacOSContainerBytes)
+      if shrinking {
+        if shrinkStartedAt == nil {
+          shrinkStartedAt = Date()
+        }
+        if !isSimulation {
+          monitor.start()
+        }
       } else {
+        shrinkStartedAt = nil
         monitor.stop()
       }
     }
@@ -1051,26 +1070,34 @@ private struct InstallPanel: View {
 
 private struct RelaunchResizeMonitorPanel: View {
   let activeWork: ActiveWorkDisplay
-  @State private var monitor = ResizeActivityMonitor(mode: .relaunch)
+  @State private var monitor = ResizeActivityMonitor()
+  @State private var appearedAt = Date()
 
   var body: some View {
+    let origin = activeWork.activeResizeStartTime ?? appearedAt
     Panel {
-      VStack(alignment: .leading, spacing: 8) {
-        Text(PlainLanguage.diskActivitySummary(for: monitor.state))
+      TimelineView(.periodic(from: origin, by: 1)) { context in
+        let elapsed = max(0, context.date.timeIntervalSince(origin))
+        VStack(alignment: .leading, spacing: 8) {
+          Text(PlainLanguage.elapsedTime(elapsed))
+            .font(OmarchyTheme.detail)
+            .foregroundStyle(OmarchyTheme.secondaryText)
+          Text(
+            PlainLanguage.diskActivitySummary(
+              throughputBytesPerSecond: monitor.throughputBytesPerSecond
+            )
+          )
           .font(OmarchyTheme.technical)
           .foregroundStyle(OmarchyTheme.secondaryText)
-        if case .likelyStalled = monitor.state {
-          ResizeStallAdvisoryBanner()
+          if PlainLanguage.shouldShowResizeEscalation(elapsed: elapsed) {
+            ResizeExtendedWaitBanner()
+          }
         }
+        .padding(.vertical, 4)
       }
-      .padding(.vertical, 4)
     }
     .onAppear {
-      monitor.start(
-        targetContainerBytes: activeWork.activeResizeTargetBytes,
-        initialDiskutilPID: activeWork.activeResizePID,
-        initialDiskutilStartTime: activeWork.activeResizeStartTime
-      )
+      monitor.start()
     }
     .onDisappear {
       monitor.stop()
@@ -1078,16 +1105,13 @@ private struct RelaunchResizeMonitorPanel: View {
   }
 }
 
-private struct ResizeStallAdvisoryBanner: View {
+private struct ResizeExtendedWaitBanner: View {
   var body: some View {
     VStack(alignment: .leading, spacing: 6) {
-      Text(PlainLanguage.resizeLikelyStalledHeadline)
+      Text(PlainLanguage.resizeExtendedWaitHeadline)
         .font(OmarchyTheme.detail.weight(.semibold))
         .foregroundStyle(OmarchyTheme.caution)
-      Text(PlainLanguage.resizeLikelyStalledDetail)
-        .font(OmarchyTheme.detail)
-        .foregroundStyle(OmarchyTheme.secondaryText)
-      Text(PlainLanguage.resizeLikelyStalledRemedy)
+      Text(PlainLanguage.resizeExtendedWaitGuidance)
         .font(OmarchyTheme.detail)
         .foregroundStyle(OmarchyTheme.secondaryText)
     }

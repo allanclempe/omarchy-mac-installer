@@ -48,22 +48,16 @@
     }
   }
 
-  /// A parsed entry from `LC_ALL=C /bin/ps -axo pid=,lstart=,args=`.
-  public struct ObservedProcessEntry: Equatable, Sendable {
-    public let pid: pid_t
-    public let startTime: Date?
-    public let arguments: String
-
-    public init(pid: pid_t, startTime: Date?, arguments: String) {
-      self.pid = pid
-      self.startTime = startTime
-      self.arguments = arguments
-    }
-  }
-
   /// Unprivileged, read-only detector for mutating `diskutil apfs resizeContainer`
-  /// processes. Never calls `diskutil` and fails closed when `/bin/ps` cannot be read.
+  /// processes. Never calls `diskutil` and fails closed when `/bin/ps` cannot be
+  /// read or when a running `diskutil` process has unreadable argv (`(diskutil)`).
   public struct ActiveAPFSResizeDetector: Sendable {
+    private struct ProcessEntry {
+      let pid: pid_t
+      let startTime: Date?
+      let arguments: String
+    }
+
     private let runPS: @Sendable () throws -> String
 
     public init() {
@@ -93,117 +87,51 @@
       guard !entries.isEmpty else {
         return .probeFailed
       }
-      let matches = entries.compactMap { entry -> ActiveAPFSResizeProcess? in
+      var matches = [ActiveAPFSResizeProcess]()
+      var sawUnreadableDiskutil = false
+      for entry in entries {
         if let parsed = Self.parseMutatingResizeArguments(entry.arguments) {
-          return ActiveAPFSResizeProcess(
-            pid: entry.pid,
-            startTime: entry.startTime,
-            storeIdentifier: parsed.storeIdentifier,
-            targetBytes: parsed.targetBytes,
-            commandLine: entry.arguments
+          matches.append(
+            ActiveAPFSResizeProcess(
+              pid: entry.pid,
+              startTime: entry.startTime,
+              storeIdentifier: parsed.storeIdentifier,
+              targetBytes: parsed.targetBytes,
+              commandLine: entry.arguments
+            )
           )
+        } else if Self.isUnreadableDiskutilCommand(entry.arguments) {
+          // Apple's `ps` prints `(diskutil)` when argv cannot be read (for
+          // example transiently during exec/exit or restricted KERN_PROCARGS2).
+          // Fail closed as `.probeFailed` (retryable unknown work) rather than
+          // fabricating a synthetic resize on `disk0` for an unrelated command.
+          sawUnreadableDiskutil = true
         }
-        if Self.isUnreadableDiskutilCommand(entry.arguments) {
-          return ActiveAPFSResizeProcess(
-            pid: entry.pid,
-            startTime: entry.startTime,
-            storeIdentifier: "disk0",
-            targetBytes: nil,
-            commandLine: entry.arguments
-          )
-        }
-        return nil
       }
-      return matches.isEmpty ? .none : .active(matches)
+      if !matches.isEmpty {
+        return .active(matches)
+      }
+      return sawUnreadableDiskutil ? .probeFailed : .none
     }
 
     public func hasActiveResizeProcess() -> Bool {
       detect().hasActiveOrUnknownResize
     }
 
-    /// Reads the host process table once without invoking `diskutil`.
-    public func sampleProcesses() -> [ObservedProcessEntry]? {
-      guard let output = try? runPS() else { return nil }
-      let trimmed = output.trimmingCharacters(in: .whitespacesAndNewlines)
-      guard !trimmed.isEmpty else { return nil }
-      let entries = Self.parseProcessEntries(output)
-      return entries.isEmpty ? nil : entries
-    }
-
-    /// Parses bare `ps -axo args=` output lines for mutating APFS container resizes.
-    public static func parseArgsLines(_ output: String) -> [ActiveAPFSResizeProcess] {
-      output.split(whereSeparator: \.isNewline).compactMap { rawLine in
-        let line = rawLine.trimmingCharacters(in: .whitespaces)
-        if let parsed = parseMutatingResizeArguments(line) {
-          return ActiveAPFSResizeProcess(
-            pid: 0,
-            startTime: nil,
-            storeIdentifier: parsed.storeIdentifier,
-            targetBytes: parsed.targetBytes,
-            commandLine: line
-          )
-        }
-        if isUnreadableDiskutilCommand(line) {
-          return ActiveAPFSResizeProcess(
-            pid: 0,
-            startTime: nil,
-            storeIdentifier: "disk0",
-            targetBytes: nil,
-            commandLine: line
-          )
-        }
-        return nil
-      }
-    }
-
-    /// Parses `LC_ALL=C ps -axo pid=,lstart=,args=` output lines for mutating
-    /// APFS container resizes.
-    public static func parsePidStartArgsLines(
-      _ output: String,
-      timeZone: TimeZone = .current
-    ) -> [ActiveAPFSResizeProcess] {
-      parseProcessEntries(output, timeZone: timeZone).compactMap { entry in
-        if let parsed = parseMutatingResizeArguments(entry.arguments) {
-          return ActiveAPFSResizeProcess(
-            pid: entry.pid,
-            startTime: entry.startTime,
-            storeIdentifier: parsed.storeIdentifier,
-            targetBytes: parsed.targetBytes,
-            commandLine: entry.arguments
-          )
-        }
-        if isUnreadableDiskutilCommand(entry.arguments) {
-          return ActiveAPFSResizeProcess(
-            pid: entry.pid,
-            startTime: entry.startTime,
-            storeIdentifier: "disk0",
-            targetBytes: nil,
-            commandLine: entry.arguments
-          )
-        }
-        return nil
-      }
-    }
-
-    /// Apple's `ps` prints `(diskutil)` when it cannot read a process's argv
-    /// (for example transiently during exec/exit or restricted KERN_PROCARGS2).
-    /// Fail closed by treating an unreadable `diskutil` process as active.
     private static func isUnreadableDiskutilCommand(_ commandLine: String) -> Bool {
-      let trimmed = commandLine.trimmingCharacters(in: .whitespaces)
-      return trimmed == "(diskutil)"
+      commandLine.trimmingCharacters(in: .whitespaces) == "(diskutil)"
     }
 
-    /// Parses `LC_ALL=C ps -axo pid=,lstart=,args=` lines into structured process entries.
-    public static func parseProcessEntries(
+    private static func parseProcessEntries(
       _ output: String,
       timeZone: TimeZone = .current
-    ) -> [ObservedProcessEntry] {
+    ) -> [ProcessEntry] {
       let formatter = DateFormatter()
       formatter.locale = Locale(identifier: "en_US_POSIX")
       formatter.timeZone = timeZone
       formatter.dateFormat = "EEE MMM d HH:mm:ss yyyy"
 
-      var entries = [ObservedProcessEntry]()
+      var entries = [ProcessEntry]()
       for rawLine in output.split(whereSeparator: \.isNewline) {
         let trimmed = rawLine.trimmingCharacters(in: .whitespaces)
         guard !trimmed.isEmpty else { continue }
@@ -229,7 +157,7 @@
         guard !arguments.isEmpty else { continue }
         let startString = tokens[1...5].joined(separator: " ")
         let startTime = formatter.date(from: startString)
-        entries.append(ObservedProcessEntry(pid: pid, startTime: startTime, arguments: arguments))
+        entries.append(ProcessEntry(pid: pid, startTime: startTime, arguments: arguments))
       }
       return entries
     }

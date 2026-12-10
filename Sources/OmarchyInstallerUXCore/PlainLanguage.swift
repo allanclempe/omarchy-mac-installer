@@ -206,12 +206,17 @@
     public static let installVerifyingOwner = "Checking your macOS account…"
     public static let installShrinkingMacOSGuidance =
       "Shrinking macOS storage… This commonly takes 10–60+ minutes depending on disk usage. Keep this Mac open and plugged in."
-    public static let resizeLikelyStalledHeadline =
-      "macOS storage resize appears to have stalled"
-    public static let resizeLikelyStalledDetail =
-      "The APFS container resize appears to have stopped making progress after reaching the target size, and macOS’s storage service stopped replying. This warning is advisory only and does not interrupt macOS or delete files."
-    public static let resizeLikelyStalledRemedy =
-      "Restart macOS cleanly from the Apple menu. After restarting, reopen \(windowTitle) and choose Installation → Remove Omarchy… from the menu bar to check the disk layout. For an interrupted install, it may ask for one more restart after recording the trapped space before reclaiming it; if it reports an unfinished removal record instead, keep that record and have the disk layout reviewed before retrying."
+    /// Elapsed shrink time after which the live and relaunch resize screens
+    /// surface a calm recovery escape hatch if disk activity stays flat.
+    public static let resizeEscalationThresholdSeconds: TimeInterval = 30 * 60
+    public static let resizeExtendedWaitHeadline =
+      "If macOS storage resize appears stopped"
+    public static let resizeExtendedWaitGuidance =
+      "If disk activity has stayed flat and the resize appears stopped, restart macOS cleanly from the Apple menu. After restarting, reopen \(windowTitle) and choose Installation → Remove Omarchy… from the menu bar to check the disk layout and reclaim any trapped space (nothing in macOS will be deleted)."
+
+    public static func shouldShowResizeEscalation(elapsed: TimeInterval) -> Bool {
+      elapsed >= resizeEscalationThresholdSeconds
+    }
 
     public static func elapsedTime(_ seconds: TimeInterval) -> String {
       let total = max(0, Int(seconds.rounded(.down)))
@@ -227,20 +232,15 @@
       return "\(secs) s elapsed"
     }
 
-    public static func diskActivitySummary(for state: ResizeStallState) -> String {
-      switch state {
-      case .active(let throughput):
-        guard let throughput else {
-          return "Disk activity: monitoring…"
-        }
-        let mbPerSecond = throughput / 1_000_000
-        if mbPerSecond >= 1 {
-          return String(format: "Disk activity: active (%.1f MB/s)", mbPerSecond)
-        }
-        return String(format: "Disk activity: quiet (%.2f MB/s)", mbPerSecond)
-      case .likelyStalled(let idleDuration):
-        return "Disk activity: idle for \(elapsedTime(idleDuration))"
+    public static func diskActivitySummary(throughputBytesPerSecond: Double?) -> String {
+      guard let throughputBytesPerSecond else {
+        return "Disk activity: monitoring…"
       }
+      let mbPerSecond = max(0, throughputBytesPerSecond) / 1_000_000
+      if mbPerSecond >= 1 {
+        return String(format: "Disk activity: active (%.1f MB/s)", mbPerSecond)
+      }
+      return String(format: "Disk activity: quiet (%.2f MB/s)", mbPerSecond)
     }
 
     public static func installPhaseTitle(forPhase phase: String?) -> String {

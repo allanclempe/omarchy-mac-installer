@@ -127,8 +127,11 @@
       XCTAssertEqual(plan.reclaimBytes, 151_999_479_808)
       XCTAssertEqual(plan.targetMacOSBytes, 994_662_584_320)
       XCTAssertEqual(
-        plan.trappedNotchBytes,
-        ((994_662_584_320 - (2 << 30)) / (1 << 20)) * (1 << 20)
+        plan.trappedSpace,
+        TrappedSpacePlan(
+          initialCeiling: 842_663_104_512,
+          notchBytes: ((994_662_584_320 - (2 << 30)) / (1 << 20)) * (1 << 20)
+        )
       )
       XCTAssertEqual(mac.opened, [])
       assertReadOnly(mac)

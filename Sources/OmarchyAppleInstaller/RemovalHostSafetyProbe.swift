@@ -2,10 +2,13 @@
   import Darwin
   import Foundation
 
-  /// Exact macOS APFS trapped-space geometry (`P > C`) bound to a store UUID so
-  /// reboot authorization proves a reboot occurred since *this* geometry existed,
-  /// never reusing unrelated older helper markers after a same-boot external resize.
+  /// Exact macOS APFS trapped-space geometry (`P > C`) bound to the partition's
+  /// store UUID, disk, BSD identifier, and byte offset so reboot authorization
+  /// proves a reboot occurred since *this* resize geometry existed.
   struct TrappedSpaceGeometry: Equatable, Sendable, Codable {
+    let disk: String
+    let partitionIdentifier: String
+    let partitionOffset: UInt64
     let storeUUID: String
     let partitionBytes: UInt64
     let containerCeilingBytes: UInt64
@@ -21,24 +24,25 @@
     let partitionBytes: UInt64
     let containerCeilingBytes: UInt64
 
-    var geometry: TrappedSpaceGeometry {
-      TrappedSpaceGeometry(
-        storeUUID: storeUUID,
-        partitionBytes: partitionBytes,
-        containerCeilingBytes: containerCeilingBytes
-      )
+    func matches(_ geometry: TrappedSpaceGeometry) -> Bool {
+      storeUUID == geometry.storeUUID
+        && partitionBytes == geometry.partitionBytes
+        && containerCeilingBytes == geometry.containerCeilingBytes
     }
   }
 
-  /// Reads and writes `<workingDirectory>/last-install-boot-session` and
-  /// `<workingDirectory>/trapped-space-observation.json` so both `Remove Omarchy`
-  /// trapped-space recovery and PR 2 engine retries can prove whether the Mac
-  /// has rebooted since the resize that produced the current geometry.
+  /// Reads and writes `<workingDirectory>/last-install-boot-session`, inspects
+  /// pre-boot execution journals for predicted trapped-space geometry, and
+  /// manages the fallback `<workingDirectory>/trapped-space-observation.json`
+  /// record so `Remove Omarchy` never resizes a container from a same-boot
+  /// stalled resize.
   enum InstallBootSessionMarker {
     static let fileName = "last-install-boot-session"
-    static let previousFileName = "previous-install-boot-session"
     static let trappedObservationFileName = "trapped-space-observation.json"
     static let executionJournalsDirectoryName = "execution-journals"
+    /// Maximum allowed difference between a pre-boot journal's planned shrink
+    /// length and the live trapped gap (`P - C`): one 4 KiB APFS block.
+    static let journalGeometryToleranceBytes: UInt64 = 4_096
 
     /// Validates and canonicalizes a standard 36-character UUID string.
     /// Rejects truncated, empty, or malformed tokens so corrupted markers
@@ -77,42 +81,8 @@
       guard let normalized = normalizeUUID(uuid) else {
         throw AppleSiliconHostInspectionError.invalidHardwareProperty("kern.bootsessionuuid")
       }
-      try writeValue(normalized, toFileNamed: fileName, in: workingDirectory)
-    }
-
-    /// Rotates the prior `last-install-boot-session` value into
-    /// `previous-install-boot-session` before recording the current boot
-    /// session UUID in `last-install-boot-session`. This preserves the
-    /// previous boot identity for PR 2 engine resume checks while still
-    /// stamping `last-install-boot-session` immediately for `Remove Omarchy`.
-    static func rotateAndWrite(uuid: String, in workingDirectory: URL) throws {
-      guard let normalized = normalizeUUID(uuid) else {
-        throw AppleSiliconHostInspectionError.invalidHardwareProperty("kern.bootsessionuuid")
-      }
-      let previousValue: String
-      switch read(in: workingDirectory) {
-      case .present(let existing):
-        previousValue = existing
-      case .absent:
-        previousValue = "absent"
-      case .unreadable:
-        previousValue = "unreadable"
-      }
-      try writeValue(previousValue, toFileNamed: previousFileName, in: workingDirectory)
-      try writeValue(normalized, toFileNamed: fileName, in: workingDirectory)
-    }
-
-    private static func writeValue(
-      _ value: String,
-      toFileNamed name: String,
-      in workingDirectory: URL
-    ) throws {
-      let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
-      guard !trimmed.isEmpty else {
-        throw AppleSiliconHostInspectionError.invalidHardwareProperty("kern.bootsessionuuid")
-      }
-      let markerURL = workingDirectory.appendingPathComponent(name, isDirectory: false)
-      try writeRemovalRecord(Data((trimmed + "\n").utf8), to: markerURL, in: workingDirectory)
+      let markerURL = workingDirectory.appendingPathComponent(fileName, isDirectory: false)
+      try writeRemovalRecord(Data((normalized + "\n").utf8), to: markerURL, in: workingDirectory)
       _ = Darwin.chmod(markerURL.path, S_IRUSR | S_IWUSR)
     }
 
@@ -123,35 +93,82 @@
     }
 
     static func read(in workingDirectory: URL) -> MarkerReadResult {
-      readMarkerFile(named: fileName, in: workingDirectory)
+      let url = workingDirectory.appendingPathComponent(fileName, isDirectory: false)
+      switch readSmallRegularFile(at: url, maxBytes: 256) {
+      case .absent:
+        return .absent
+      case .unreadable:
+        return .unreadable
+      case .data(let data):
+        let raw = String(decoding: data, as: UTF8.self)
+        guard let normalized = normalizeUUID(raw) else { return .unreadable }
+        return .present(normalized)
+      }
     }
 
-    private static func readMarkerFile(
-      named name: String,
-      in workingDirectory: URL
-    ) -> MarkerReadResult {
-      let markerURL = workingDirectory.appendingPathComponent(name, isDirectory: false)
-      let fd = Darwin.open(markerURL.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
+    private enum SmallFileReadResult {
+      case data(Data)
+      case absent
+      case unreadable
+    }
+
+    private static func readSmallRegularFile(at url: URL, maxBytes: Int) -> SmallFileReadResult {
+      let fd = Darwin.open(url.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
       guard fd >= 0 else {
         return errno == ENOENT ? .absent : .unreadable
       }
       defer { Darwin.close(fd) }
+      guard let data = readAllBytes(from: fd, maxBytes: maxBytes, requiredOwner: nil) else {
+        return .unreadable
+      }
+      return .data(data)
+    }
+
+    private static func readAllBytes(
+      from fd: Int32,
+      maxBytes: Int,
+      requiredOwner: uid_t?,
+      requireModifiedBefore bootTime: Date? = nil
+    ) -> Data? {
       var status = stat()
       guard fstat(fd, &status) == 0,
         (status.st_mode & S_IFMT) == S_IFREG,
         status.st_size > 0,
-        status.st_size <= 256
+        status.st_size <= maxBytes
       else {
-        return .unreadable
+        return nil
       }
-      var buffer = [UInt8](repeating: 0, count: Int(status.st_size))
-      let count = buffer.withUnsafeMutableBytes {
-        Darwin.read(fd, $0.baseAddress, Int(status.st_size))
+      if let requiredOwner {
+        guard status.st_uid == requiredOwner, status.st_mode & 0o022 == 0 else {
+          return nil
+        }
       }
-      guard count == Int(status.st_size) else { return .unreadable }
-      let raw = String(decoding: buffer, as: UTF8.self)
-      guard let normalized = normalizeUUID(raw) else { return .unreadable }
-      return .present(normalized)
+      if let bootTime {
+        let modified = modificationDate(from: status)
+        guard modified < bootTime else { return nil }
+      }
+      let expected = Int(status.st_size)
+      var buffer = [UInt8](repeating: 0, count: expected)
+      var offset = 0
+      while offset < expected {
+        let count = buffer.withUnsafeMutableBytes { raw -> Int in
+          guard let base = raw.baseAddress else { return -1 }
+          return Darwin.read(fd, base.advanced(by: offset), expected - offset)
+        }
+        if count <= 0 {
+          if count < 0 && errno == EINTR { continue }
+          return nil
+        }
+        offset += count
+      }
+      return Data(buffer)
+    }
+
+    private static func modificationDate(from status: stat) -> Date {
+      Date(
+        timeIntervalSince1970: TimeInterval(status.st_mtimespec.tv_sec)
+          + TimeInterval(status.st_mtimespec.tv_nsec) / 1_000_000_000
+      )
     }
 
     private static func unlinkAndSyncFile(named name: String, in workingDirectory: URL) throws {
@@ -216,10 +233,7 @@
         guard fstatat(fd, name, &itemStat, AT_SYMLINK_NOFOLLOW) == 0 else {
           return .unreadable
         }
-        let modified = Date(
-          timeIntervalSince1970: TimeInterval(itemStat.st_mtimespec.tv_sec)
-            + TimeInterval(itemStat.st_mtimespec.tv_nsec) / 1_000_000_000
-        )
+        let modified = modificationDate(from: itemStat)
         if let existing = newest {
           if modified > existing { newest = modified }
         } else {
@@ -232,6 +246,114 @@
       return .empty
     }
 
+    /// Returns true if a root-owned (non-group/world-writable), pre-boot
+    /// (`mtime < bootTime`) execution journal in `execution-journals/<64-hex>.jsonl`
+    /// proves that an earlier Omarchy installer attempt started shrinking this
+    /// exact macOS partition by `geometry.trappedBytes` (`± 4 KiB`) and stopped
+    /// before `apfs-target-prepared` completed.
+    static func hasMatchingPreBootResizeJournal(
+      for geometry: TrappedSpaceGeometry,
+      before bootTime: Date,
+      in workingDirectory: URL,
+      owner: uid_t = 0
+    ) -> Bool {
+      let journalsDir = workingDirectory.appendingPathComponent(
+        executionJournalsDirectoryName, isDirectory: true
+      )
+      let folder = Darwin.open(journalsDir.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+      guard folder >= 0 else { return false }
+      defer { Darwin.close(folder) }
+      var dirStat = stat()
+      guard fstat(folder, &dirStat) == 0,
+        (dirStat.st_mode & S_IFMT) == S_IFDIR,
+        dirStat.st_uid == owner,
+        dirStat.st_mode & 0o022 == 0
+      else { return false }
+      let listing = Darwin.dup(folder)
+      guard listing >= 0, let stream = fdopendir(listing) else {
+        if listing >= 0 { Darwin.close(listing) }
+        return false
+      }
+      defer { closedir(stream) }
+
+      var journals = [String]()
+      while let entry = readdir(stream) {
+        let name = withUnsafeBytes(of: entry.pointee.d_name) {
+          String(decoding: $0.prefix(Int(entry.pointee.d_namlen)), as: UTF8.self)
+        }
+        if name.range(of: #"\A[a-f0-9]{64}\.jsonl\z"#, options: .regularExpression) != nil {
+          journals.append(name)
+        }
+        guard journals.count <= 128 else { return false }
+      }
+      for name in journals.sorted() {
+        let fileFD = openat(folder, name, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
+        guard fileFD >= 0 else { continue }
+        defer { Darwin.close(fileFD) }
+        guard
+          let transcript = readAllBytes(
+            from: fileFD,
+            maxBytes: 4 << 20,
+            requiredOwner: owner,
+            requireModifiedBefore: bootTime
+          )
+        else { continue }
+        if transcriptMatchesTrappedResize(transcript, geometry: geometry) {
+          return true
+        }
+      }
+      return false
+    }
+
+    static func transcriptMatchesTrappedResize(
+      _ data: Data,
+      geometry: TrappedSpaceGeometry
+    ) -> Bool {
+      guard let envelopes = try? EngineTranscriptDecoder().decode(data) else {
+        return false
+      }
+      var inventory: EngineInventoryMessage?
+      var plan: EnginePlanMessage?
+      var sawAPFSPreparationStarted = false
+      for envelope in envelopes {
+        switch envelope.message {
+        case .inspection:
+          break
+        case .inventory(let inv):
+          inventory = inv
+        case .plan(let msg):
+          plan = msg
+        case .event(let event):
+          if event.name == "apfs_preparation_started" {
+            sawAPFSPreparationStarted = true
+          }
+        case .checkpoint, .completion:
+          // Any checkpoint (including apfs-target-prepared) or completion means
+          // this journal did not stall during the macOS APFS shrink.
+          return false
+        }
+      }
+      guard sawAPFSPreparationStarted,
+        let inventory,
+        let plan,
+        plan.candidateKind == "resize",
+        plan.storeIdentifier == geometry.disk,
+        plan.sourceIdentifier == geometry.partitionIdentifier,
+        inventory.systemStoreIdentifier == geometry.disk,
+        let candidate = inventory.candidates.first(where: {
+          $0.kind == "resize" && $0.sourceIdentifier == geometry.partitionIdentifier
+        }),
+        candidate.offsetBytes == geometry.partitionOffset,
+        candidate.lengthBytes == geometry.partitionBytes
+      else {
+        return false
+      }
+      let trapped = geometry.trappedBytes
+      let diff =
+        plan.lengthBytes >= trapped ? plan.lengthBytes - trapped : trapped - plan.lengthBytes
+      return diff <= journalGeometryToleranceBytes
+    }
+
     enum ObservationReadResult: Equatable {
       case present(TrappedSpaceObservation)
       case absent
@@ -242,41 +364,31 @@
       let url = workingDirectory.appendingPathComponent(
         trappedObservationFileName, isDirectory: false
       )
-      let fd = Darwin.open(url.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
-      guard fd >= 0 else {
-        return errno == ENOENT ? .absent : .unreadable
-      }
-      defer { Darwin.close(fd) }
-      var status = stat()
-      guard fstat(fd, &status) == 0,
-        (status.st_mode & S_IFMT) == S_IFREG,
-        status.st_size > 0,
-        status.st_size <= 4096
-      else {
+      switch readSmallRegularFile(at: url, maxBytes: 4096) {
+      case .absent:
+        return .absent
+      case .unreadable:
         return .unreadable
-      }
-      var buffer = [UInt8](repeating: 0, count: Int(status.st_size))
-      let count = buffer.withUnsafeMutableBytes {
-        Darwin.read(fd, $0.baseAddress, Int(status.st_size))
-      }
-      guard count == Int(status.st_size),
-        let decoded = try? JSONDecoder().decode(TrappedSpaceObservation.self, from: Data(buffer)),
-        let normalizedUUID = normalizeUUID(decoded.bootSessionUUID),
-        !decoded.storeUUID.isEmpty,
-        decoded.partitionBytes > 0,
-        decoded.containerCeilingBytes > 0,
-        decoded.containerCeilingBytes < decoded.partitionBytes
-      else {
-        return .unreadable
-      }
-      return .present(
-        TrappedSpaceObservation(
-          bootSessionUUID: normalizedUUID,
-          storeUUID: decoded.storeUUID,
-          partitionBytes: decoded.partitionBytes,
-          containerCeilingBytes: decoded.containerCeilingBytes
+      case .data(let data):
+        guard
+          let decoded = try? JSONDecoder().decode(TrappedSpaceObservation.self, from: data),
+          let normalizedUUID = normalizeUUID(decoded.bootSessionUUID),
+          !decoded.storeUUID.isEmpty,
+          decoded.partitionBytes > 0,
+          decoded.containerCeilingBytes > 0,
+          decoded.containerCeilingBytes < decoded.partitionBytes
+        else {
+          return .unreadable
+        }
+        return .present(
+          TrappedSpaceObservation(
+            bootSessionUUID: normalizedUUID,
+            storeUUID: decoded.storeUUID,
+            partitionBytes: decoded.partitionBytes,
+            containerCeilingBytes: decoded.containerCeilingBytes
+          )
         )
-      )
+      }
     }
 
     static func writeTrappedObservation(
@@ -326,12 +438,14 @@
     let readBootTime: @Sendable () throws -> Date
     let readMarker: @Sendable (URL) -> InstallBootSessionMarker.MarkerReadResult
     let readNewestJournalMtime: @Sendable (URL) -> InstallBootSessionMarker.JournalMtimeResult
+    let matchesPreBootJournal: @Sendable (TrappedSpaceGeometry, Date, URL) -> Bool
     let readObservation: @Sendable (URL) -> InstallBootSessionMarker.ObservationReadResult
     let writeObservation: @Sendable (TrappedSpaceObservation, URL) throws -> Void
 
     init(
       workingDirectory: URL? = nil,
       activeResizeDetector: ActiveAPFSResizeDetector = ActiveAPFSResizeDetector(),
+      expectedJournalOwner: uid_t = 0,
       readBootSessionUUID: @escaping @Sendable () throws -> String =
         InstallBootSessionMarker.currentBootSessionUUID,
       readBootTime: @escaping @Sendable () throws -> Date =
@@ -341,6 +455,7 @@
       readNewestJournalMtime:
         @escaping @Sendable (URL) -> InstallBootSessionMarker.JournalMtimeResult =
         InstallBootSessionMarker.newestExecutionJournalMtime(in:),
+      matchesPreBootJournal: (@Sendable (TrappedSpaceGeometry, Date, URL) -> Bool)? = nil,
       readObservation:
         @escaping @Sendable (URL) -> InstallBootSessionMarker.ObservationReadResult =
         InstallBootSessionMarker.readTrappedObservation(in:),
@@ -355,6 +470,16 @@
       self.readBootTime = readBootTime
       self.readMarker = readMarker
       self.readNewestJournalMtime = readNewestJournalMtime
+      self.matchesPreBootJournal =
+        matchesPreBootJournal
+        ?? { geometry, bootTime, directory in
+          InstallBootSessionMarker.hasMatchingPreBootResizeJournal(
+            for: geometry,
+            before: bootTime,
+            in: directory,
+            owner: expectedJournalOwner
+          )
+        }
       self.readObservation = readObservation
       self.writeObservation = writeObservation
     }
@@ -364,7 +489,9 @@
     }
 
     func requireRebootBeforeTrappedSpaceRecovery(for geometry: TrappedSpaceGeometry) throws {
-      guard !geometry.storeUUID.isEmpty,
+      guard !geometry.disk.isEmpty,
+        !geometry.partitionIdentifier.isEmpty,
+        !geometry.storeUUID.isEmpty,
         geometry.partitionBytes > 0,
         geometry.containerCeilingBytes > 0,
         geometry.containerCeilingBytes < geometry.partitionBytes
@@ -424,26 +551,38 @@
         }
       }
 
-      // Exact geometry-bound reboot proof: authorize trapped-space recovery
-      // ONLY when this exact (storeUUID, partitionBytes, containerCeilingBytes)
-      // was already recorded on an earlier boot (`bootSessionUUID != currentUUID`).
-      // Pre-resize install logs cannot prove when an observed geometry arose, so
-      // any first-seen or changed trapped geometry is recorded durably for the
-      // current boot and requires a clean restart before repair.
-      switch readObservation(workingDirectory) {
+      // Corrupted or tampered observation files fail closed before any positive proof.
+      let observationResult = readObservation(workingDirectory)
+      let existingObservation: TrappedSpaceObservation?
+      switch observationResult {
       case .unreadable:
         throw RemovalFailure(message: RemovalText.rebootStateUnverifiable)
       case .present(let observation):
-        if observation.geometry == geometry {
-          if observation.bootSessionUUID == currentUUID {
-            throw RemovalFailure(message: RemovalText.restartRequiredBeforeTrappedSpaceRecovery)
-          }
+        if observation.matches(geometry), observation.bootSessionUUID != currentUUID {
           return
         }
+        existingObservation = observation
       case .absent:
-        break
+        existingObservation = nil
       }
 
+      // Single-reboot proof for Omarchy installer stalls: authorize on the first
+      // post-reboot attempt when a root-owned pre-boot execution journal proves
+      // an earlier installer attempt started shrinking this exact partition by
+      // `P - C` (± 4 KiB) without completing `apfs-target-prepared`.
+      if matchesPreBootJournal(geometry, bootTime, workingDirectory) {
+        return
+      }
+
+      // Fallback for external/unknown trapped geometry (for example a stalled
+      // Disk Utility or manual diskutil resize): record the observed geometry
+      // durably on this boot and require one clean restart before repair.
+      if let existingObservation,
+        existingObservation.matches(geometry),
+        existingObservation.bootSessionUUID == currentUUID
+      {
+        throw RemovalFailure(message: RemovalText.restartRequiredBeforeTrappedSpaceRecovery)
+      }
       let observation = TrappedSpaceObservation(
         bootSessionUUID: currentUUID,
         storeUUID: geometry.storeUUID,

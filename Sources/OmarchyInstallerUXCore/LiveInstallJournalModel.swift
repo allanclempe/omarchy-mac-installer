@@ -33,7 +33,6 @@
     public private(set) var completion: EngineCompletionOutcome?
     public private(set) var lastEventName: String?
     public private(set) var planCandidateKind: String?
-    public private(set) var targetMacOSContainerBytes: UInt64?
     public private(set) var feed = [JournalFeedLine]()
 
     public init() {}
@@ -66,7 +65,6 @@
       completion = nil
       lastEventName = nil
       planCandidateKind = nil
-      targetMacOSContainerBytes = nil
       feed = []
     }
 
@@ -115,8 +113,7 @@
         feed: feed,
         degraded: degraded,
         startedAt: startedAt,
-        isShrinkingMacOS: isShrinkingMacOS,
-        targetMacOSContainerBytes: targetMacOSContainerBytes
+        isShrinkingMacOS: isShrinkingMacOS
       )
     }
 
@@ -136,17 +133,6 @@
       checkpoints = validated.checkpoints
       completion = validated.completion
       planCandidateKind = validated.plan?.candidateKind
-      if let plan = validated.plan,
-        plan.candidateKind == "resize",
-        let candidate = validated.inventory?.candidates.first(where: {
-          $0.kind == "resize" && $0.sourceIdentifier == plan.sourceIdentifier
-        }),
-        candidate.lengthBytes > plan.lengthBytes
-      {
-        targetMacOSContainerBytes = candidate.lengthBytes - plan.lengthBytes
-      } else {
-        targetMacOSContainerBytes = nil
-      }
       rebuildFeed()
     }
 
