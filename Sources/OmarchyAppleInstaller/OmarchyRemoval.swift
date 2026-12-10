@@ -1016,6 +1016,14 @@
         }
         do {
           try disks.setMacOSStartup(snapshot, nextOnly: true, authorization: authorization)
+        } catch let failure as RemovalFailure
+          where failure.message == RemovalText.activeResizeRunning
+        {
+          throw RemovalFailure(
+            message:
+              "\(RemovalText.activeResizeRunningStopped) macOS accepted the startup disk change for “\(name)”, but its one-time next-startup override couldn’t be cleared safely before verifying no disk resize is running. Nothing was deleted.",
+            complete: true
+          )
         } catch {
           let reason = (error as? RemovalStartupRefusal)?.reason ?? error.localizedDescription
           throw RemovalFailure(

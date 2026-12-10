@@ -402,7 +402,11 @@
     func setMacOSStartup(
       _ snapshot: RemovalSnapshot, nextOnly: Bool, authorization: MachineOwnerAuthorization
     ) throws {
-      _ = try bootedGroup(snapshot)
+      try preCommand {
+        try requireNoActiveResize()
+        _ = try bootedGroup(snapshot)
+        try requireNoActiveResize()
+      }
       let arguments =
         ["--mount", "/", "--setBoot"] + (nextOnly ? ["--nextonly"] : [])
         + ["--user", authorization.username, "--stdinpass"]
@@ -453,26 +457,26 @@
     }
 
     func growLimit(_ macOS: RemovalPartition, disk: String) throws -> UInt64 {
+      try requireNoActiveResize()
       try requireIdentity(macOS, disk: disk)
+      try requireNoActiveResize()
       let limits = try plist(["apfs", "resizeContainer", macOS.identifier, "limits", "-plist"])
       return try number(limits, "MaximumSize")
     }
 
     func deleteContainer(_ stub: RemovalPartition, disk: String) throws {
       try preCommand {
-        guard !effectiveSafetyProbe.hasActiveResizeProcess() else {
-          throw RemovalFailure(message: RemovalText.activeResizeRunning)
-        }
+        try requireNoActiveResize()
         try requireIdentity(stub, disk: disk)
+        try requireNoActiveResize()
       }
       try mutate(["apfs", "deleteContainer", stub.identifier])
     }
     func erasePartition(_ partition: RemovalPartition, disk: String) throws {
       try preCommand {
-        guard !effectiveSafetyProbe.hasActiveResizeProcess() else {
-          throw RemovalFailure(message: RemovalText.activeResizeRunning)
-        }
+        try requireNoActiveResize()
         try requireIdentity(partition, disk: disk)
+        try requireNoActiveResize()
       }
       try mutate(["eraseVolume", "free", "none", partition.identifier])
     }
@@ -484,10 +488,9 @@
       disk: String
     ) throws {
       try preCommand {
-        guard !effectiveSafetyProbe.hasActiveResizeProcess() else {
-          throw RemovalFailure(message: RemovalText.activeResizeRunning)
-        }
+        try requireNoActiveResize()
         try requireIdentity(macOS, disk: disk)
+        try requireNoActiveResize()
         let live = try liveContainerState(for: macOS)
         guard !expectedContainerUUID.isEmpty,
           live.uuid.uppercased() == expectedContainerUUID.uppercased(),
@@ -498,6 +501,7 @@
         else {
           throw RemovalFailure(message: "macOS storage changed before resizing. Removal stopped.")
         }
+        try requireNoActiveResize()
       }
       try mutate(["apfs", "resizeContainer", macOS.identifier, String(bytes)])
     }
@@ -508,10 +512,9 @@
       disk: String
     ) throws {
       try preCommand {
-        guard !effectiveSafetyProbe.hasActiveResizeProcess() else {
-          throw RemovalFailure(message: RemovalText.activeResizeRunning)
-        }
+        try requireNoActiveResize()
         try requireIdentity(macOS, disk: disk)
+        try requireNoActiveResize()
         let live = try liveContainerState(for: macOS)
         guard !expectedContainerUUID.isEmpty,
           live.uuid.uppercased() == expectedContainerUUID.uppercased()
@@ -521,8 +524,15 @@
         if let expectedCeiling, live.ceiling != expectedCeiling {
           throw RemovalFailure(message: "macOS storage changed before resizing. Removal stopped.")
         }
+        try requireNoActiveResize()
       }
       try mutate(["apfs", "resizeContainer", macOS.identifier, "0"])
+    }
+
+    private func requireNoActiveResize() throws {
+      guard !effectiveSafetyProbe.hasActiveResizeProcess() else {
+        throw RemovalFailure(message: RemovalText.activeResizeRunning)
+      }
     }
 
     /// Wraps read-only mutation-boundary checks that run strictly before
