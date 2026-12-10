@@ -148,16 +148,23 @@ final class ResizeActivityMonitor {
     }
   }
 
+  struct PreGPTChain: Equatable, Sendable {
+    let ids: Set<UInt64>
+    /// True only when the IOKit walk reached `IOGUIDPartitionScheme` or
+    /// `IOBlockStorageDriver` without any `IORegistryEntry` failure or hop limit.
+    let complete: Bool
+  }
+
   /// Classifies whether `storeIdentifier` (for example `disk0s2` or `disk3`)
   /// resolves in IOKit to the boot macOS APFS container or its underlying
   /// physical store partition (stopping before `IOGUIDPartitionScheme` so
   /// sibling partitions on `disk0` and external drives classify as `.nonBootDisk`),
-  /// returning `.unknown` whenever `statfs` or IOKit resolution fails rather than
-  /// misclaiming a non-boot disk. Uses zero `diskutil` calls.
+  /// returning `.unknown` whenever `statfs` fails or either IOKit walk is
+  /// empty/incomplete rather than misclaiming a non-boot disk. Uses zero `diskutil` calls.
   nonisolated static func classifyTarget(
     _ storeIdentifier: String?,
     bootDiskResolver: () -> String? = bootDataContainerDisk,
-    preGPTChainResolver: (String) -> Set<UInt64> = preGPTRegistryEntryIDs(forBSDName:)
+    preGPTChainResolver: (String) -> PreGPTChain = preGPTRegistryChain(forBSDName:)
   ) -> ActiveResizeTargetKind {
     guard let targetBSD = normalizeBSDName(storeIdentifier),
       let bootDisk = bootDiskResolver()
@@ -165,19 +172,27 @@ final class ResizeActivityMonitor {
     if targetBSD == bootDisk {
       return .bootContainer
     }
-    let bootPreGPTIDs = preGPTChainResolver(bootDisk)
-    let targetPreGPTIDs = preGPTChainResolver(targetBSD)
-    guard !bootPreGPTIDs.isEmpty, !targetPreGPTIDs.isEmpty else {
+    let bootChain = preGPTChainResolver(bootDisk)
+    let targetChain = preGPTChainResolver(targetBSD)
+    if !bootChain.ids.isDisjoint(with: targetChain.ids) {
+      return .bootContainer
+    }
+    guard bootChain.complete, targetChain.complete,
+      !bootChain.ids.isEmpty, !targetChain.ids.isEmpty
+    else {
       return .unknown
     }
-    return bootPreGPTIDs.isDisjoint(with: targetPreGPTIDs) ? .nonBootDisk : .bootContainer
+    return .nonBootDisk
   }
 
-  private nonisolated static func preGPTRegistryEntryIDs(forBSDName bsdName: String) -> Set<UInt64>
-  {
-    guard let matching = IOBSDNameMatching(kIOMainPortDefault, 0, bsdName) else { return [] }
+  private nonisolated static func preGPTRegistryChain(forBSDName bsdName: String) -> PreGPTChain {
+    guard let matching = IOBSDNameMatching(kIOMainPortDefault, 0, bsdName) else {
+      return PreGPTChain(ids: [], complete: false)
+    }
     let media = IOServiceGetMatchingService(kIOMainPortDefault, matching)
-    guard media != 0 else { return [] }
+    guard media != 0 else {
+      return PreGPTChain(ids: [], complete: false)
+    }
     defer { IOObjectRelease(media) }
 
     var ids = Set<UInt64>()
@@ -185,24 +200,27 @@ final class ResizeActivityMonitor {
     IOObjectRetain(current)
     defer { IOObjectRelease(current) }
 
-    for _ in 0..<8 {
+    for _ in 0..<16 {
       if IOObjectConformsTo(current, "IOGUIDPartitionScheme") != 0
         || IOObjectConformsTo(current, "IOBlockStorageDriver") != 0
       {
-        break
+        return PreGPTChain(ids: ids, complete: true)
       }
       var entryID: UInt64 = 0
-      if IORegistryEntryGetRegistryEntryID(current, &entryID) == KERN_SUCCESS {
-        ids.insert(entryID)
+      guard IORegistryEntryGetRegistryEntryID(current, &entryID) == KERN_SUCCESS else {
+        return PreGPTChain(ids: ids, complete: false)
       }
+      ids.insert(entryID)
       var parent: io_registry_entry_t = 0
       guard IORegistryEntryGetParentEntry(current, kIOServicePlane, &parent) == KERN_SUCCESS,
         parent != 0
-      else { break }
+      else {
+        return PreGPTChain(ids: ids, complete: false)
+      }
       IOObjectRelease(current)
       current = parent
     }
-    return ids
+    return PreGPTChain(ids: ids, complete: false)
   }
 
   private nonisolated static func bootDataContainerDisk() -> String? {

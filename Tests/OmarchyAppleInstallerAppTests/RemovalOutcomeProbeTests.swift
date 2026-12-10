@@ -110,35 +110,65 @@
         ResizeActivityMonitor.classifyTarget(
           "/dev/disk3",
           bootDiskResolver: { "disk3" },
-          preGPTChainResolver: { _ in [] }
+          preGPTChainResolver: { _ in .init(ids: [], complete: false) }
         ),
         .bootContainer
       )
-      // Shared pre-GPT IOKit registry entry (boot physical store disk0s2) -> .bootContainer.
+      // Shared pre-GPT IOKit registry entry (boot physical store disk0s2) -> .bootContainer,
+      // even if one walk stopped early after hitting the shared ancestor.
       XCTAssertEqual(
         ResizeActivityMonitor.classifyTarget(
           "disk0s2",
           bootDiskResolver: { "disk3" },
-          preGPTChainResolver: { bsd in bsd == "disk3" ? [10, 20] : [20, 30] }
+          preGPTChainResolver: { bsd in
+            bsd == "disk3"
+              ? .init(ids: [10, 20], complete: true) : .init(ids: [20, 30], complete: false)
+          }
         ),
         .bootContainer
       )
-      // Disjoint non-empty IOKit pre-GPT chains -> confirmed .nonBootDisk.
+      // Two COMPLETE, disjoint, non-empty IOKit pre-GPT chains -> confirmed .nonBootDisk.
       XCTAssertEqual(
         ResizeActivityMonitor.classifyTarget(
           "disk5s2",
           bootDiskResolver: { "disk3" },
-          preGPTChainResolver: { bsd in bsd == "disk3" ? [10, 20] : [99] }
+          preGPTChainResolver: { bsd in
+            bsd == "disk3"
+              ? .init(ids: [10, 20], complete: true) : .init(ids: [99], complete: true)
+          }
         ),
         .nonBootDisk
       )
-      // Lookup failure (missing boot disk, missing target, or empty IOKit chain)
-      // MUST return .unknown rather than falsely claiming .nonBootDisk.
+      // Partial / truncated walk on EITHER side with disjoint IDs MUST return
+      // .unknown rather than falsely claiming .nonBootDisk.
+      XCTAssertEqual(
+        ResizeActivityMonitor.classifyTarget(
+          "disk0s2",
+          bootDiskResolver: { "disk3" },
+          preGPTChainResolver: { bsd in
+            bsd == "disk3"
+              ? .init(ids: [10], complete: false) : .init(ids: [30], complete: true)
+          }
+        ),
+        .unknown
+      )
+      XCTAssertEqual(
+        ResizeActivityMonitor.classifyTarget(
+          "disk0s2",
+          bootDiskResolver: { "disk3" },
+          preGPTChainResolver: { bsd in
+            bsd == "disk3"
+              ? .init(ids: [10, 20], complete: true) : .init(ids: [30], complete: false)
+          }
+        ),
+        .unknown
+      )
+      // Missing boot disk or empty chain -> .unknown.
       XCTAssertEqual(
         ResizeActivityMonitor.classifyTarget(
           "disk0s2",
           bootDiskResolver: { nil },
-          preGPTChainResolver: { _ in [1] }
+          preGPTChainResolver: { _ in .init(ids: [1], complete: true) }
         ),
         .unknown
       )
@@ -146,15 +176,10 @@
         ResizeActivityMonitor.classifyTarget(
           "disk0s2",
           bootDiskResolver: { "disk3" },
-          preGPTChainResolver: { bsd in bsd == "disk3" ? [] : [20] }
-        ),
-        .unknown
-      )
-      XCTAssertEqual(
-        ResizeActivityMonitor.classifyTarget(
-          "disk0s2",
-          bootDiskResolver: { "disk3" },
-          preGPTChainResolver: { bsd in bsd == "disk3" ? [10, 20] : [] }
+          preGPTChainResolver: { bsd in
+            bsd == "disk3"
+              ? .init(ids: [], complete: false) : .init(ids: [20], complete: true)
+          }
         ),
         .unknown
       )

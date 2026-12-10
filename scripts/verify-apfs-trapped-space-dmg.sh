@@ -31,9 +31,9 @@ image_created=0
 verified_attached_disk=""
 
 # Exit codes:
-#   0 = hdiutil info confirmed candidate_id is attached to image_path
-#   1 = hdiutil info succeeded and confirmed candidate_id is NOT attached
-#   2 = hdiutil info failed; attachment state is unknown
+#   0  = hdiutil info confirmed candidate_id is attached to image_path
+#   10 = hdiutil info returned a validated inventory and candidate_id is NOT attached
+#   anything else (1, 2, ...) = hdiutil info or inventory validation failed (unknown)
 disk_matches_image() {
   local candidate_id="$1"
   python3 - "$candidate_id" "$image_path" <<'PY'
@@ -42,28 +42,44 @@ import plistlib
 import subprocess
 import sys
 
-disk_id = sys.argv[1].removeprefix("/dev/")
-expected_image = os.path.realpath(sys.argv[2])
 try:
+    disk_id = sys.argv[1].removeprefix("/dev/")
+    expected_image = os.path.realpath(sys.argv[2])
     info = plistlib.loads(subprocess.check_output(["hdiutil", "info", "-plist"]))
+    if not isinstance(info, dict) or "images" not in info or not isinstance(info["images"], list):
+        raise SystemExit(2)
+    for image in info["images"]:
+        if not isinstance(image, dict):
+            raise SystemExit(2)
+        path = image.get("image-path")
+        if path is not None and not isinstance(path, str):
+            raise SystemExit(2)
+        entities = image.get("system-entities")
+        if entities is not None and not isinstance(entities, list):
+            raise SystemExit(2)
+        if not path or os.path.realpath(path) != expected_image:
+            continue
+        for entity in entities or []:
+            if not isinstance(entity, dict):
+                raise SystemExit(2)
+            raw_dev = entity.get("dev-entry")
+            if raw_dev is not None and not isinstance(raw_dev, str):
+                raise SystemExit(2)
+            dev = (raw_dev or "").removeprefix("/dev/")
+            if dev == disk_id:
+                raise SystemExit(0)
+    raise SystemExit(10)
+except SystemExit:
+    raise
 except Exception:
     raise SystemExit(2)
-for image in info.get("images", []):
-    path = image.get("image-path")
-    if not path or os.path.realpath(path) != expected_image:
-        continue
-    for entity in image.get("system-entities", []):
-        dev = (entity.get("dev-entry") or "").removeprefix("/dev/")
-        if dev == disk_id:
-            raise SystemExit(0)
-raise SystemExit(1)
 PY
 }
 
 # Exit codes:
-#   0 = hdiutil info confirmed image_path still has at least one attachment
-#   1 = hdiutil info succeeded and confirmed image_path has NO attachment
-#   2 = hdiutil info failed; attachment state is unknown
+#   0  = hdiutil info confirmed image_path still has at least one attachment
+#   10 = hdiutil info returned a validated inventory and image_path has NO attachment
+#   anything else (1, 2, ...) = hdiutil info or inventory validation failed (unknown)
 image_has_attachment() {
   python3 - "$image_path" <<'PY'
 import os
@@ -71,16 +87,24 @@ import plistlib
 import subprocess
 import sys
 
-expected_image = os.path.realpath(sys.argv[1])
 try:
+    expected_image = os.path.realpath(sys.argv[1])
     info = plistlib.loads(subprocess.check_output(["hdiutil", "info", "-plist"]))
+    if not isinstance(info, dict) or "images" not in info or not isinstance(info["images"], list):
+        raise SystemExit(2)
+    for image in info["images"]:
+        if not isinstance(image, dict):
+            raise SystemExit(2)
+        path = image.get("image-path")
+        if path is not None and not isinstance(path, str):
+            raise SystemExit(2)
+        if path and os.path.realpath(path) == expected_image:
+            raise SystemExit(0)
+    raise SystemExit(10)
+except SystemExit:
+    raise
 except Exception:
     raise SystemExit(2)
-for image in info.get("images", []):
-    path = image.get("image-path")
-    if path and os.path.realpath(path) == expected_image:
-        raise SystemExit(0)
-raise SystemExit(1)
 PY
 }
 
@@ -102,9 +126,9 @@ cleanup() {
         detach_ok=0
         echo "Warning: failed to detach $verified_attached_disk; preserving $work_dir" >&2
       fi
-    elif (( match_rc != 1 )); then
+    elif (( match_rc != 10 )); then
       detach_ok=0
-      echo "Warning: could not verify attachment of $verified_attached_disk (hdiutil info failed); preserving $work_dir" >&2
+      echo "Warning: could not verify attachment of $verified_attached_disk (rc=$match_rc); preserving $work_dir" >&2
     fi
   fi
   if (( detach_ok == 1 && image_created == 1 )); then
@@ -113,7 +137,7 @@ cleanup() {
     image_has_attachment >/dev/null 2>&1
     attached_rc=$?
     set -e
-    if (( attached_rc != 1 )); then
+    if (( attached_rc != 10 )); then
       detach_ok=0
       echo "Warning: could not confirm $image_path is detached (rc=$attached_rc); preserving $work_dir" >&2
     fi

@@ -2638,6 +2638,7 @@
         let service = server(root: root, disk: disk)
         let review = try await service.removal(ticketID: nil, confirmation: "", authorization: nil)
         let ticket = try XCTUnwrap(review.ticket)
+        disk.snapshotCalls = 0
         disk.activeResizeAfterOperations = 1
         let reply = try await service.removal(
           ticketID: ticket.id, confirmation: ticket.confirmation, authorization: authorization()
@@ -2645,6 +2646,9 @@
         XCTAssertFalse(reply.completed)
         XCTAssertTrue(reply.requiresReview)
         XCTAssertEqual(disk.operations.count, 1)
+        // Only the execute() entry snapshot and index-0 pre-delete snapshot ran;
+        // post-delete validation refused immediately without issuing snapshot().
+        XCTAssertEqual(disk.snapshotCalls, 2)
         XCTAssertFalse(reply.message.contains("Nothing was changed."))
         XCTAssertTrue(reply.message.contains(RemovalText.activeResizeRunningStopped))
         let recordURL = root.appendingPathComponent("removal-\(ticket.id.uuidString).json")
@@ -2652,11 +2656,13 @@
       }
 
       // Active resize starting during evidence recheck before the first deletion
-      // refuses before writing any journal record or deleting any partition.
+      // refuses before modifying the startup disk, writing a journal, or deleting.
       do {
         let root = try temporaryDirectory()
         defer { try? FileManager.default.removeItem(at: root) }
         let disk = FakeRemovalDisk(F.converged(), install: F.convergedInstall)
+        disk.startupState = .other("Omarchy")
+        disk.startupAfterSet = [.success(.macOS)]
         let service = server(root: root, disk: disk)
         let review = try await service.removal(ticketID: nil, confirmation: "", authorization: nil)
         let ticket = try XCTUnwrap(review.ticket)
@@ -2666,6 +2672,7 @@
         )
         XCTAssertFalse(reply.completed)
         XCTAssertFalse(reply.requiresReview)
+        XCTAssertTrue(disk.startupWrites.isEmpty)
         XCTAssertTrue(disk.operations.isEmpty)
         let recordURL = root.appendingPathComponent("removal-\(ticket.id.uuidString).json")
         XCTAssertFalse(FileManager.default.fileExists(atPath: recordURL.path))

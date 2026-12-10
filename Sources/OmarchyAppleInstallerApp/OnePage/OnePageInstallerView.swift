@@ -311,14 +311,6 @@ struct OnePageInstallerView: View {
       Button(PlainLanguage.checkAgain) { Task { await recheck() } }
         .omarchySecondaryButton()
         .disabled(session.isBusy)
-      if session.canUpdateHelper {
-        Button(PlainLanguage.updateServiceAction) {
-          session.presentHelperUpdateCredentials()
-        }
-        .omarchyPrimaryButton()
-        .disabled(session.isBusy)
-        .keyboardShortcut(.defaultAction)
-      }
 
     case .welcome:
       Button(PlainLanguage.checkContinue) { Task { await session.continueToPlan() } }
@@ -1135,35 +1127,26 @@ private struct RelaunchResizeMonitorPanel: View {
               .font(OmarchyTheme.technical)
               .foregroundStyle(OmarchyTheme.secondaryText)
               if monitor.watchedResizeState == .running,
-                PlainLanguage.shouldShowResizeEscalation(elapsed: elapsed)
+                PlainLanguage.shouldShowResizeEscalation(elapsed: elapsed),
+                let store = activeWork.activeResizeStoreIdentifier
               {
-                switch (activeWork.activeResizeTarget, activeWork.activeResizeTargetBytes) {
-                case (.bootContainer, .some):
+                switch activeWork.activeResizeTarget {
+                case .bootContainer:
                   ResizeExtendedWaitBanner(
-                    guidance: PlainLanguage.relaunchResizeExtendedWaitGuidance
+                    guidance: PlainLanguage.bootContainerResizeExtendedWaitGuidance(
+                      storeIdentifier: store
+                    )
                   )
-                case (.bootContainer, .none):
-                  if let store = activeWork.activeResizeStoreIdentifier {
-                    Text(
-                      PlainLanguage.bootContainerGrowExtendedWaitGuidance(storeIdentifier: store)
-                    )
+                case .nonBootDisk:
+                  Text(PlainLanguage.externalResizeExtendedWaitGuidance(storeIdentifier: store))
                     .font(OmarchyTheme.detail)
                     .foregroundStyle(OmarchyTheme.secondaryText)
-                  }
-                case (.nonBootDisk, _):
-                  if let store = activeWork.activeResizeStoreIdentifier {
-                    Text(PlainLanguage.externalResizeExtendedWaitGuidance(storeIdentifier: store))
-                      .font(OmarchyTheme.detail)
-                      .foregroundStyle(OmarchyTheme.secondaryText)
-                  }
-                case (.unknown, _):
-                  if let store = activeWork.activeResizeStoreIdentifier {
-                    Text(
-                      PlainLanguage.unknownTargetResizeExtendedWaitGuidance(storeIdentifier: store)
-                    )
-                    .font(OmarchyTheme.detail)
-                    .foregroundStyle(OmarchyTheme.secondaryText)
-                  }
+                case .unknown:
+                  Text(
+                    PlainLanguage.unknownTargetResizeExtendedWaitGuidance(storeIdentifier: store)
+                  )
+                  .font(OmarchyTheme.detail)
+                  .foregroundStyle(OmarchyTheme.secondaryText)
                 }
               }
             }

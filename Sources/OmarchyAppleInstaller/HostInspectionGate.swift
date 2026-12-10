@@ -41,9 +41,8 @@
       }
       // Strictly fail closed unless the running helper confirms via XPC that no
       // in-process job (credential validation, package import, install, or
-      // removal) is active. Older helpers that cannot answer this call are
-      // replaced through the dedicated Update Service flow rather than bypassed
-      // into host disk inspection.
+      // removal) is active. Never bypass an unverified running daemon into host
+      // disk inspection or unload it while an in-process job may still be running.
       guard let reply = await finalizationQuery() else {
         return .unknown
       }
@@ -121,9 +120,7 @@
     /// apfs resizeContainer`) is active. Zero `diskutil` calls were made.
     case activeWork(helperWorking: Bool, activeResize: ActiveAPFSResizeProcess?)
     /// Could not verify whether background work is running; retryable.
-    /// `resizeProbeClear` is true only when `ActiveAPFSResizeDetector` confirmed
-    /// `.none` (no active resize and process probe succeeded).
-    case helperWorkUnknown(resizeProbeClear: Bool)
+    case helperWorkUnknown
     /// Host inspection found `CapacityCeiling < PhysicalStore.Size` (trapped APFS
     /// space). The engine inspection runner was skipped to avoid crashing into a
     /// generic compatibility error.
@@ -197,13 +194,13 @@
         if let active = resizeState.firstActiveProcess {
           return .activeWork(helperWorking: false, activeResize: active)
         }
-        return .helperWorkUnknown(resizeProbeClear: resizeState == .none)
+        return .helperWorkUnknown
       case .idle:
         switch resizeState {
         case .active(let processes, _):
           return .activeWork(helperWorking: false, activeResize: processes.first)
         case .probeFailed:
-          return .helperWorkUnknown(resizeProbeClear: false)
+          return .helperWorkUnknown
         case .none:
           break
         }

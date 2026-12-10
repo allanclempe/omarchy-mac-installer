@@ -98,12 +98,10 @@
     }
 
     func testUnknownWorkStateOrFailedProcessProbeFailsClosedAsRetryable() async throws {
-      for (work, resize, expectedClear) in [
-        (InstallerHelperWorkObservation.unknown, ActiveAPFSResizeDetectionResult.none, true),
-        (
-          InstallerHelperWorkObservation.unknown, ActiveAPFSResizeDetectionResult.probeFailed, false
-        ),
-        (InstallerHelperWorkObservation.idle, ActiveAPFSResizeDetectionResult.probeFailed, false),
+      for (work, resize) in [
+        (InstallerHelperWorkObservation.unknown, ActiveAPFSResizeDetectionResult.none),
+        (InstallerHelperWorkObservation.unknown, ActiveAPFSResizeDetectionResult.probeFailed),
+        (InstallerHelperWorkObservation.idle, ActiveAPFSResizeDetectionResult.probeFailed),
       ] {
         let counts = CallCounter()
         let gate = HostInspectionGate(
@@ -123,7 +121,7 @@
           engineUnavailableMessage: "unavailable",
           engineIdentityMismatchMessage: "mismatch"
         )
-        XCTAssertEqual(outcome, .helperWorkUnknown(resizeProbeClear: expectedClear))
+        XCTAssertEqual(outcome, .helperWorkUnknown)
         XCTAssertEqual(counts.hostCalls, 0)
         XCTAssertEqual(counts.engineCalls, 0)
       }

@@ -144,7 +144,6 @@
 
     private let environment: any InstallerEnvironment
     private var retrySheet = CredentialSheetState.hidden
-    private var helperUpdateSheet = CredentialSheetState.hidden
     private var installStartedAt = Date()
     /// The last successfully inspected host, kept so a re-plan that surfaces
     /// an existing install can still name the Mac it refused.
@@ -200,19 +199,7 @@
       if case .awaitingInstall(_, _, let sheet) = phase {
         return sheet
       }
-      if case .presented = helperUpdateSheet {
-        return helperUpdateSheet
-      }
       return retrySheet
-    }
-
-    public var canUpdateHelper: Bool {
-      guard case .unsupported(let failure) = phase,
-        failure.device?.helperUpdateAvailable == true
-      else {
-        return false
-      }
-      return canInspect && credentialSheet.context == nil
     }
 
     /// Preserved verbatim from `canStartInstallation`: every conjunct still has
@@ -267,8 +254,6 @@
         recoveryAccount = nil
         if let activeWork = host.activeWork {
           phase = .unsupported(PlainLanguage.activeWork(activeWork).on(host))
-        } else if host.helperUpdateAvailable {
-          phase = .unsupported(PlainLanguage.outdatedHelperBlocked.on(host))
         } else if host.workStateUnknown {
           phase = .unsupported(PlainLanguage.workStateUnknown.on(host))
         } else if let trapped = host.trappedContainer {
@@ -551,22 +536,6 @@
       )
     }
 
-    /// Presents the administrator credential sheet solely to replace an older
-    /// privileged helper that could not be queried for in-process work, without
-    /// running ordinary host disk inspection first.
-    public func presentHelperUpdateCredentials() {
-      guard canUpdateHelper else {
-        return
-      }
-      helperUpdateSheet = .presented(
-        CredentialSheetContext(
-          kind: .updateHelper,
-          bindingDigest: "",
-          mentionsBackgroundItem: true
-        )
-      )
-    }
-
     /// Run by the credential sheet as it appears: asks the helper itself and,
     /// when the person switched it off in Login Items, tells the sheet so it
     /// can offer to turn it back on before the password is typed.
@@ -583,17 +552,14 @@
       let marked = current.withHelperSwitchedOff()
       if case .awaitingInstall(let plan, let shown, .presented) = phase {
         phase = .awaitingInstall(plan, helper: shown, sheet: .presented(marked))
-      } else if case .presented = helperUpdateSheet {
-        helperUpdateSheet = .presented(marked)
       } else if case .presented = retrySheet {
         retrySheet = .presented(marked)
       }
     }
 
     public func dismissCredentials() {
-      guard !isExecuting, credentialSheet.context?.isVerifying != true else { return }
+      guard !isExecuting else { return }
       retrySheet = .hidden
-      helperUpdateSheet = .hidden
       guard case .awaitingInstall(let plan, let helper, _) = phase else {
         return
       }
@@ -604,10 +570,6 @@
 
     public func submit(_ authorization: MachineOwnerAuthorization) async {
       guard !isExecuting, let context = credentialSheet.context else {
-        return
-      }
-      if context.kind == .updateHelper {
-        await submitHelperUpdate(authorization, context: context)
         return
       }
       switch context.kind {
@@ -636,8 +598,6 @@
           )
           return
         }
-      case .updateHelper:
-        return
       }
       // Every submission starts an engine that hasn't reported exiting yet.
       engineExitedAfterStarting = false
@@ -703,44 +663,6 @@
         drainJournal(receivedJournal)
         operationID = UUID()
         handleExecutionFailure(error, context: context, plan: plan, helper: helper)
-      }
-    }
-
-    private func submitHelperUpdate(
-      _ authorization: MachineOwnerAuthorization,
-      context: CredentialSheetContext
-    ) async {
-      guard !isBusy, !isExecuting, !hasExecutionStarted else {
-        return
-      }
-      helperUpdateSheet = .presented(context.verifying())
-      isBusy = true
-      do {
-        try await environment.ensureHelper(
-          authorization, reenablingSwitchedOff: context.helperSwitchedOff)
-        helperUpdateSheet = .hidden
-        isBusy = false
-        refreshHelperStatus()
-        await inspect()
-      } catch let submission as EngineXPCSubmissionError
-        where submission == .machineOwnerCredentialsRejected
-      {
-        isBusy = false
-        helperUpdateSheet = .presented(context.failed(.credentialsRejected))
-      } catch let setup as InstallerHelperSetupError {
-        isBusy = false
-        let sheetError: CredentialSheetError =
-          switch setup {
-          case .cancelled: .helperSetupCancelled
-          case .switchedOff: .helperSwitchedOff
-          case .busy: .helperBusy
-          case .notAdministrator: .notAdministrator
-          case .unavailable, .failed: .helperSetupFailed
-          }
-        helperUpdateSheet = .presented(context.failed(sheetError))
-      } catch {
-        isBusy = false
-        helperUpdateSheet = .presented(context.failed(.helperSetupFailed))
       }
     }
 
@@ -1075,7 +997,6 @@
       stagingProgress = [:]
       journal.reset()
       retrySheet = .hidden
-      helperUpdateSheet = .hidden
       hasExecutionStarted = false
       recoveryRetryAvailable = false
       isExecuting = false
@@ -1093,7 +1014,6 @@
       stagingProgress = [:]
       journal.reset()
       retrySheet = .hidden
-      helperUpdateSheet = .hidden
       hasExecutionStarted = false
       recoveryRetryAvailable = false
       isExecuting = false

@@ -716,6 +716,9 @@
             throw RemovalFailure(
               message: "A macOS administrator account is needed to set the startup disk.")
           }
+          guard !disks.hasActiveResizeProcess() else {
+            throw RemovalFailure(message: RemovalText.activeResizeRunning)
+          }
           try setMacOSStartup(plan, snapshot: first, authorization: authorization)
           var recorded = false
           do {
@@ -774,6 +777,9 @@
         throw refusedBeforeMutation(plan, error)
       }
 
+      guard !disks.hasActiveResizeProcess() else {
+        throw RemovalFailure(message: RemovalText.activeResizeRunningStopped)
+      }
       let afterStep1 = try disks.snapshot()
       try plan.validate(afterStep1, removed: [], macOSMode: .trappedStep1(notchBytes: notchBytes))
       try? disks.clearTrappedObservation()
@@ -795,6 +801,9 @@
         )
       } catch {
         throw rewritePostMutationActiveResize(error)
+      }
+      guard !disks.hasActiveResizeProcess() else {
+        throw RemovalFailure(message: RemovalText.activeResizeRunningStopped)
       }
       try plan.validate(disks.snapshot(), removed: [], macOSMode: .trappedComplete)
       try record("complete")
@@ -867,6 +876,9 @@
           }
         }
         removed.insert(member.uuid)
+        guard !disks.hasActiveResizeProcess() else {
+          throw RemovalFailure(message: RemovalText.activeResizeRunningStopped)
+        }
         try plan.validate(disks.snapshot(), removed: removed)
       }
       // With nothing deleted yet (free space only), a refused preflight must
@@ -920,6 +932,9 @@
         } catch {
           throw rewritePostMutationActiveResize(error)
         }
+      }
+      guard !disks.hasActiveResizeProcess() else {
+        throw RemovalFailure(message: RemovalText.activeResizeRunningStopped)
       }
       try plan.validate(disks.snapshot(), removed: removed, expanded: true)
       if plan.trappedSpace != nil {

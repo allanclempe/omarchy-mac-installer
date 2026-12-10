@@ -141,23 +141,16 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
           activeResizePID: activeResize?.pid,
           activeResizeStartTime: activeResize?.startTime,
           activeResizeStoreIdentifier: activeResize?.storeIdentifier,
-          activeResizeTarget: targetKind,
-          activeResizeTargetBytes: activeResize?.targetBytes
+          activeResizeTarget: targetKind
         )
       )
 
-    case .helperWorkUnknown(let resizeProbeClear):
+    case .helperWorkUnknown:
       resetInspectionState()
-      var helperUpdateAvailable = false
-      if resizeProbeClear {
-        let helper = await probeHelperStatus()
-        helperUpdateAvailable = helper.status == .outdated && helper.canInstall
-      }
       return HostDisplay(
         chipAndSpace: "",
         supported: false,
-        workStateUnknown: true,
-        helperUpdateAvailable: helperUpdateAvailable
+        workStateUnknown: true
       )
 
     case .trappedContainer(let host, let topology, _, let canRecoverViaRemoval):
@@ -660,8 +653,6 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
           machineOwnerAuthorization: authorization,
           journalProgress: journal
         )
-      case .updateHelper:
-        throw InstallerHelperSetupError.unavailable
       }
     } catch let EngineXPCSubmissionError.engineFailed(notice) {
       EngineFailureUserLog.write(notice, operation: String(describing: operation))

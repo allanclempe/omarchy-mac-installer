@@ -210,11 +210,9 @@
     /// surface a calm recovery escape hatch if disk activity stays flat.
     public static let resizeEscalationThresholdSeconds: TimeInterval = 30 * 60
     public static let resizeExtendedWaitHeadline =
-      "If macOS storage resize appears stopped"
+      "macOS storage resize is taking longer than usual"
     public static let resizeExtendedWaitGuidance =
-      "If disk activity has stayed flat and the resize appears stopped, first choose Force Quit from the Apple menu to close \(windowTitle) (the app blocks ordinary Restart while an install is active so disk partitioning isn’t interrupted), then restart macOS cleanly from the Apple menu. After restarting, reopen \(windowTitle) and choose Installation → Remove Omarchy… from the menu bar to inspect the disk layout and reclaim any trapped space (if the trapped layout wasn’t recorded on an earlier boot yet, Remove Omarchy will record it and ask for one clean restart before reclaiming; nothing in macOS will be deleted)."
-    public static let relaunchResizeExtendedWaitGuidance =
-      "If disk activity has stayed flat and the shrink appears stopped, restart macOS cleanly from the Apple menu. After restarting, reopen \(windowTitle) and choose Installation → Remove Omarchy… from the menu bar to inspect the disk layout and reclaim any trapped space (if the trapped layout wasn’t recorded on an earlier boot yet, Remove Omarchy will record it and ask for one clean restart before reclaiming; nothing in macOS will be deleted)."
+      "Large macOS volumes can take 30–60+ minutes to prepare while macOS moves files and checks storage. Keep this Mac open and plugged in, and do not start another installation. If disk activity stays flat for a long time and the installer never finishes, check the running disk operation in Activity Monitor or contact support before taking recovery steps. After any interrupted resize and a clean restart, Installation → Remove Omarchy… can inspect the disk layout and reclaim trapped space without deleting macOS files."
     public static let relaunchResizeFinishedHeadline =
       "The background disk resize appears to have finished"
     public static let relaunchResizeFinishedGuidance =
@@ -224,8 +222,8 @@
     public static let relaunchResizeUnverifiableGuidance =
       "Couldn’t confirm whether the disk resize is still running. Choose Check again to recheck."
 
-    public static func bootContainerGrowExtendedWaitGuidance(storeIdentifier: String) -> String {
-      "The disk resize on \(storeIdentifier) is still expanding macOS storage. Wait for it to finish, then choose Check again."
+    public static func bootContainerResizeExtendedWaitGuidance(storeIdentifier: String) -> String {
+      "The disk resize on \(storeIdentifier) is still running on macOS’s startup disk. Resizing a large macOS container can take 30–60+ minutes. Wait for it to finish, or verify in Activity Monitor whether it is still making progress before taking any recovery steps, then choose Check again."
     }
 
     public static func externalResizeExtendedWaitGuidance(storeIdentifier: String) -> String {
@@ -569,18 +567,8 @@
       headline: "Couldn’t confirm whether another disk operation is running",
       plainDetail:
         "The installer couldn’t verify whether the installation service or a macOS disk resize is currently active, so disk checks paused safely.",
-      remedy: "Choose Check again to retry."
-    )
-
-    public static let updateServiceAction = "Update service…"
-    public static let authorizeUpdateHelperTitle = "Update installation service"
-
-    public static let outdatedHelperBlocked = FailureDisplay(
-      headline: "The installation service needs an update before checking this Mac",
-      plainDetail:
-        "An older installation service is still running and couldn’t confirm whether another job is active, so disk checks paused safely.",
       remedy:
-        "Wait for any earlier installation or removal to finish, then choose Update service… to replace the service and check this Mac again."
+        "Wait for any earlier installation or removal to finish and choose Check again. If you recently updated \(windowTitle) and this message persists, restart your Mac so the previous service stops cleanly, then reopen \(windowTitle)."
     )
 
     public static func trappedContainer(_ trapped: TrappedContainerDisplay) -> FailureDisplay {
