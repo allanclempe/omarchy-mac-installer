@@ -347,7 +347,7 @@
       }
       let recognized = try RemovalLayout.recognize(snapshot) { macOS, target in
         guard let checkpoint = verifiedTightNotchResume else { return false }
-        return checkpoint.postNotchPartitionBytes == macOS.size
+        return checkpoint.matchesLivePartitionSize(macOS.size)
           && checkpoint.targetMacOSBytes == target
       }
       switch recognized {
@@ -871,6 +871,50 @@
         throw RemovalFailure(message: RemovalText.activeResizeRunning)
       }
       try record("reclaiming-trapped-space-step1")
+      // Match `.trappedStep1` validation exactly: a Step 1 notch only permits a
+      // `< 1 GiB` gap when the planned notch delta itself is `< 1 GiB` (when
+      // `macOS.size - notchBytes >= 1 GiB`, `.trappedStep1` requires the full
+      // `>= 1 GiB` gap and never accepts a tight gap).
+      let mayLeaveTightNotch =
+        macOS.size > notchBytes
+        && macOS.size - notchBytes < RemovalLayout.minimumFreeSpace
+        && plan.targetMacOSBytes > notchBytes
+        && plan.targetMacOSBytes - notchBytes
+          < RemovalLayout.minimumFreeSpace + InstallBootSessionMarker.tightNotchAlignmentTolerance
+      func clearProvisionalCheckpointDurably() -> Bool {
+        guard mayLeaveTightNotch else { return true }
+        do {
+          try disks.clearInterruptedTightNotch()
+          return true
+        } catch {
+          return false
+        }
+      }
+      if mayLeaveTightNotch {
+        do {
+          try disks.recordInterruptedTightNotch(
+            InterruptedTightNotchCheckpoint(
+              storeUUID: initialSnapshot.macOSStoreUUID,
+              containerUUID: initialSnapshot.macOSContainerUUID,
+              partitionOffset: macOS.offset,
+              postNotchPartitionBytes: notchBytes,
+              targetMacOSBytes: plan.targetMacOSBytes,
+              validated: false,
+              originalPartitionBytes: macOS.size,
+              originalCeilingBytes: expectedCeiling
+            )
+          )
+        } catch {
+          // If the write failed after publishing the file and cleanup cannot
+          // durably remove it, retain removal-<id>.json for reconciliation.
+          let cleared = clearProvisionalCheckpointDurably()
+          throw RemovalFailure(
+            message:
+              "Could not save the recovery checkpoint before resizing macOS. Removal stopped.",
+            nothingDeleted: cleared
+          )
+        }
+      }
       do {
         try disks.resizeContainer(
           macOS,
@@ -880,14 +924,26 @@
           disk: initialSnapshot.disk
         )
       } catch let error as RemovalFailure where error.refusedBeforeCommand {
+        let cleared = clearProvisionalCheckpointDurably()
         throw RemovalFailure(
           message: error.message,
           complete: error.complete,
-          nothingDeleted: true,
+          nothingDeleted: cleared,
           refusedBeforeCommand: true
         )
       } catch {
-        throw refusedBeforeMutation(plan, error)
+        let mapped = refusedBeforeMutation(plan, error)
+        if let failure = mapped as? RemovalFailure, failure.nothingDeleted,
+          !clearProvisionalCheckpointDurably()
+        {
+          throw RemovalFailure(
+            message: failure.message,
+            complete: failure.complete,
+            nothingDeleted: false,
+            refusedBeforeCommand: failure.refusedBeforeCommand
+          )
+        }
+        throw mapped
       }
 
       guard !disks.hasActiveResizeProcess() else {
@@ -910,9 +966,12 @@
             containerUUID: afterStep1.macOSContainerUUID,
             partitionOffset: postNotchMacOS.offset,
             postNotchPartitionBytes: postNotchMacOS.size,
-            targetMacOSBytes: plan.targetMacOSBytes
+            targetMacOSBytes: plan.targetMacOSBytes,
+            validated: true
           )
         )
+      } else if mayLeaveTightNotch {
+        try? disks.clearInterruptedTightNotch()
       }
       try record("returning-space-to-macos")
       guard !disks.hasActiveResizeProcess() else {

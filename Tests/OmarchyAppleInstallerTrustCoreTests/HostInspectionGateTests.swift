@@ -1100,6 +1100,70 @@
         XCTAssertTrue(confirmed.completed)
         XCTAssertFalse(confirmed.requiresReview)
       }
+
+      // 6. Mid-removal disconnect after helper receives `removal(...)`: the
+      //    direct anonymous connection drops without replying; `removal` throws
+      //    `.connectionFailed` promptly (never hanging), and the app can still
+      //    probe `removalFinalization(ticket:)` over a fresh connection.
+      do {
+        final class DropBox: @unchecked Sendable {
+          private let lock = NSLock()
+          private var action: (@Sendable () -> Void)?
+          func set(_ fn: @escaping @Sendable () -> Void) { lock.withLock { action = fn } }
+          func fire() {
+            let fn = lock.withLock { action }
+            fn?()
+          }
+        }
+        let dropBox = DropBox()
+        let disconnectingDirectService = FakeRemovalXPCService(
+          replyMessage: "never-replied",
+          onRemoval: {
+            dropBox.fire()
+            return false
+          },
+          finalizationStatus: .finalized
+        )
+        let disconnectingDirectHost = TestXPCListenerHost(service: disconnectingDirectService)
+        defer { disconnectingDirectHost.invalidate() }
+        dropBox.set { [weak disconnectingDirectHost] in
+          disconnectingDirectHost?.dropLatestConnection()
+        }
+
+        let bootstrapService = FakeRemovalXPCService(
+          replyMessage: "bootstrap-should-not-run-removal",
+          directEndpoint: disconnectingDirectHost.endpoint,
+          finalizationStatus: .finalized
+        )
+        let bootstrapHost = TestXPCListenerHost(service: bootstrapService)
+        defer { bootstrapHost.invalidate() }
+
+        let bootstrapEndpoint = bootstrapHost.endpoint
+        let submitter = try AuthenticatedEngineXPCSubmitter(
+          machServiceName: InstallerProductIdentity.helperIdentifier,
+          helperCodeSigningRequirement: matchingRequirement,
+          requireDirectRemovalEndpoint: true,
+          connectionFactory: {
+            NSXPCConnection(listenerEndpoint: bootstrapEndpoint)
+          }
+        )
+        let ticket = OmarchyRemovalTicket(
+          id: UUID(), kind: .freeSpace, reclaimBytes: 10 << 30, macOSBytesAfter: 500 << 30)
+        do {
+          _ = try await submitter.removal(
+            ticket: ticket,
+            confirmation: ticket.confirmation,
+            authorization: authorization
+          )
+          XCTFail("Expected .connectionFailed when peer disconnects mid-removal")
+        } catch EngineXPCSubmissionError.connectionFailed {
+          // Expected: interruption/invalidation resumed the pending removal promptly.
+        }
+        XCTAssertEqual(disconnectingDirectService.removalCalls, 1)
+        XCTAssertEqual(bootstrapService.removalCalls, 0)
+        let outcome = await submitter.removalFinalization(ticket: ticket.id)
+        XCTAssertEqual(outcome, .finalized)
+      }
     }
 
     private static func currentProcessCodeHash() throws -> String {
@@ -1209,8 +1273,10 @@
   }
 
   private final class TestXPCListenerHost: NSObject, NSXPCListenerDelegate, @unchecked Sendable {
+    private let lock = NSLock()
     private let listener: NSXPCListener
     private let service: FakeRemovalXPCService
+    private var latestConnection: NSXPCConnection?
     var endpoint: NSXPCListenerEndpoint { listener.endpoint }
 
     init(service: FakeRemovalXPCService) {
@@ -1222,13 +1288,24 @@
     }
 
     func invalidate() {
+      dropLatestConnection()
       listener.invalidate()
+    }
+
+    func dropLatestConnection() {
+      let connection = lock.withLock { () -> NSXPCConnection? in
+        let candidate = latestConnection
+        latestConnection = nil
+        return candidate
+      }
+      connection?.invalidate()
     }
 
     func listener(
       _ listener: NSXPCListener,
       shouldAcceptNewConnection newConnection: NSXPCConnection
     ) -> Bool {
+      lock.withLock { latestConnection = newConnection }
       newConnection.exportedInterface = NSXPCInterface(with: ClosedEngineXPCService.self)
       newConnection.exportedObject = service
       newConnection.activate()
@@ -1241,6 +1318,8 @@
     private let replyMessage: String
     private let directEndpoint: NSXPCListenerEndpoint?
     private let onRemovalEndpoint: (@Sendable () -> Void)?
+    private let onRemoval: (@Sendable () -> Bool)?
+    private let finalizationStatus: RemovalFinalization
     private var _pingCalls = 0
     private var _removalEndpointCalls = 0
     private var _removalCalls = 0
@@ -1254,11 +1333,15 @@
     init(
       replyMessage: String,
       directEndpoint: NSXPCListenerEndpoint? = nil,
-      onRemovalEndpoint: (@Sendable () -> Void)? = nil
+      onRemovalEndpoint: (@Sendable () -> Void)? = nil,
+      onRemoval: (@Sendable () -> Bool)? = nil,
+      finalizationStatus: RemovalFinalization = .unknown
     ) {
       self.replyMessage = replyMessage
       self.directEndpoint = directEndpoint
       self.onRemovalEndpoint = onRemovalEndpoint
+      self.onRemoval = onRemoval
+      self.finalizationStatus = finalizationStatus
     }
 
     func ping(reply: @escaping @Sendable (Bool) -> Void) {
@@ -1303,12 +1386,15 @@
         _removalCalls += 1
         _lastUsername = machineOwner
       }
+      if let onRemoval, !onRemoval() {
+        return
+      }
       let data = try? JSONEncoder().encode(OmarchyRemovalReply(message: replyMessage))
       reply(data, nil)
     }
 
     func removalFinalization(ticket: String, reply: @escaping @Sendable (String) -> Void) {
-      reply(RemovalFinalization.unknown.rawValue)
+      reply(finalizationStatus.rawValue)
     }
 
     func submit(

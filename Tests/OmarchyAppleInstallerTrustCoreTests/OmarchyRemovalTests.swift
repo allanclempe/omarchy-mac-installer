@@ -2033,6 +2033,7 @@
       XCTAssertThrowsError(
         try boot2ExternalProbe.requireRebootBeforeTrappedSpaceRecovery(for: geometry)
       )
+      try stampObservationMtime(boot2Now)
       // After rebooting to Boot 3, the recorded geometry from Boot 2 is authorized.
       let boot3Probe = SystemRemovalHostSafetyProbe(
         workingDirectory: root,
@@ -2176,6 +2177,12 @@
       )
       // Retrying on Boot 1 still refuses.
       XCTAssertThrowsError(try unknownBoot1.requireRebootBeforeTrappedSpaceRecovery(for: geometry))
+      try FileManager.default.setAttributes(
+        [.modificationDate: boot1Now],
+        ofItemAtPath: freshRoot.appendingPathComponent(
+          InstallBootSessionMarker.trappedObservationFileName
+        ).path
+      )
       // After rebooting to Boot 2, matching observation authorizes repair.
       let unknownBoot2 = SystemRemovalHostSafetyProbe(
         workingDirectory: freshRoot,
@@ -2733,6 +2740,467 @@
         XCTAssertEqual(
           uninstaller2.calls, 0,
           "Resumed tight-notch recovery must retain a self-installed helper"
+        )
+      }
+
+      // Counterexample C: Step 1 completes with +4 KiB APFS alignment rounding,
+      // and the post-Step-1 snapshot fails BEFORE the post-Step-1 checkpoint
+      // refresh runs. Because the durable tight-notch checkpoint was persisted
+      // before Step 1, reconciling removal-<id>.json still allows a fresh review
+      // + confirmation to complete Step 2 and clear both checkpoint & observation.
+      do {
+        let rootC = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: rootC) }
+        let preExistingFree = 64 * oneMiB
+        let expectedFinalTarget = pOrig + preExistingFree
+        let initialState = F.trappedSpace(
+          partitionSize: pOrig,
+          containerCeiling: cOrig,
+          containerFree: tightFree,
+          trailingFree: preExistingFree
+        )
+        let probeC = SystemRemovalHostSafetyProbe(
+          workingDirectory: rootC,
+          activeResizeDetector: ActiveAPFSResizeDetector(runPS: {
+            "1 Thu Dec 10 00:00:00 2026 /sbin/launchd\n"
+          }),
+          readBootSessionUUID: { currentBoot },
+          readBootTime: { bootTime },
+          readNow: { bootTime.addingTimeInterval(600) }
+        )
+        let priorObs = TrappedSpaceObservation(
+          bootSessionUUID: priorBoot,
+          storeUUID: initialState.macOSStoreUUID,
+          containerUUID: initialState.macOSContainerUUID,
+          partitionOffset: initialState.partitions[1].offset,
+          partitionBytes: pOrig,
+          containerCeilingBytes: cOrig,
+          observedAtUnixSeconds: bootTime.timeIntervalSince1970 - 300
+        )
+        try InstallBootSessionMarker.writeTrappedObservation(priorObs, in: rootC)
+        let obsURL = rootC.appendingPathComponent(
+          InstallBootSessionMarker.trappedObservationFileName)
+        let checkpointURL = rootC.appendingPathComponent(
+          InstallBootSessionMarker.interruptedTightNotchFileName)
+        try FileManager.default.setAttributes(
+          [.modificationDate: bootTime.addingTimeInterval(-300)],
+          ofItemAtPath: obsURL.path
+        )
+
+        let expectedNotch = try XCTUnwrap(
+          RemovalLayout.trappedSpaceNotchBytes(
+            partitionSize: pOrig, containerCeiling: cOrig, containerFreeBytes: tightFree)
+        )
+        let diskC1 = FakeRemovalDisk(initialState, install: nil)
+        diskC1.safetyProbe = probeC
+        diskC1.overrideStep1Size = expectedNotch + 4_096
+        // Snapshot 1 = review, Snapshot 2 = confirm start, Snapshot 3 = post-Step-1.
+        diskC1.failSnapshotAt = 3
+        let serverC1 = ClosedEngineHelperServer(
+          workingDirectory: rootC,
+          executor: UnusedRemovalHandoffExecutor(),
+          credentialValidator: RemovalCredentials(reject: false),
+          removalDisks: diskC1,
+          removalAdminValidator: { _ in }
+        )
+        let reviewC1 = try await serverC1.removal(
+          ticketID: nil, confirmation: "", authorization: nil)
+        let ticketC1 = try XCTUnwrap(reviewC1.ticket)
+        let failedAfterStep1 = try await serverC1.removal(
+          ticketID: ticketC1.id,
+          confirmation: ticketC1.confirmation,
+          authorization: try authorization()
+        )
+        XCTAssertFalse(failedAfterStep1.completed)
+        XCTAssertEqual(
+          diskC1.state.partitions.first { $0.uuid == F.mac }?.size,
+          expectedNotch + 4_096
+        )
+        XCTAssertTrue(
+          FileManager.default.fileExists(atPath: checkpointURL.path),
+          "Durable tight-notch checkpoint must already exist before Step 1 runs"
+        )
+
+        for entry in try FileManager.default.contentsOfDirectory(
+          at: rootC, includingPropertiesForKeys: nil)
+        where entry.lastPathComponent.hasPrefix("removal-") && entry.pathExtension == "json" {
+          try FileManager.default.removeItem(at: entry)
+        }
+
+        let diskC2 = FakeRemovalDisk(diskC1.state, install: nil)
+        diskC2.safetyProbe = probeC
+        let serverC2 = ClosedEngineHelperServer(
+          workingDirectory: rootC,
+          executor: UnusedRemovalHandoffExecutor(),
+          credentialValidator: RemovalCredentials(reject: false),
+          removalDisks: diskC2,
+          removalAdminValidator: { _ in }
+        )
+        let reviewC2 = try await serverC2.removal(
+          ticketID: nil, confirmation: "", authorization: nil)
+        let ticketC2 = try XCTUnwrap(reviewC2.ticket)
+        XCTAssertEqual(ticketC2.kind, .freeSpace)
+        XCTAssertEqual(ticketC2.macOSBytesAfter, expectedFinalTarget)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: obsURL.path))
+
+        let resumedC = try await serverC2.removal(
+          ticketID: ticketC2.id,
+          confirmation: ticketC2.confirmation,
+          authorization: try authorization()
+        )
+        XCTAssertTrue(resumedC.completed)
+        XCTAssertEqual(
+          diskC2.state.partitions.first { $0.uuid == F.mac }?.size, expectedFinalTarget)
+        XCTAssertEqual(diskC2.state.macOSContainerCeiling, expectedFinalTarget)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: checkpointURL.path))
+      }
+
+      // Counterexample D: Step 1 fails BEFORE modifying the disk -> pre-Step-1
+      // tight-notch checkpoint is cleaned up alongside removal-<id>.json.
+      do {
+        let rootD = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: rootD) }
+        let initialState = F.trappedSpace(
+          partitionSize: pOrig,
+          containerCeiling: cOrig,
+          containerFree: tightFree
+        )
+        let probeD = SystemRemovalHostSafetyProbe(
+          workingDirectory: rootD,
+          activeResizeDetector: ActiveAPFSResizeDetector(runPS: {
+            "1 Thu Dec 10 00:00:00 2026 /sbin/launchd\n"
+          }),
+          readBootSessionUUID: { currentBoot },
+          readBootTime: { bootTime },
+          readNow: { bootTime.addingTimeInterval(600) }
+        )
+        let priorObs = TrappedSpaceObservation(
+          bootSessionUUID: priorBoot,
+          storeUUID: initialState.macOSStoreUUID,
+          containerUUID: initialState.macOSContainerUUID,
+          partitionOffset: initialState.partitions[1].offset,
+          partitionBytes: pOrig,
+          containerCeilingBytes: cOrig,
+          observedAtUnixSeconds: bootTime.timeIntervalSince1970 - 300
+        )
+        try InstallBootSessionMarker.writeTrappedObservation(priorObs, in: rootD)
+        let obsURL = rootD.appendingPathComponent(
+          InstallBootSessionMarker.trappedObservationFileName)
+        let checkpointURL = rootD.appendingPathComponent(
+          InstallBootSessionMarker.interruptedTightNotchFileName)
+        try FileManager.default.setAttributes(
+          [.modificationDate: bootTime.addingTimeInterval(-300)],
+          ofItemAtPath: obsURL.path
+        )
+
+        let diskD = FakeRemovalDisk(initialState, install: nil, failAt: 1)
+        diskD.safetyProbe = probeD
+        let serverD = ClosedEngineHelperServer(
+          workingDirectory: rootD,
+          executor: UnusedRemovalHandoffExecutor(),
+          credentialValidator: RemovalCredentials(reject: false),
+          removalDisks: diskD,
+          removalAdminValidator: { _ in }
+        )
+        let reviewD = try await serverD.removal(
+          ticketID: nil, confirmation: "", authorization: nil)
+        let ticketD = try XCTUnwrap(reviewD.ticket)
+        let refusedStep1 = try await serverD.removal(
+          ticketID: ticketD.id,
+          confirmation: ticketD.confirmation,
+          authorization: try authorization()
+        )
+        XCTAssertFalse(refusedStep1.completed)
+        XCTAssertFalse(
+          FileManager.default.fileExists(atPath: checkpointURL.path),
+          "Pre-mutation Step 1 failure must clear the pre-Step-1 tight-notch checkpoint"
+        )
+      }
+
+      // Counterexample E (P1a): A provisional pre-Step-1 checkpoint MUST reject a
+      // live disk whose post-resize partition/ceiling shrank below originalCeiling
+      // (even when within 1 MiB of the planned notch).
+      do {
+        let rootE = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: rootE) }
+        let notchN: UInt64 = pOrig - 256 * oneMiB
+        let origCeiling: UInt64 = notchN - 4_096
+        let belowCeilingActual: UInt64 = notchN - 8_192
+        let snapshotE = F.snapshot(
+          macOSSize: belowCeilingActual,
+          [.free(pOrig - belowCeilingActual)]
+        )
+        let provisional = InterruptedTightNotchCheckpoint(
+          storeUUID: snapshotE.macOSStoreUUID,
+          containerUUID: snapshotE.macOSContainerUUID,
+          partitionOffset: snapshotE.partitions[1].offset,
+          postNotchPartitionBytes: notchN,
+          targetMacOSBytes: pOrig,
+          validated: false,
+          originalPartitionBytes: pOrig,
+          originalCeilingBytes: origCeiling
+        )
+        try InstallBootSessionMarker.writeInterruptedTightNotch(provisional, in: rootE)
+        let probeE = SystemRemovalHostSafetyProbe(workingDirectory: rootE)
+        XCTAssertEqual(
+          probeE.interruptedTightNotchState(
+            macOS: snapshotE.partitions[1],
+            target: pOrig,
+            in: snapshotE
+          ),
+          .mismatch,
+          "Provisional checkpoint must reject below-original-ceiling Step 1 results"
+        )
+      }
+
+      // Counterexample F (P1b): Once Step 1 validates and records validated=true,
+      // even 4 KiB of subsequent drift MUST be rejected (exact size required).
+      do {
+        let rootF = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: rootF) }
+        let validatedSize: UInt64 = pOrig - 256 * oneMiB
+        let driftedSize: UInt64 = validatedSize + 4_096
+        let snapshotF = F.snapshot(
+          macOSSize: driftedSize,
+          [.free(pOrig - driftedSize)]
+        )
+        let validated = InterruptedTightNotchCheckpoint(
+          storeUUID: snapshotF.macOSStoreUUID,
+          containerUUID: snapshotF.macOSContainerUUID,
+          partitionOffset: snapshotF.partitions[1].offset,
+          postNotchPartitionBytes: validatedSize,
+          targetMacOSBytes: pOrig,
+          validated: true
+        )
+        try InstallBootSessionMarker.writeInterruptedTightNotch(validated, in: rootF)
+        let probeF = SystemRemovalHostSafetyProbe(workingDirectory: rootF)
+        XCTAssertEqual(
+          probeF.interruptedTightNotchState(
+            macOS: snapshotF.partitions[1],
+            target: pOrig,
+            in: snapshotF
+          ),
+          .mismatch,
+          "Validated checkpoint must require exact measured partition size"
+        )
+      }
+
+      // Counterexample G (P2): If clearing the provisional checkpoint fails on a
+      // pre-mutation Step 1 failure, removal-<id>.json MUST be retained so the
+      // provisional checkpoint can never survive without an unfinished journal.
+      do {
+        let rootG = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: rootG) }
+        let initialState = F.trappedSpace(
+          partitionSize: pOrig,
+          containerCeiling: cOrig,
+          containerFree: tightFree
+        )
+        let probeG = SystemRemovalHostSafetyProbe(
+          workingDirectory: rootG,
+          activeResizeDetector: ActiveAPFSResizeDetector(runPS: {
+            "1 Thu Dec 10 00:00:00 2026 /sbin/launchd\n"
+          }),
+          readBootSessionUUID: { currentBoot },
+          readBootTime: { bootTime },
+          readNow: { bootTime.addingTimeInterval(600) }
+        )
+        let priorObs = TrappedSpaceObservation(
+          bootSessionUUID: priorBoot,
+          storeUUID: initialState.macOSStoreUUID,
+          containerUUID: initialState.macOSContainerUUID,
+          partitionOffset: initialState.partitions[1].offset,
+          partitionBytes: pOrig,
+          containerCeilingBytes: cOrig,
+          observedAtUnixSeconds: bootTime.timeIntervalSince1970 - 300
+        )
+        try InstallBootSessionMarker.writeTrappedObservation(priorObs, in: rootG)
+        let obsURL = rootG.appendingPathComponent(
+          InstallBootSessionMarker.trappedObservationFileName)
+        let checkpointURL = rootG.appendingPathComponent(
+          InstallBootSessionMarker.interruptedTightNotchFileName)
+        try FileManager.default.setAttributes(
+          [.modificationDate: bootTime.addingTimeInterval(-300)],
+          ofItemAtPath: obsURL.path
+        )
+
+        let diskG = FakeRemovalDisk(initialState, install: nil, failAt: 1)
+        diskG.safetyProbe = probeG
+        diskG.clearTightNotchFailure = RemovalFailure(message: "injected unlink sync failure")
+        let serverG = ClosedEngineHelperServer(
+          workingDirectory: rootG,
+          executor: UnusedRemovalHandoffExecutor(),
+          credentialValidator: RemovalCredentials(reject: false),
+          removalDisks: diskG,
+          removalAdminValidator: { _ in }
+        )
+        let reviewG = try await serverG.removal(
+          ticketID: nil, confirmation: "", authorization: nil)
+        let ticketG = try XCTUnwrap(reviewG.ticket)
+        let refusedG = try await serverG.removal(
+          ticketID: ticketG.id,
+          confirmation: ticketG.confirmation,
+          authorization: try authorization()
+        )
+        XCTAssertFalse(refusedG.completed)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: checkpointURL.path))
+        let removalJournals = try FileManager.default.contentsOfDirectory(
+          at: rootG, includingPropertiesForKeys: nil
+        ).filter {
+          $0.lastPathComponent.hasPrefix("removal-") && $0.pathExtension == "json"
+        }
+        XCTAssertFalse(
+          removalJournals.isEmpty,
+          "When provisional checkpoint cleanup fails, removal-<id>.json must be retained"
+        )
+      }
+
+      // Counterexample H: A planned 1 GiB notch (no pre-existing gap) whose
+      // Step 1 rounds +4 KiB above notch leaves (1 GiB - 4 KiB). Live Step 1
+      // validation rejects it AND no provisional checkpoint was written, so
+      // after reconciling removal-<id>.json a fresh review also rejects it.
+      do {
+        let rootH = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: rootH) }
+        let pAligned: UInt64 = 10 << 30
+        let cAligned: UInt64 = 8 << 30
+        let oneGiBFree: UInt64 = 1_500 * oneMiB
+        let initialState = F.trappedSpace(
+          partitionSize: pAligned,
+          containerCeiling: cAligned,
+          containerFree: oneGiBFree
+        )
+        let plannedNotch = try XCTUnwrap(
+          RemovalLayout.trappedSpaceNotchBytes(
+            partitionSize: pAligned, containerCeiling: cAligned, containerFreeBytes: oneGiBFree)
+        )
+        XCTAssertEqual(pAligned - plannedNotch, RemovalLayout.minimumFreeSpace)
+        let probeH = SystemRemovalHostSafetyProbe(
+          workingDirectory: rootH,
+          activeResizeDetector: ActiveAPFSResizeDetector(runPS: {
+            "1 Thu Dec 10 00:00:00 2026 /sbin/launchd\n"
+          }),
+          readBootSessionUUID: { currentBoot },
+          readBootTime: { bootTime },
+          readNow: { bootTime.addingTimeInterval(600) }
+        )
+        let priorObs = TrappedSpaceObservation(
+          bootSessionUUID: priorBoot,
+          storeUUID: initialState.macOSStoreUUID,
+          containerUUID: initialState.macOSContainerUUID,
+          partitionOffset: initialState.partitions[1].offset,
+          partitionBytes: pAligned,
+          containerCeilingBytes: cAligned,
+          observedAtUnixSeconds: bootTime.timeIntervalSince1970 - 300
+        )
+        try InstallBootSessionMarker.writeTrappedObservation(priorObs, in: rootH)
+        let obsURL = rootH.appendingPathComponent(
+          InstallBootSessionMarker.trappedObservationFileName)
+        let checkpointURL = rootH.appendingPathComponent(
+          InstallBootSessionMarker.interruptedTightNotchFileName)
+        try FileManager.default.setAttributes(
+          [.modificationDate: bootTime.addingTimeInterval(-300)],
+          ofItemAtPath: obsURL.path
+        )
+
+        let diskH1 = FakeRemovalDisk(initialState, install: nil)
+        diskH1.safetyProbe = probeH
+        diskH1.overrideStep1Size = plannedNotch + 4_096
+        let serverH1 = ClosedEngineHelperServer(
+          workingDirectory: rootH,
+          executor: UnusedRemovalHandoffExecutor(),
+          credentialValidator: RemovalCredentials(reject: false),
+          removalDisks: diskH1,
+          removalAdminValidator: { _ in }
+        )
+        let reviewH1 = try await serverH1.removal(
+          ticketID: nil, confirmation: "", authorization: nil)
+        let ticketH1 = try XCTUnwrap(reviewH1.ticket)
+        let failedH1 = try await serverH1.removal(
+          ticketID: ticketH1.id,
+          confirmation: ticketH1.confirmation,
+          authorization: try authorization()
+        )
+        XCTAssertFalse(failedH1.completed)
+        XCTAssertFalse(
+          FileManager.default.fileExists(atPath: checkpointURL.path),
+          "A >= 1 GiB planned notch must not write a provisional tight-notch checkpoint"
+        )
+        for entry in try FileManager.default.contentsOfDirectory(
+          at: rootH, includingPropertiesForKeys: nil)
+        where entry.lastPathComponent.hasPrefix("removal-") && entry.pathExtension == "json" {
+          try FileManager.default.removeItem(at: entry)
+        }
+        let diskH2 = FakeRemovalDisk(diskH1.state, install: nil)
+        diskH2.safetyProbe = probeH
+        let serverH2 = ClosedEngineHelperServer(
+          workingDirectory: rootH,
+          executor: UnusedRemovalHandoffExecutor(),
+          credentialValidator: RemovalCredentials(reject: false),
+          removalDisks: diskH2,
+          removalAdminValidator: { _ in }
+        )
+        do {
+          _ = try await serverH2.removal(ticketID: nil, confirmation: "", authorization: nil)
+          XCTFail("Expected fresh review to reject the Step-1-rejected (1 GiB - 4 KiB) gap")
+        } catch {
+          XCTAssertTrue(error.localizedDescription.contains("too little to return"))
+        }
+      }
+
+      // Counterexample I: Legacy 5-field checkpoint JSON (written before
+      // `validated` existed) decodes as validated=true, matches exact size, and
+      // rejects even 4 KiB of drift.
+      do {
+        let rootI = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: rootI) }
+        let validatedSize: UInt64 = pOrig - 256 * oneMiB
+        let exactSnapshot = F.snapshot(
+          macOSSize: validatedSize,
+          [.free(pOrig - validatedSize)]
+        )
+        let driftedSnapshot = F.snapshot(
+          macOSSize: validatedSize + 4_096,
+          [.free(pOrig - validatedSize - 4_096)]
+        )
+        let legacyJSON = """
+          {"containerUUID":"\(exactSnapshot.macOSContainerUUID)","partitionOffset":\(exactSnapshot.partitions[1].offset),"postNotchPartitionBytes":\(validatedSize),"storeUUID":"\(exactSnapshot.macOSStoreUUID)","targetMacOSBytes":\(pOrig)}
+          """
+        let checkpointURL = rootI.appendingPathComponent(
+          InstallBootSessionMarker.interruptedTightNotchFileName)
+        try Data(legacyJSON.utf8).write(to: checkpointURL)
+        let probeI = SystemRemovalHostSafetyProbe(workingDirectory: rootI)
+        guard
+          case .matches(let decoded) = probeI.interruptedTightNotchState(
+            macOS: exactSnapshot.partitions[1],
+            target: pOrig,
+            in: exactSnapshot
+          )
+        else {
+          return XCTFail("Expected legacy 5-field checkpoint to decode and match exact size")
+        }
+        XCTAssertTrue(decoded.validated)
+        XCTAssertEqual(
+          probeI.interruptedTightNotchState(
+            macOS: driftedSnapshot.partitions[1],
+            target: pOrig,
+            in: driftedSnapshot
+          ),
+          .mismatch,
+          "Legacy 5-field checkpoint must enforce exact size matching"
+        )
+        let nullValidatedJSON = """
+          {"containerUUID":"\(exactSnapshot.macOSContainerUUID)","partitionOffset":\(exactSnapshot.partitions[1].offset),"postNotchPartitionBytes":\(validatedSize),"storeUUID":"\(exactSnapshot.macOSStoreUUID)","targetMacOSBytes":\(pOrig),"validated":null}
+          """
+        try Data(nullValidatedJSON.utf8).write(to: checkpointURL)
+        XCTAssertEqual(
+          probeI.interruptedTightNotchState(
+            macOS: exactSnapshot.partitions[1],
+            target: pOrig,
+            in: exactSnapshot
+          ),
+          .unreadable,
+          "Explicit validated:null must be rejected as unreadable"
         )
       }
     }

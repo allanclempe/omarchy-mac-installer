@@ -324,6 +324,8 @@
     var preCommandRefusalOnGrow: RemovalFailure?
     var preCommandRefusalFlipsActiveResize = false
     var growLimitFailure: RemovalFailure?
+    var failSnapshotAt: Int?
+    var clearTightNotchFailure: (any Error)?
     var activeResizeAfterOperations: Int?
     var flipActiveResizeAfterFirstStartupWrite = false
     var flipActiveResizeAfterSecondStartupWrite = false
@@ -365,6 +367,7 @@
       try safetyProbe.recordInterruptedTightNotch(checkpoint)
     }
     func clearInterruptedTightNotch() throws {
+      if let clearTightNotchFailure { throw clearTightNotchFailure }
       try safetyProbe.clearInterruptedTightNotch()
     }
     func interruptedTightNotchState(
@@ -376,6 +379,9 @@
     }
     func snapshot() throws -> RemovalSnapshot {
       snapshotCalls += 1
+      if let failSnapshotAt, snapshotCalls == failSnapshotAt {
+        throw RemovalFailure(message: "injected post-step1 snapshot failure")
+      }
       let current = state
       afterSnapshot?(self, snapshotCalls)
       return current

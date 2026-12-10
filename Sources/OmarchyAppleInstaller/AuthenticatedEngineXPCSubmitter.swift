@@ -531,23 +531,23 @@
       // Reuse this same verified connection so credentials are sent only to
       // the peer that supplied the authenticated `ping` reply.
       let verifiedPID = connection.processIdentifier
-      let data: Data = try await withCheckedThrowingContinuation { continuation in
-        guard session.beginRemoval(continuation: continuation) else {
-          continuation.resume(throwing: EngineXPCSubmissionError.notSubmitted)
-          return
-        }
-        guard verifiedPID > 0, connection.processIdentifier == verifiedPID else {
-          session.finishRemoval(throwing: EngineXPCSubmissionError.notSubmitted)
+      guard verifiedPID > 0 else {
+        throw EngineXPCSubmissionError.notSubmitted
+      }
+      guard
+        let proxy = connection.remoteObjectProxyWithErrorHandler({ _ in
+          session.finishRemoval(throwing: EngineXPCSubmissionError.connectionFailed)
           handle.invalidate()
-          return
-        }
+        }) as? ClosedEngineXPCService
+      else {
+        throw EngineXPCSubmissionError.notSubmitted
+      }
+      let data: Data = try await withCheckedThrowingContinuation { continuation in
         guard
-          let proxy = connection.remoteObjectProxyWithErrorHandler({ _ in
-            session.finishRemoval(throwing: EngineXPCSubmissionError.connectionFailed)
-            handle.invalidate()
-          }) as? ClosedEngineXPCService
+          connection.processIdentifier == verifiedPID,
+          session.beginRemoval(continuation: continuation)
         else {
-          session.finishRemoval(throwing: EngineXPCSubmissionError.notSubmitted)
+          continuation.resume(throwing: EngineXPCSubmissionError.notSubmitted)
           handle.invalidate()
           return
         }
@@ -1107,7 +1107,13 @@
     private var removalContinuation: CheckedContinuation<Data, any Error>?
 
     func markDisconnected() {
-      lock.withLock { disconnected = true }
+      let pendingRemoval = lock.withLock { () -> CheckedContinuation<Data, any Error>? in
+        disconnected = true
+        let candidate = removalContinuation
+        removalContinuation = nil
+        return candidate
+      }
+      pendingRemoval?.resume(throwing: EngineXPCSubmissionError.connectionFailed)
     }
 
     func beginPing(continuation: CheckedContinuation<Bool, any Error>) -> Bool {

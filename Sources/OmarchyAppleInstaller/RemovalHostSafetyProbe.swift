@@ -55,18 +55,82 @@
     }
   }
 
-  /// Durable checkpoint written ONLY after Step 1 of a tight-free-space
-  /// trapped-space recovery (`gap < 1 GiB`) succeeds and validates post-Step-1
-  /// geometry, before Step 2 (`growContainer 0`) runs. Binds Step 2 resumption
-  /// strictly to the executed post-notch partition size and approved final
-  /// target (including any pre-existing `< 1 GiB` trailing free space) so a
-  /// refused review or manual repair can never authorize a small GPT gap.
+  /// Durable checkpoint for a tight-free-space trapped-space recovery
+  /// (`gap < 1 GiB`). Written provisionally (`validated: false`, carrying
+  /// `originalPartitionBytes` and `originalCeilingBytes`) immediately before
+  /// Step 1 runs so an interruption right after Step 1 completes can still
+  /// resume after journal reconciliation, then refreshed to `validated: true`
+  /// with exact measured `postNotchPartitionBytes` once Step 1 validates.
   struct InterruptedTightNotchCheckpoint: Equatable, Sendable, Codable {
     let storeUUID: String
     let containerUUID: String
     let partitionOffset: UInt64
     let postNotchPartitionBytes: UInt64
     let targetMacOSBytes: UInt64
+    let validated: Bool
+    let originalPartitionBytes: UInt64?
+    let originalCeilingBytes: UInt64?
+
+    init(
+      storeUUID: String,
+      containerUUID: String,
+      partitionOffset: UInt64,
+      postNotchPartitionBytes: UInt64,
+      targetMacOSBytes: UInt64,
+      validated: Bool = true,
+      originalPartitionBytes: UInt64? = nil,
+      originalCeilingBytes: UInt64? = nil
+    ) {
+      self.storeUUID = storeUUID
+      self.containerUUID = containerUUID
+      self.partitionOffset = partitionOffset
+      self.postNotchPartitionBytes = postNotchPartitionBytes
+      self.targetMacOSBytes = targetMacOSBytes
+      self.validated = validated
+      self.originalPartitionBytes = originalPartitionBytes
+      self.originalCeilingBytes = originalCeilingBytes
+    }
+
+    init(from decoder: any Decoder) throws {
+      let values = try decoder.container(keyedBy: CodingKeys.self)
+      storeUUID = try values.decode(String.self, forKey: .storeUUID)
+      containerUUID = try values.decode(String.self, forKey: .containerUUID)
+      partitionOffset = try values.decode(UInt64.self, forKey: .partitionOffset)
+      postNotchPartitionBytes = try values.decode(UInt64.self, forKey: .postNotchPartitionBytes)
+      targetMacOSBytes = try values.decode(UInt64.self, forKey: .targetMacOSBytes)
+      if values.contains(.validated) {
+        validated = try values.decode(Bool.self, forKey: .validated)
+      } else {
+        validated = true
+      }
+      if values.contains(.originalPartitionBytes) {
+        originalPartitionBytes = try values.decode(UInt64.self, forKey: .originalPartitionBytes)
+      } else {
+        originalPartitionBytes = nil
+      }
+      if values.contains(.originalCeilingBytes) {
+        originalCeilingBytes = try values.decode(UInt64.self, forKey: .originalCeilingBytes)
+      } else {
+        originalCeilingBytes = nil
+      }
+    }
+
+    func matchesLivePartitionSize(_ liveSize: UInt64) -> Bool {
+      if validated {
+        return postNotchPartitionBytes == liveSize
+      }
+      guard let originalPartitionBytes, let originalCeilingBytes,
+        liveSize >= originalCeilingBytes,
+        liveSize < originalPartitionBytes
+      else {
+        return false
+      }
+      let delta =
+        postNotchPartitionBytes >= liveSize
+        ? postNotchPartitionBytes - liveSize
+        : liveSize - postNotchPartitionBytes
+      return delta <= InstallBootSessionMarker.tightNotchAlignmentTolerance
+    }
   }
 
   /// Reads and writes `<workingDirectory>/last-install-boot-session`, checks
@@ -355,10 +419,58 @@
       try unlinkAndSyncFile(named: trappedObservationFileName, in: workingDirectory)
     }
 
+    static let tightNotchAlignmentTolerance: UInt64 = 1_048_576
+
     enum InterruptedTightNotchReadResult: Equatable {
       case absent
       case unreadable
       case present(InterruptedTightNotchCheckpoint)
+    }
+
+    private static func canonicalizeInterruptedTightNotch(
+      _ checkpoint: InterruptedTightNotchCheckpoint
+    ) -> InterruptedTightNotchCheckpoint? {
+      guard let normalizedStoreUUID = normalizeUUID(checkpoint.storeUUID),
+        let normalizedContainerUUID = normalizeUUID(checkpoint.containerUUID),
+        checkpoint.postNotchPartitionBytes > 0,
+        checkpoint.targetMacOSBytes > checkpoint.postNotchPartitionBytes
+      else {
+        return nil
+      }
+      let remainingGap = checkpoint.targetMacOSBytes - checkpoint.postNotchPartitionBytes
+      if checkpoint.validated {
+        guard checkpoint.originalPartitionBytes == nil,
+          checkpoint.originalCeilingBytes == nil,
+          remainingGap >= RemovalLayout.minimumVerifiedNotchGap,
+          remainingGap < RemovalLayout.minimumFreeSpace
+        else {
+          return nil
+        }
+      } else {
+        guard let originalPartitionBytes = checkpoint.originalPartitionBytes,
+          let originalCeilingBytes = checkpoint.originalCeilingBytes,
+          originalCeilingBytes > 0,
+          originalCeilingBytes < checkpoint.postNotchPartitionBytes,
+          checkpoint.postNotchPartitionBytes < originalPartitionBytes,
+          originalPartitionBytes - checkpoint.postNotchPartitionBytes
+            < RemovalLayout.minimumFreeSpace,
+          originalPartitionBytes <= checkpoint.targetMacOSBytes,
+          remainingGap >= RemovalLayout.minimumVerifiedNotchGap,
+          remainingGap < RemovalLayout.minimumFreeSpace + tightNotchAlignmentTolerance
+        else {
+          return nil
+        }
+      }
+      return InterruptedTightNotchCheckpoint(
+        storeUUID: normalizedStoreUUID,
+        containerUUID: normalizedContainerUUID,
+        partitionOffset: checkpoint.partitionOffset,
+        postNotchPartitionBytes: checkpoint.postNotchPartitionBytes,
+        targetMacOSBytes: checkpoint.targetMacOSBytes,
+        validated: checkpoint.validated,
+        originalPartitionBytes: checkpoint.originalPartitionBytes,
+        originalCeilingBytes: checkpoint.originalCeilingBytes
+      )
     }
 
     static func readInterruptedTightNotch(
@@ -375,28 +487,11 @@
       case .data(let data, _):
         guard
           let decoded = try? JSONDecoder().decode(InterruptedTightNotchCheckpoint.self, from: data),
-          let normalizedStoreUUID = normalizeUUID(decoded.storeUUID),
-          let normalizedContainerUUID = normalizeUUID(decoded.containerUUID),
-          decoded.postNotchPartitionBytes > 0,
-          decoded.targetMacOSBytes > decoded.postNotchPartitionBytes
+          let canonical = canonicalizeInterruptedTightNotch(decoded)
         else {
           return .unreadable
         }
-        let remainingGap = decoded.targetMacOSBytes - decoded.postNotchPartitionBytes
-        guard remainingGap >= RemovalLayout.minimumVerifiedNotchGap,
-          remainingGap < RemovalLayout.minimumFreeSpace
-        else {
-          return .unreadable
-        }
-        return .present(
-          InterruptedTightNotchCheckpoint(
-            storeUUID: normalizedStoreUUID,
-            containerUUID: normalizedContainerUUID,
-            partitionOffset: decoded.partitionOffset,
-            postNotchPartitionBytes: decoded.postNotchPartitionBytes,
-            targetMacOSBytes: decoded.targetMacOSBytes
-          )
-        )
+        return .present(canonical)
       }
     }
 
@@ -404,26 +499,9 @@
       _ checkpoint: InterruptedTightNotchCheckpoint,
       in workingDirectory: URL
     ) throws {
-      guard let normalizedStoreUUID = normalizeUUID(checkpoint.storeUUID),
-        let normalizedContainerUUID = normalizeUUID(checkpoint.containerUUID),
-        checkpoint.postNotchPartitionBytes > 0,
-        checkpoint.targetMacOSBytes > checkpoint.postNotchPartitionBytes
-      else {
+      guard let canonical = canonicalizeInterruptedTightNotch(checkpoint) else {
         throw AppleSiliconHostInspectionError.invalidHardwareProperty("interrupted-tight-notch")
       }
-      let remainingGap = checkpoint.targetMacOSBytes - checkpoint.postNotchPartitionBytes
-      guard remainingGap >= RemovalLayout.minimumVerifiedNotchGap,
-        remainingGap < RemovalLayout.minimumFreeSpace
-      else {
-        throw AppleSiliconHostInspectionError.invalidHardwareProperty("interrupted-tight-notch")
-      }
-      let canonical = InterruptedTightNotchCheckpoint(
-        storeUUID: normalizedStoreUUID,
-        containerUUID: normalizedContainerUUID,
-        partitionOffset: checkpoint.partitionOffset,
-        postNotchPartitionBytes: checkpoint.postNotchPartitionBytes,
-        targetMacOSBytes: checkpoint.targetMacOSBytes
-      )
       let encoder = JSONEncoder()
       encoder.outputFormatting = [.sortedKeys]
       let data = try encoder.encode(canonical)
@@ -568,7 +646,7 @@
           checkpoint.partitionOffset == macOS.offset,
           let ceiling = snapshot.macOSContainerCeiling,
           ceiling == macOS.size,
-          checkpoint.postNotchPartitionBytes == macOS.size,
+          checkpoint.matchesLivePartitionSize(macOS.size),
           checkpoint.targetMacOSBytes == target,
           target > macOS.size,
           target - macOS.size >= RemovalLayout.minimumVerifiedNotchGap,
