@@ -29,6 +29,10 @@ work_dir=$(mktemp -d "${TMPDIR:-/tmp}/omarchy-apfs-dmg-verify.XXXXXX")
 image_path="$work_dir/apfs-verify.sparseimage"
 verified_attached_disk=""
 
+# Exit codes:
+#   0 = hdiutil info confirmed candidate_id is attached to image_path
+#   1 = hdiutil info succeeded and confirmed candidate_id is NOT attached
+#   2 = hdiutil info failed; attachment state is unknown
 disk_matches_image() {
   local candidate_id="$1"
   python3 - "$candidate_id" "$image_path" <<'PY'
@@ -39,7 +43,10 @@ import sys
 
 disk_id = sys.argv[1].removeprefix("/dev/")
 expected_image = os.path.realpath(sys.argv[2])
-info = plistlib.loads(subprocess.check_output(["hdiutil", "info", "-plist"]))
+try:
+    info = plistlib.loads(subprocess.check_output(["hdiutil", "info", "-plist"]))
+except Exception:
+    raise SystemExit(2)
 for image in info.get("images", []):
     path = image.get("image-path")
     if not path or os.path.realpath(path) != expected_image:
@@ -52,21 +59,38 @@ raise SystemExit(1)
 PY
 }
 
+cleanup_finished=0
+
 cleanup() {
+  if (( cleanup_finished == 1 )); then
+    return 0
+  fi
   local detach_ok=1
   if [[ -n "$verified_attached_disk" ]]; then
-    if disk_matches_image "$verified_attached_disk" >/dev/null 2>&1; then
+    local match_rc=0
+    set +e
+    disk_matches_image "$verified_attached_disk" >/dev/null 2>&1
+    match_rc=$?
+    set -e
+    if (( match_rc == 0 )); then
       if ! hdiutil detach -force "$verified_attached_disk" >/dev/null 2>&1; then
         detach_ok=0
         echo "Warning: failed to detach $verified_attached_disk; preserving $work_dir" >&2
       fi
+    elif (( match_rc != 1 )); then
+      detach_ok=0
+      echo "Warning: could not verify attachment of $verified_attached_disk (hdiutil info failed); preserving $work_dir" >&2
     fi
   fi
   if (( detach_ok == 1 )); then
     rm -rf -- "$work_dir"
+    verified_attached_disk=""
+    cleanup_finished=1
+    return 0
   fi
+  return 1
 }
-trap cleanup EXIT
+trap 'cleanup || true' EXIT
 
 echo "== T-DMG-1: Creating 4 GiB disposable GPT sparse image =="
 hdiutil create -size 4g -type SPARSE -layout GPTSPUD "$image_path"
@@ -396,4 +420,5 @@ if reason in after:
 print("Verified NoIdleSleepAssertion cleared on release")
 PY
 
+cleanup
 echo "ALL T-DMG CHECKS PASSED (statvfs==CapacityCeiling, shrink/grow geometry, tight-margin error, IOPMAssertion; real P>C execution requires hardware lab TKT-011)"

@@ -18,6 +18,7 @@ struct OnePageInstallerView: View {
   /// The size the owner chose for Omarchy, kept through installation so the
   /// header names it instead of the most Omarchy could take.
   @State private var chosenOmarchyBytes: UInt64?
+  @State private var relaunchResizeState: ResizeActivityMonitor.WatchedResizeState?
   @State private var contentHeight: CGFloat = 400
   /// Set while the native Recovery handoff is prepared before shutdown, and
   /// what to tell the owner if that or the shutdown request fails.
@@ -178,18 +179,44 @@ struct OnePageInstallerView: View {
       statusPanel(title: PlainLanguage.inspectingSubheadline)
 
     case .unsupported(let failure):
+      let relaunchWork =
+        !session.isSimulation && failure.device?.activeWork?.activeResizeStoreIdentifier != nil
+        ? failure.device?.activeWork : nil
+      let displayedHeadline: String = {
+        guard relaunchWork != nil else { return failure.headline }
+        switch relaunchResizeState {
+        case .finished: return PlainLanguage.relaunchResizeFinishedHeadline
+        case .unverifiable: return PlainLanguage.relaunchResizeUnverifiableHeadline
+        default: return failure.headline
+        }
+      }()
+      let displayedDetail: String = {
+        guard relaunchWork != nil else { return failure.plainDetail }
+        switch relaunchResizeState {
+        case .finished: return PlainLanguage.relaunchResizeFinishedGuidance
+        case .unverifiable: return PlainLanguage.relaunchResizeUnverifiableGuidance
+        default: return failure.plainDetail
+        }
+      }()
+      let displayedRemedy: String? = {
+        guard relaunchWork != nil else { return failure.remedy }
+        switch relaunchResizeState {
+        case .finished, .unverifiable: return nil
+        default: return failure.remedy
+        }
+      }()
       messagePanel(
-        headline: failure.headline,
-        detail: failure.plainDetail,
-        remedy: failure.remedy,
+        headline: displayedHeadline,
+        detail: displayedDetail,
+        remedy: displayedRemedy,
         technical: failure.technicalDetail,
         isError: false
       )
-      if !session.isSimulation,
-        let activeWork = failure.device?.activeWork,
-        activeWork.activeResizeStoreIdentifier != nil
-      {
-        RelaunchResizeMonitorPanel(activeWork: activeWork)
+      if let activeWork = relaunchWork {
+        RelaunchResizeMonitorPanel(
+          activeWork: activeWork,
+          onStateChange: { relaunchResizeState = $0 }
+        )
       }
 
     case .welcome:
@@ -1068,6 +1095,7 @@ private struct InstallPanel: View {
 
 private struct RelaunchResizeMonitorPanel: View {
   let activeWork: ActiveWorkDisplay
+  let onStateChange: (ResizeActivityMonitor.WatchedResizeState) -> Void
   @State private var monitor = ResizeActivityMonitor()
   @State private var appearedAt = Date()
 
@@ -1115,6 +1143,9 @@ private struct RelaunchResizeMonitorPanel: View {
       }
       .padding(.vertical, 4)
     }
+    .onChange(of: monitor.watchedResizeState, initial: true) { _, state in
+      onStateChange(state)
+    }
     .onAppear {
       monitor.start(
         targetStoreIdentifier: activeWork.activeResizeStoreIdentifier,
@@ -1124,6 +1155,7 @@ private struct RelaunchResizeMonitorPanel: View {
     }
     .onDisappear {
       monitor.stop()
+      onStateChange(.notWatched)
     }
   }
 }

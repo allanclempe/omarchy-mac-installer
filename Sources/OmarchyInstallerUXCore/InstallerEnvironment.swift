@@ -117,6 +117,7 @@
   public enum TrappedContainerTopology: Equatable, Sendable {
     case directToRecovery
     case middlePartitionsPresent
+    case unexpectedLayout
     case unreadable
   }
 

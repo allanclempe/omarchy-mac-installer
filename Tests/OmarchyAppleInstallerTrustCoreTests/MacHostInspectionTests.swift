@@ -220,6 +220,47 @@
         .middlePartitionsPresent
       )
 
+      let extraAfterRecovery = makeInspector(
+        target: "J314s",
+        internalDisks: propertyList([
+          "AllDisksAndPartitions": [
+            [
+              "DeviceIdentifier": "disk0",
+              "Partitions": [
+                ["DeviceIdentifier": "disk0s1", "Content": "Apple_APFS_ISC"],
+                ["DeviceIdentifier": "disk0s2", "Content": "Apple_APFS"],
+                ["DeviceIdentifier": "disk0s3", "Content": "Apple_APFS_Recovery"],
+                ["DeviceIdentifier": "disk0s4", "Content": "Linux Filesystem"],
+              ],
+            ]
+          ]
+        ])
+      )
+      XCTAssertEqual(
+        extraAfterRecovery.trappedTopology(physicalStoreIdentifier: "disk0s2"),
+        .unexpectedLayout
+      )
+
+      let missingRecoveryIdentifier = makeInspector(
+        target: "J314s",
+        internalDisks: propertyList([
+          "AllDisksAndPartitions": [
+            [
+              "DeviceIdentifier": "disk0",
+              "Partitions": [
+                ["DeviceIdentifier": "disk0s1", "Content": "Apple_APFS_ISC"],
+                ["DeviceIdentifier": "disk0s2", "Content": "Apple_APFS"],
+                ["Content": "Apple_APFS_Recovery"],
+              ],
+            ]
+          ]
+        ])
+      )
+      XCTAssertEqual(
+        missingRecoveryIdentifier.trappedTopology(physicalStoreIdentifier: "disk0s2"),
+        .unreadable
+      )
+
       let failedList = makeInspector(target: "J314s", internalDisks: nil)
       XCTAssertEqual(
         failedList.trappedTopology(physicalStoreIdentifier: "disk0s2"),

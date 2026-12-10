@@ -83,6 +83,75 @@
           pid: 4242, storeIdentifier: "disk0s2", detect: { .probeFailed }),
         .unverifiable
       )
+      // If watched PID's argv became unreadable (`(diskutil)`) while another
+      // readable resize is running, state MUST be .unverifiable (never .finished).
+      let unreadableWatchedPID = ActiveAPFSResizeDetectionResult.active(
+        [
+          ActiveAPFSResizeProcess(
+            pid: 9999,
+            startTime: Date(timeIntervalSince1970: 1_800_000_000),
+            storeIdentifier: "disk5s2",
+            targetBytes: nil,
+            commandLine: "/usr/sbin/diskutil apfs resizeContainer disk5s2 100g"
+          )
+        ],
+        unreadablePIDs: [4242]
+      )
+      XCTAssertEqual(
+        ResizeActivityMonitor.pollWatchedResizeState(
+          pid: 4242, storeIdentifier: "disk0s2", detect: { unreadableWatchedPID }),
+        .unverifiable
+      )
+    }
+
+    @MainActor
+    func testApplicationTerminationVetoRequiresLiveBootResizeDuringExtendedWait() {
+      // Not executing and not removing -> allowed.
+      XCTAssertFalse(
+        InstallerApplicationDelegate.shouldBlockTermination(
+          removalInProgress: false,
+          isExecutionInProgress: false,
+          isExtendedResizeWait: false,
+          hasLiveBootContainerResize: { false }
+        )
+      )
+      // Removal in progress -> always blocked.
+      XCTAssertTrue(
+        InstallerApplicationDelegate.shouldBlockTermination(
+          removalInProgress: true,
+          isExecutionInProgress: false,
+          isExtendedResizeWait: true,
+          hasLiveBootContainerResize: { true }
+        )
+      )
+      // Extended wait + live boot-container resizeContainer -> unblocked for Apple menu Restart.
+      XCTAssertFalse(
+        InstallerApplicationDelegate.shouldBlockTermination(
+          removalInProgress: false,
+          isExecutionInProgress: true,
+          isExtendedResizeWait: true,
+          hasLiveBootContainerResize: { true }
+        )
+      )
+      // Extended wait banner still up, but resizeContainer already exited into
+      // addPartition (or lost checkpoint) -> MUST stay blocked!
+      XCTAssertTrue(
+        InstallerApplicationDelegate.shouldBlockTermination(
+          removalInProgress: false,
+          isExecutionInProgress: true,
+          isExtendedResizeWait: true,
+          hasLiveBootContainerResize: { false }
+        )
+      )
+      // Below 30 min threshold -> blocked even when live boot resize is running.
+      XCTAssertTrue(
+        InstallerApplicationDelegate.shouldBlockTermination(
+          removalInProgress: false,
+          isExecutionInProgress: true,
+          isExtendedResizeWait: false,
+          hasLiveBootContainerResize: { true }
+        )
+      )
     }
 
     private final class Script: @unchecked Sendable {

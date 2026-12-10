@@ -212,9 +212,13 @@
     public static let resizeExtendedWaitHeadline =
       "If macOS storage resize appears stopped"
     public static let resizeExtendedWaitGuidance =
-      "If disk activity has stayed flat and the resize appears stopped, restart macOS cleanly from the Apple menu. After restarting, reopen \(windowTitle) and choose Installation → Remove Omarchy… from the menu bar to check the disk layout and reclaim any trapped space (nothing in macOS will be deleted)."
+      "If disk activity has stayed flat and the resize appears stopped, restart macOS cleanly from the Apple menu. After restarting, reopen \(windowTitle) and choose Installation → Remove Omarchy… from the menu bar to inspect the disk layout and reclaim any trapped space (if the trapped layout wasn’t recorded on an earlier boot yet, Remove Omarchy will record it and ask for one clean restart before reclaiming; nothing in macOS will be deleted)."
+    public static let relaunchResizeFinishedHeadline =
+      "The background disk resize appears to have finished"
     public static let relaunchResizeFinishedGuidance =
       "The disk resize appears to have finished. Choose Check again to inspect the current disk state."
+    public static let relaunchResizeUnverifiableHeadline =
+      "Couldn’t confirm whether the disk resize is still running"
     public static let relaunchResizeUnverifiableGuidance =
       "Couldn’t confirm whether the disk resize is still running. Choose Check again to recheck."
 
@@ -571,6 +575,14 @@
           remedy:
             "If a disk resize just stopped responding, restart macOS first. Inspect the disk layout in Disk Utility or run `diskutil apfs list` before removing an existing installation or reclaiming space."
         )
+      case .unexpectedLayout:
+        return FailureDisplay(
+          headline: "macOS storage has \(trappedText) of unreclaimed resize space",
+          plainDetail:
+            "Your macOS APFS container (\(container)) is smaller than its partition (\(partition)), and your disk has an unexpected partition layout that needs review before automatic recovery. No disk changes were made during this check.",
+          remedy:
+            "If a disk resize just stopped responding, restart macOS first. Inspect the disk layout in Disk Utility or run `diskutil list` and `diskutil apfs list` before changing partitions."
+        )
       case .unreadable:
         return FailureDisplay(
           headline: "macOS storage has \(trappedText) of unreclaimed resize space",
@@ -588,7 +600,7 @@
           plainDetail:
             "Your macOS APFS container (\(container)) is smaller than its disk partition (\(partition)), leaving \(trappedText) unusable by both macOS and Omarchy. No disk changes were made during this check.",
           remedy:
-            "If a resize just stalled, restart macOS first so the storage service starts cleanly. Then choose Installation → Remove Omarchy… from the menu bar to return the trapped space to macOS (nothing in macOS will be deleted)."
+            "Choose Installation → Remove Omarchy… from the menu bar to inspect and return the trapped space to macOS (if this layout hasn’t been recorded on an earlier boot yet, Remove Omarchy will record it and ask for one clean restart first; nothing in macOS will be deleted)."
         )
       }
       return FailureDisplay(

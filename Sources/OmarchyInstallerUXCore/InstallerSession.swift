@@ -666,20 +666,19 @@
       }
     }
 
-    /// Whether app termination (including Apple menu → Restart) should be
-    /// vetoed. Blocks quit while privileged work is running, EXCEPT once an
-    /// active macOS APFS shrink has exceeded the extended-wait threshold
-    /// (30 minutes) so the user can follow the restart guidance cleanly without
-    /// AppKit cancelling Restart.
-    public func shouldBlockTermination(now: Date = Date()) -> Bool {
-      guard isExecutionInProgress else { return false }
-      if journal.isShrinkingMacOS,
-        let shrinkStartedAt = journal.shrinkStartedAt,
-        PlainLanguage.shouldShowResizeEscalation(elapsed: now.timeIntervalSince(shrinkStartedAt))
-      {
-        return false
-      }
-      return true
+    /// True while privileged execution is running and the live journal shows an
+    /// active macOS APFS shrink that has exceeded the 30-minute extended-wait
+    /// threshold. Callers gating app termination MUST pair this with a live
+    /// boot-container resize process check so Restart is never permitted once
+    /// `resizeContainer` exits into `addPartition` or later installation work.
+    public func isExtendedResizeWait(now: Date = Date()) -> Bool {
+      guard isExecutionInProgress,
+        journal.isShrinkingMacOS,
+        let shrinkStartedAt = journal.shrinkStartedAt
+      else { return false }
+      return PlainLanguage.shouldShowResizeEscalation(
+        elapsed: now.timeIntervalSince(shrinkStartedAt)
+      )
     }
 
     /// Leaves the credential sheet behind and shows the Install screen. Safe

@@ -108,6 +108,10 @@
     /// The disk was checked after the failure and is exactly as approved, so
     /// the removal record can go.
     var nothingDeleted = false
+    /// Refused by a read-only pre-command safety guard (active resize check,
+    /// partition identity, or container UUID/ceiling verification) before
+    /// spawning `diskutil`. Distinct from a `diskutil` execution failure.
+    var refusedBeforeCommand = false
     var errorDescription: String? { message }
   }
 
@@ -288,7 +292,11 @@
         let ceiling = snapshot.macOSContainerCeiling,
         ceiling == liveMacOS.size
       {
-        try? disks.clearTrappedObservation()
+        do {
+          try disks.clearTrappedObservation()
+        } catch {
+          throw RemovalFailure(message: RemovalText.rebootStateUnverifiable)
+        }
       }
       switch try RemovalLayout.recognize(snapshot) {
       case .freeSpace(let macOS, let target, let trappedCeiling):
@@ -430,6 +438,9 @@
             "macOS reclaims both the \(RemovalText.size(trapped)) trapped inside its partition and the \(RemovalText.size(adjacentGap)) of unallocated space directly after it in one resize step without deleting any files."
           )
         }
+        notes.append(
+          "Only continue if you have restarted your Mac since the interrupted disk resize."
+        )
       } else {
         notes.append(
           "macOS takes all the unallocated space directly after it, whatever put it there.")
@@ -589,7 +600,10 @@
 
   protocol RemovalDiskOperating: Sendable {
     func hasActiveResizeProcess() -> Bool
-    func requireRebootBeforeTrappedSpaceRecovery(for geometry: TrappedSpaceGeometry) throws
+    func requireRebootBeforeTrappedSpaceRecovery(
+      for geometry: TrappedSpaceGeometry,
+      allowRecordingObservation: Bool
+    ) throws
     func clearTrappedObservation() throws
     func snapshot() throws -> RemovalSnapshot
     func evidence(for installation: RemovalInstallation, disk: String) throws -> RemovalEvidence
@@ -602,19 +616,45 @@
     func growLimit(_ macOS: RemovalPartition, disk: String) throws -> UInt64
     func deleteContainer(_ stub: RemovalPartition, disk: String) throws
     func erasePartition(_ partition: RemovalPartition, disk: String) throws
-    func resizeContainer(_ macOS: RemovalPartition, to bytes: UInt64, disk: String) throws
-    func growContainer(_ macOS: RemovalPartition, disk: String) throws
+    func resizeContainer(
+      _ macOS: RemovalPartition,
+      expectedContainerUUID: String,
+      expectedCeiling: UInt64,
+      to bytes: UInt64,
+      disk: String
+    ) throws
+    func growContainer(
+      _ macOS: RemovalPartition,
+      expectedContainerUUID: String,
+      expectedCeiling: UInt64?,
+      disk: String
+    ) throws
   }
 
   extension RemovalDiskOperating {
     func hasActiveResizeProcess() -> Bool { false }
+    func requireRebootBeforeTrappedSpaceRecovery(
+      for geometry: TrappedSpaceGeometry,
+      allowRecordingObservation: Bool
+    ) throws {
+      _ = (geometry, allowRecordingObservation)
+    }
     func requireRebootBeforeTrappedSpaceRecovery(for geometry: TrappedSpaceGeometry) throws {
-      _ = geometry
+      try requireRebootBeforeTrappedSpaceRecovery(for: geometry, allowRecordingObservation: true)
     }
     func clearTrappedObservation() throws {}
-    func resizeContainer(_ macOS: RemovalPartition, to bytes: UInt64, disk: String) throws {
-      _ = (macOS, bytes, disk)
+    func resizeContainer(
+      _ macOS: RemovalPartition,
+      expectedContainerUUID: String,
+      expectedCeiling: UInt64,
+      to bytes: UInt64,
+      disk: String
+    ) throws {
+      _ = (macOS, expectedContainerUUID, expectedCeiling, bytes, disk)
       throw RemovalFailure(message: "Targeted APFS container resize is unsupported here.")
+    }
+    func growContainer(_ macOS: RemovalPartition, disk: String) throws {
+      try growContainer(macOS, expectedContainerUUID: "", expectedCeiling: nil, disk: disk)
     }
   }
 
@@ -628,21 +668,23 @@
       guard !disks.hasActiveResizeProcess() else {
         throw RemovalFailure(message: RemovalText.activeResizeRunning)
       }
-      if let trappedSpace = plan.trappedSpace {
-        try disks.requireRebootBeforeTrappedSpaceRecovery(
-          for: TrappedSpaceGeometry(
-            disk: plan.snapshot.disk,
-            partitionIdentifier: plan.macOS.identifier,
-            partitionOffset: plan.macOS.offset,
-            storeUUID: plan.snapshot.macOSStoreUUID,
-            containerUUID: plan.snapshot.macOSContainerUUID,
-            partitionBytes: plan.macOS.size,
-            containerCeilingBytes: trappedSpace.initialCeiling
-          )
-        )
-      }
       let first = try disks.snapshot()
       try plan.validate(first, removed: [])
+      if let trappedSpace = plan.trappedSpace {
+        let liveMacOS = try plan.live(plan.macOS, in: first)
+        try disks.requireRebootBeforeTrappedSpaceRecovery(
+          for: TrappedSpaceGeometry(
+            disk: first.disk,
+            partitionIdentifier: liveMacOS.identifier,
+            partitionOffset: liveMacOS.offset,
+            storeUUID: first.macOSStoreUUID,
+            containerUUID: first.macOSContainerUUID,
+            partitionBytes: liveMacOS.size,
+            containerCeilingBytes: trappedSpace.initialCeiling
+          ),
+          allowRecordingObservation: false
+        )
+      }
       if let notchBytes = plan.trappedSpace?.notchBytes {
         try reclaimTrappedSpace(
           plan,
@@ -704,31 +746,55 @@
       record: (String) throws -> Void
     ) throws {
       let macOS = try plan.live(plan.macOS, in: initialSnapshot)
+      guard let expectedCeiling = plan.trappedSpace?.initialCeiling else {
+        throw RemovalFailure(message: "macOS storage state is inconsistent. Removal stopped.")
+      }
       try record("reclaiming-trapped-space-step1")
       do {
-        try disks.resizeContainer(macOS, to: notchBytes, disk: initialSnapshot.disk)
+        try disks.resizeContainer(
+          macOS,
+          expectedContainerUUID: initialSnapshot.macOSContainerUUID,
+          expectedCeiling: expectedCeiling,
+          to: notchBytes,
+          disk: initialSnapshot.disk
+        )
+      } catch let error as RemovalFailure where error.refusedBeforeCommand {
+        throw RemovalFailure(
+          message: error.message,
+          complete: error.complete,
+          nothingDeleted: true,
+          refusedBeforeCommand: true
+        )
       } catch {
-        throw refusedStep1(plan, error)
+        throw refusedBeforeMutation(plan, error)
       }
 
       let afterStep1 = try disks.snapshot()
       try plan.validate(afterStep1, removed: [], macOSMode: .trappedStep1(notchBytes: notchBytes))
       try? disks.clearTrappedObservation()
-      guard let postNotchMacOS = afterStep1.partitions.first(where: { $0.uuid == plan.macOS.uuid })
+      guard let postNotchMacOS = afterStep1.partitions.first(where: { $0.uuid == plan.macOS.uuid }),
+        let postNotchCeiling = afterStep1.macOSContainerCeiling
       else {
         throw RemovalFailure(message: "The disk layout changed unexpectedly. Removal stopped.")
       }
       try record("returning-space-to-macos")
-      try disks.growContainer(postNotchMacOS, disk: afterStep1.disk)
+      try disks.growContainer(
+        postNotchMacOS,
+        expectedContainerUUID: afterStep1.macOSContainerUUID,
+        expectedCeiling: postNotchCeiling,
+        disk: afterStep1.disk
+      )
       try plan.validate(disks.snapshot(), removed: [], macOSMode: .trappedComplete)
       try record("complete")
     }
 
-    /// If Step 1 fails before changing any partition, container, or APFS
-    /// ceiling, mark `nothingDeleted: true` so the helper deletes its removal
-    /// record instead of permanently locking out future installs and removals.
-    private func refusedStep1(_ plan: OmarchyRemovalPlan, _ error: Error) -> Error {
-      guard let now = try? disks.snapshot(),
+    /// If a first-step resize fails before changing any partition, container,
+    /// or APFS ceiling, mark `nothingDeleted: true` so the helper deletes its
+    /// removal record instead of permanently locking out future installs and
+    /// removals. Never runs `disks.snapshot()` while an active resize is live.
+    private func refusedBeforeMutation(_ plan: OmarchyRemovalPlan, _ error: Error) -> Error {
+      guard !disks.hasActiveResizeProcess(),
+        let now = try? disks.snapshot(),
         (try? plan.validate(now, removed: [])) != nil,
         now.macOSContainerCeiling == plan.snapshot.macOSContainerCeiling
       else {
@@ -775,8 +841,34 @@
             "macOS reports it can only grow to \(RemovalText.size(limit)), not \(RemovalText.size(plan.targetMacOSBytes))."
         )
       }
-      if plan.members.isEmpty { try record("returning-space-to-macos") }
-      try disks.growContainer(macOS, disk: current.disk)
+      if plan.members.isEmpty {
+        guard !disks.hasActiveResizeProcess() else {
+          throw RemovalFailure(message: RemovalText.activeResizeRunning)
+        }
+        try record("returning-space-to-macos")
+        do {
+          try disks.growContainer(
+            macOS,
+            expectedContainerUUID: current.macOSContainerUUID,
+            expectedCeiling: current.macOSContainerCeiling,
+            disk: current.disk
+          )
+        } catch let error as RemovalFailure where error.refusedBeforeCommand {
+          throw RemovalFailure(
+            message: error.message,
+            complete: error.complete,
+            nothingDeleted: true,
+            refusedBeforeCommand: true
+          )
+        }
+      } else {
+        try disks.growContainer(
+          macOS,
+          expectedContainerUUID: current.macOSContainerUUID,
+          expectedCeiling: current.macOSContainerCeiling,
+          disk: current.disk
+        )
+      }
       try plan.validate(disks.snapshot(), removed: removed, expanded: true)
       if plan.trappedSpace != nil {
         try? disks.clearTrappedObservation()

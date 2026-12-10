@@ -73,9 +73,12 @@
     /// Standard `[Apple_APFS_ISC, macOS, Apple_APFS_Recovery]` frame with
     /// `trailingFreeBytes` unallocated directly after macOS before Apple Recovery.
     case directToRecovery(trailingFreeBytes: UInt64)
-    /// Another partition sits between macOS and Apple Recovery (or the frame
-    /// does not match `[Apple_APFS_ISC, macOS, Apple_APFS_Recovery]`).
+    /// One or more partitions sit strictly between macOS and Apple Recovery.
     case middlePartitionsPresent
+    /// The partition list parsed cleanly, but the disk frame does not match
+    /// `[Apple_APFS_ISC, macOS, Apple_APFS_Recovery]` (for example an extra
+    /// partition after Apple Recovery or missing ISC/Recovery frame).
+    case unexpectedLayout
     /// The partition list or partition offsets could not be read.
     case unreadable
   }
@@ -161,16 +164,29 @@
       else {
         return .unreadable
       }
-      guard partitions.count == 3,
-        (partitions[0]["Content"] as? String) == "Apple_APFS_ISC",
-        (partitions[1]["DeviceIdentifier"] as? String) == physicalStoreIdentifier,
-        (partitions[1]["Content"] as? String) == "Apple_APFS",
-        (partitions[2]["Content"] as? String) == "Apple_APFS_Recovery",
-        let recoveryIdentifier = partitions[2]["DeviceIdentifier"] as? String
+      guard
+        let macOSIndex = partitions.firstIndex(where: {
+          ($0["DeviceIdentifier"] as? String) == physicalStoreIdentifier
+            && ($0["Content"] as? String) == "Apple_APFS"
+        }),
+        let recoveryIndex = partitions.lastIndex(where: {
+          ($0["Content"] as? String) == "Apple_APFS_Recovery"
+        })
       else {
+        return .unexpectedLayout
+      }
+      if recoveryIndex > macOSIndex + 1 {
         return .middlePartitionsPresent
       }
-      guard let macOSID = APFSVolumeIdentifier(physicalStoreIdentifier),
+      guard partitions.count == 3,
+        macOSIndex == 1,
+        recoveryIndex == 2,
+        (partitions[0]["Content"] as? String) == "Apple_APFS_ISC"
+      else {
+        return .unexpectedLayout
+      }
+      guard let recoveryIdentifier = partitions[2]["DeviceIdentifier"] as? String,
+        let macOSID = APFSVolumeIdentifier(physicalStoreIdentifier),
         let recoveryID = APFSVolumeIdentifier(recoveryIdentifier),
         let macOSInfo = partitionInfo(for: macOSID),
         let recoveryInfo = partitionInfo(for: recoveryID),

@@ -30,7 +30,7 @@
 
   public enum ActiveAPFSResizeDetectionResult: Equatable, Sendable {
     case none
-    case active([ActiveAPFSResizeProcess])
+    case active([ActiveAPFSResizeProcess], unreadablePIDs: Set<pid_t> = [])
     case probeFailed
 
     public var hasActiveOrUnknownResize: Bool {
@@ -41,7 +41,7 @@
     }
 
     public var firstActiveProcess: ActiveAPFSResizeProcess? {
-      if case .active(let processes) = self {
+      if case .active(let processes, _) = self {
         return processes.first
       }
       return nil
@@ -88,7 +88,7 @@
         return .probeFailed
       }
       var matches = [ActiveAPFSResizeProcess]()
-      var sawUnreadableDiskutil = false
+      var unreadablePIDs = Set<pid_t>()
       for entry in entries {
         if let parsed = Self.parseMutatingResizeArguments(entry.arguments) {
           matches.append(
@@ -103,15 +103,16 @@
         } else if Self.isUnreadableDiskutilCommand(entry.arguments) {
           // Apple's `ps` prints `(diskutil)` when argv cannot be read (for
           // example transiently during exec/exit or restricted KERN_PROCARGS2).
-          // Fail closed as `.probeFailed` (retryable unknown work) rather than
-          // fabricating a synthetic resize on `disk0` for an unrelated command.
-          sawUnreadableDiskutil = true
+          // Record the PID so active-process watchers treat it as unverifiable
+          // rather than finished, and fail closed as `.probeFailed` when no
+          // readable mutating resize is present.
+          unreadablePIDs.insert(entry.pid)
         }
       }
       if !matches.isEmpty {
-        return .active(matches)
+        return .active(matches, unreadablePIDs: unreadablePIDs)
       }
-      return sawUnreadableDiskutil ? .probeFailed : .none
+      return !unreadablePIDs.isEmpty ? .probeFailed : .none
     }
 
     public func hasActiveResizeProcess() -> Bool {

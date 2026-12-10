@@ -53,8 +53,14 @@
       effectiveSafetyProbe.hasActiveResizeProcess()
     }
 
-    func requireRebootBeforeTrappedSpaceRecovery(for geometry: TrappedSpaceGeometry) throws {
-      try effectiveSafetyProbe.requireRebootBeforeTrappedSpaceRecovery(for: geometry)
+    func requireRebootBeforeTrappedSpaceRecovery(
+      for geometry: TrappedSpaceGeometry,
+      allowRecordingObservation: Bool
+    ) throws {
+      try effectiveSafetyProbe.requireRebootBeforeTrappedSpaceRecovery(
+        for: geometry,
+        allowRecordingObservation: allowRecordingObservation
+      )
     }
 
     func clearTrappedObservation() throws {
@@ -460,26 +466,71 @@
       try requireIdentity(partition, disk: disk)
       try mutate(["eraseVolume", "free", "none", partition.identifier])
     }
-    func resizeContainer(_ macOS: RemovalPartition, to bytes: UInt64, disk: String) throws {
-      guard !effectiveSafetyProbe.hasActiveResizeProcess() else {
-        throw RemovalFailure(message: RemovalText.activeResizeRunning)
-      }
-      try requireIdentity(macOS, disk: disk)
-      let liveCeiling = try liveContainerCeiling(for: macOS)
-      guard liveCeiling > 0, liveCeiling < bytes, bytes < macOS.size else {
-        throw RemovalFailure(message: "macOS storage changed before resizing. Removal stopped.")
+    func resizeContainer(
+      _ macOS: RemovalPartition,
+      expectedContainerUUID: String,
+      expectedCeiling: UInt64,
+      to bytes: UInt64,
+      disk: String
+    ) throws {
+      try preCommand {
+        guard !effectiveSafetyProbe.hasActiveResizeProcess() else {
+          throw RemovalFailure(message: RemovalText.activeResizeRunning)
+        }
+        try requireIdentity(macOS, disk: disk)
+        let live = try liveContainerState(for: macOS)
+        guard !expectedContainerUUID.isEmpty,
+          live.uuid.uppercased() == expectedContainerUUID.uppercased(),
+          live.ceiling == expectedCeiling,
+          live.ceiling > 0,
+          live.ceiling < bytes,
+          bytes < macOS.size
+        else {
+          throw RemovalFailure(message: "macOS storage changed before resizing. Removal stopped.")
+        }
       }
       try mutate(["apfs", "resizeContainer", macOS.identifier, String(bytes)])
     }
-    func growContainer(_ macOS: RemovalPartition, disk: String) throws {
-      guard !effectiveSafetyProbe.hasActiveResizeProcess() else {
-        throw RemovalFailure(message: RemovalText.activeResizeRunning)
+    func growContainer(
+      _ macOS: RemovalPartition,
+      expectedContainerUUID: String,
+      expectedCeiling: UInt64?,
+      disk: String
+    ) throws {
+      try preCommand {
+        guard !effectiveSafetyProbe.hasActiveResizeProcess() else {
+          throw RemovalFailure(message: RemovalText.activeResizeRunning)
+        }
+        try requireIdentity(macOS, disk: disk)
+        let live = try liveContainerState(for: macOS)
+        guard !expectedContainerUUID.isEmpty,
+          live.uuid.uppercased() == expectedContainerUUID.uppercased()
+        else {
+          throw RemovalFailure(message: "macOS storage changed before resizing. Removal stopped.")
+        }
+        if let expectedCeiling, live.ceiling != expectedCeiling {
+          throw RemovalFailure(message: "macOS storage changed before resizing. Removal stopped.")
+        }
       }
-      try requireIdentity(macOS, disk: disk)
       try mutate(["apfs", "resizeContainer", macOS.identifier, "0"])
     }
 
-    private func liveContainerCeiling(for macOS: RemovalPartition) throws -> UInt64 {
+    /// Wraps read-only mutation-boundary checks that run strictly before
+    /// spawning `diskutil`, tagging any refusal with `refusedBeforeCommand`.
+    private func preCommand<T>(_ work: () throws -> T) throws -> T {
+      do {
+        return try work()
+      } catch var failure as RemovalFailure {
+        failure.refusedBeforeCommand = true
+        throw failure
+      } catch {
+        throw RemovalFailure(message: error.localizedDescription, refusedBeforeCommand: true)
+      }
+    }
+
+    private func liveContainerState(
+      for macOS: RemovalPartition
+    ) throws -> (uuid: String, ceiling: UInt64) {
       let apfs = try plist(["apfs", "list", "-plist"])
       guard let rawContainers = apfs["Containers"] as? [[String: Any]] else {
         throw RemovalFailure(message: "macOS storage state could not be verified. Removal stopped.")
@@ -493,10 +544,13 @@
         let storeUUID = (store["DiskUUID"] as? String)?.uppercased()
         return dev == macOS.identifier && storeUUID == macOS.uuid.uppercased()
       }
-      guard matching.count == 1, let ceiling = try? number(matching[0], "CapacityCeiling") else {
+      guard matching.count == 1,
+        let containerUUID = try? uuid(matching[0], "APFSContainerUUID"),
+        let ceiling = try? number(matching[0], "CapacityCeiling")
+      else {
         throw RemovalFailure(message: "macOS storage state could not be verified. Removal stopped.")
       }
-      return ceiling
+      return (containerUUID, ceiling)
     }
 
     /// Commands take the BSD identifier from the snapshot just validated, after

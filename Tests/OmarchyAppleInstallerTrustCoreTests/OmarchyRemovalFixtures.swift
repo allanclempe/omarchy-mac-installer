@@ -314,6 +314,8 @@
     var step1MutatesBeforeFailing = false
     var driftUUIDAfterStep1 = false
     var driftOffsetAfterStep1 = false
+    var preCommandRefusalOnGrow: RemovalFailure?
+    var preCommandRefusalFlipsActiveResize = false
     let failAt: Int?
     let skipGrowth: Bool
 
@@ -331,8 +333,14 @@
     func hasActiveResizeProcess() -> Bool {
       safetyProbe.hasActiveResizeProcess()
     }
-    func requireRebootBeforeTrappedSpaceRecovery(for geometry: TrappedSpaceGeometry) throws {
-      try safetyProbe.requireRebootBeforeTrappedSpaceRecovery(for: geometry)
+    func requireRebootBeforeTrappedSpaceRecovery(
+      for geometry: TrappedSpaceGeometry,
+      allowRecordingObservation: Bool
+    ) throws {
+      try safetyProbe.requireRebootBeforeTrappedSpaceRecovery(
+        for: geometry,
+        allowRecordingObservation: allowRecordingObservation
+      )
     }
     func clearTrappedObservation() throws {
       try safetyProbe.clearTrappedObservation()
@@ -380,7 +388,14 @@
       try record("erase:\(partition.uuid)")
       state.partitions.removeAll { $0.uuid == partition.uuid }
     }
-    func resizeContainer(_ macOS: RemovalPartition, to bytes: UInt64, disk: String) throws {
+    func resizeContainer(
+      _ macOS: RemovalPartition,
+      expectedContainerUUID: String,
+      expectedCeiling: UInt64,
+      to bytes: UInt64,
+      disk: String
+    ) throws {
+      _ = (expectedContainerUUID, expectedCeiling)
       if step1MutatesBeforeFailing, operations.count + 1 == failAt {
         state.macOSContainerCeiling = bytes
       }
@@ -402,7 +417,19 @@
       )
       state.macOSContainerCeiling = resultingSize
     }
-    func growContainer(_ macOS: RemovalPartition, disk: String) throws {
+    func growContainer(
+      _ macOS: RemovalPartition,
+      expectedContainerUUID: String,
+      expectedCeiling: UInt64?,
+      disk: String
+    ) throws {
+      _ = (expectedContainerUUID, expectedCeiling)
+      if let refusal = preCommandRefusalOnGrow {
+        if preCommandRefusalFlipsActiveResize {
+          safetyProbe = StubRemovalHostSafetyProbe(activeResize: true)
+        }
+        throw refusal
+      }
       try record("grow:\(macOS.uuid)")
       if !skipGrowth, let index = state.partitions.firstIndex(where: { $0.uuid == macOS.uuid }) {
         let next = state.partitions.filter { $0.offset > macOS.offset }.map(\.offset).min()!

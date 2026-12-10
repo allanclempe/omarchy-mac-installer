@@ -21,10 +21,18 @@
   }
 
   /// Durable record of trapped APFS geometry observed on a prior boot.
-  /// Valid only when the file's mtime and `observedAtUnixSeconds` are strictly
-  /// prior to `kern.boottime`, within `maxObservationAgeSeconds`, and from a
-  /// different `kern.bootsessionuuid`. Cleared on install submission, healthy
-  /// removal inspection, and removal execution/completion.
+  /// Authorized only when no Omarchy install ran on this boot (`last-install-boot-session`
+  /// and `execution-journals/` mtimes), the observation file's mtime and
+  /// `observedAtUnixSeconds` are strictly prior to `kern.boottime`, age is
+  /// within `maxObservationAgeSeconds`, and `bootSessionUUID` differs from
+  /// the current boot. Cleared fail-closed on install submission and healthy
+  /// non-trapped removal inspection, and cleared on removal completion.
+  ///
+  /// Note on OS boundary: macOS exposes no kernel APFS resize-epoch or devfs
+  /// resize timestamp for already-exited external `diskutil` invocations, so
+  /// this record guards against unrecorded same-boot stalls while the removal
+  /// ticket also asks the owner to confirm they restarted since any interrupted
+  /// disk resize.
   struct TrappedSpaceObservation: Equatable, Sendable, Codable {
     let bootSessionUUID: String
     let storeUUID: String
@@ -337,11 +345,18 @@
   /// resizes and same-boot trapped-space repair attempts.
   protocol RemovalHostSafetyProbing: Sendable {
     func hasActiveResizeProcess() -> Bool
-    func requireRebootBeforeTrappedSpaceRecovery(for geometry: TrappedSpaceGeometry) throws
+    func requireRebootBeforeTrappedSpaceRecovery(
+      for geometry: TrappedSpaceGeometry,
+      allowRecordingObservation: Bool
+    ) throws
     func clearTrappedObservation() throws
   }
 
   extension RemovalHostSafetyProbing {
+    func requireRebootBeforeTrappedSpaceRecovery(for geometry: TrappedSpaceGeometry) throws {
+      try requireRebootBeforeTrappedSpaceRecovery(for: geometry, allowRecordingObservation: true)
+    }
+
     func clearTrappedObservation() throws {}
   }
 
@@ -402,7 +417,10 @@
       try clearObservation(workingDirectory)
     }
 
-    func requireRebootBeforeTrappedSpaceRecovery(for geometry: TrappedSpaceGeometry) throws {
+    func requireRebootBeforeTrappedSpaceRecovery(
+      for geometry: TrappedSpaceGeometry,
+      allowRecordingObservation: Bool
+    ) throws {
       guard !geometry.disk.isEmpty,
         !geometry.partitionIdentifier.isEmpty,
         let normalizedStoreUUID = InstallBootSessionMarker.normalizeUUID(geometry.storeUUID),
@@ -455,26 +473,28 @@
       }
 
       func recordCurrentBootObservationAndRefuse() throws -> Never {
-        let observation = TrappedSpaceObservation(
-          bootSessionUUID: currentUUID,
-          storeUUID: canonicalGeometry.storeUUID,
-          containerUUID: canonicalGeometry.containerUUID,
-          partitionOffset: canonicalGeometry.partitionOffset,
-          partitionBytes: canonicalGeometry.partitionBytes,
-          containerCeilingBytes: canonicalGeometry.containerCeilingBytes,
-          observedAtUnixSeconds: now.timeIntervalSince1970
-        )
-        do {
-          try writeObservation(observation, workingDirectory)
-        } catch {
-          throw RemovalFailure(message: RemovalText.rebootStateUnverifiable)
+        if allowRecordingObservation {
+          let observation = TrappedSpaceObservation(
+            bootSessionUUID: currentUUID,
+            storeUUID: canonicalGeometry.storeUUID,
+            containerUUID: canonicalGeometry.containerUUID,
+            partitionOffset: canonicalGeometry.partitionOffset,
+            partitionBytes: canonicalGeometry.partitionBytes,
+            containerCeilingBytes: canonicalGeometry.containerCeilingBytes,
+            observedAtUnixSeconds: now.timeIntervalSince1970
+          )
+          do {
+            try writeObservation(observation, workingDirectory)
+          } catch {
+            throw RemovalFailure(message: RemovalText.rebootStateUnverifiable)
+          }
         }
         throw RemovalFailure(message: RemovalText.restartRequiredBeforeTrappedSpaceRecovery)
       }
 
       // Veto 1: any install run on this boot refuses trapped-space recovery,
-      // and records the current trapped geometry on this boot so one clean
-      // restart authorizes recovery on the next boot.
+      // and (during review) records the current trapped geometry on this boot
+      // so one clean restart authorizes recovery on the next boot.
       switch readMarker(workingDirectory) {
       case .present(let rawMarkerUUID):
         guard let markerUUID = InstallBootSessionMarker.normalizeUUID(rawMarkerUUID) else {
@@ -502,11 +522,9 @@
         }
       }
 
-      // Positive proof: a prior boot observed this exact trapped geometry
-      // strictly before the current boot started, within the bounded 24-hour
-      // recovery window, with matching file mtime < bootTime. Corrupted or
-      // tampered observation files fail closed.
-      let existingObservation: TrappedSpaceObservation?
+      // Require a prior-boot observation of this exact trapped geometry written
+      // strictly before `bootTime`, within the bounded 24-hour window, with
+      // file mtime < bootTime. Corrupted or tampered observation files fail closed.
       switch readObservation(workingDirectory) {
       case .unreadable:
         throw RemovalFailure(message: RemovalText.rebootStateUnverifiable)
@@ -521,17 +539,13 @@
         {
           return
         }
-        existingObservation = observation
       case .absent:
-        existingObservation = nil
+        break
       }
 
-      if let existingObservation,
-        existingObservation.matches(canonicalGeometry),
-        existingObservation.bootSessionUUID == currentUUID
-      {
-        throw RemovalFailure(message: RemovalText.restartRequiredBeforeTrappedSpaceRecovery)
-      }
+      // Refresh the current-boot observation on every review refusal (including
+      // revisiting an expired same-boot record) so the timestamp stays fresh
+      // for the subsequent restart.
       try recordCurrentBootObservationAndRefuse()
     }
   }
@@ -548,8 +562,11 @@
 
     func hasActiveResizeProcess() -> Bool { activeResize }
 
-    func requireRebootBeforeTrappedSpaceRecovery(for geometry: TrappedSpaceGeometry) throws {
-      _ = geometry
+    func requireRebootBeforeTrappedSpaceRecovery(
+      for geometry: TrappedSpaceGeometry,
+      allowRecordingObservation: Bool
+    ) throws {
+      _ = (geometry, allowRecordingObservation)
       if let rebootFailure { throw rebootFailure }
     }
   }

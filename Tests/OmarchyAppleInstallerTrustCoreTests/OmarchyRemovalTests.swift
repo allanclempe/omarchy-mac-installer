@@ -1954,6 +1954,46 @@
       }
       try InstallBootSessionMarker.clearTrappedObservation(in: root)
 
+      // 1c. Revisiting an expired observation on the SAME boot refreshes its
+      //     timestamp so the subsequent reboot authorizes recovery cleanly.
+      try InstallBootSessionMarker.writeTrappedObservation(staleObservation, in: root)
+      try stampObservationMtime(boot1Now)
+      let laterSameBootNow = boot1Now.addingTimeInterval(25 * 60 * 60)
+      let sameBootRefreshProbe = SystemRemovalHostSafetyProbe(
+        workingDirectory: root,
+        activeResizeDetector: ActiveAPFSResizeDetector(runPS: { idlePS }),
+        readBootSessionUUID: { boot1 },
+        readBootTime: { boot1Time },
+        readNow: { laterSameBootNow }
+      )
+      XCTAssertThrowsError(
+        try sameBootRefreshProbe.requireRebootBeforeTrappedSpaceRecovery(for: geometry)
+      )
+      if case .present(let refreshed, _) = InstallBootSessionMarker.readTrappedObservation(in: root)
+      {
+        XCTAssertEqual(refreshed.observedAtUnixSeconds, laterSameBootNow.timeIntervalSince1970)
+      } else {
+        XCTFail("Expected same-boot revisit to refresh observation timestamp")
+      }
+      try InstallBootSessionMarker.clearTrappedObservation(in: root)
+
+      // 1d. Execution (allowRecordingObservation: false) NEVER writes an
+      //     observation on refusal.
+      let execNoWriteProbe = SystemRemovalHostSafetyProbe(
+        workingDirectory: root,
+        activeResizeDetector: ActiveAPFSResizeDetector(runPS: { idlePS }),
+        readBootSessionUUID: { boot2 },
+        readBootTime: { boot2Time },
+        readNow: { boot2Now }
+      )
+      XCTAssertThrowsError(
+        try execNoWriteProbe.requireRebootBeforeTrappedSpaceRecovery(
+          for: geometry,
+          allowRecordingObservation: false
+        )
+      )
+      XCTAssertEqual(InstallBootSessionMarker.readTrappedObservation(in: root), .absent)
+
       // 2. Old Boot-1 marker with NO prior observation (for example an external
       //    or unrecorded resize on Boot 2) MUST NOT authorize same-boot recovery.
       //    It records (boot2, geometry) and refuses until Boot 3!
@@ -2013,7 +2053,8 @@
       XCTAssertEqual(InstallBootSessionMarker.readTrappedObservation(in: root), .absent)
 
       // 2b. Healthy non-trapped inspection through OmarchyRemovalPlan clears any
-      //     leftover observation (for example after an external Terminal repair).
+      //     leftover observation (for example after an external Terminal repair)
+      //     and fails closed if clearing fails.
       try InstallBootSessionMarker.writeTrappedObservation(staleObservation, in: root)
       XCTAssertNotEqual(InstallBootSessionMarker.readTrappedObservation(in: root), .absent)
       let healthyDisk = FakeRemovalDisk(F.freeSpaceOnly(), install: nil)
@@ -2023,6 +2064,16 @@
       )
       _ = try OmarchyRemovalPlan(disks: healthyDisk)
       XCTAssertEqual(InstallBootSessionMarker.readTrappedObservation(in: root), .absent)
+
+      let failingClearDisk = FakeRemovalDisk(F.freeSpaceOnly(), install: nil)
+      failingClearDisk.safetyProbe = SystemRemovalHostSafetyProbe(
+        workingDirectory: root,
+        activeResizeDetector: ActiveAPFSResizeDetector(runPS: { idlePS }),
+        clearObservation: { _ in throw CocoaError(.fileWriteNoPermission) }
+      )
+      XCTAssertThrowsError(try OmarchyRemovalPlan(disks: failingClearDisk)) { error in
+        XCTAssertEqual((error as? RemovalFailure)?.message, RemovalText.rebootStateUnverifiable)
+      }
 
       // 3. Corrupted observation or write failure fails closed with
       //    rebootStateUnverifiable (never looping on restartRequired).
@@ -2314,6 +2365,25 @@
         smallGapDisk.state.macOSContainerCeiling,
         800_000_000_000 + 64 * 1_048_576
       )
+      // Free-space-only grow pre-command refusal marks nothingDeleted = true
+      // without issuing any follow-up snapshot() while an active resize is live.
+      let freeRefusedDisk = FakeRemovalDisk(F.freeSpaceOnly(), install: nil)
+      let freeRefusedPlan = try OmarchyRemovalPlan(disks: freeRefusedDisk)
+      freeRefusedDisk.preCommandRefusalOnGrow = RemovalFailure(
+        message: RemovalText.activeResizeRunning,
+        refusedBeforeCommand: true
+      )
+      freeRefusedDisk.preCommandRefusalFlipsActiveResize = true
+      freeRefusedDisk.snapshotCalls = 0
+      XCTAssertThrowsError(
+        try OmarchyRemovalExecutor(disks: freeRefusedDisk).execute(freeRefusedPlan) { _ in }
+      ) { error in
+        let failure = error as? RemovalFailure
+        XCTAssertEqual(failure?.nothingDeleted, true)
+        XCTAssertEqual(failure?.refusedBeforeCommand, true)
+      }
+      // Exactly 2 snapshots in execute() + removeAndReturnSpace(), zero after refusal.
+      XCTAssertEqual(freeRefusedDisk.snapshotCalls, 2)
     }
 
     func testTrappedSpaceTicketPreservesWireFormatAndExactReclaimBytes() throws {
@@ -2491,6 +2561,58 @@
         )
       }
     }
+
+    func testFreeSpacePreCommandRefusalDeletesRecordWhilePostDeletionRefusalKeepsIt() async throws {
+      // Free-space-only: pre-command refusal before spawning diskutil clears
+      // the removal record so subsequent review/install requests are not stranded.
+      do {
+        let root = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let disk = FakeRemovalDisk(F.freeSpaceOnly(), install: nil)
+        let service = server(root: root, disk: disk)
+        let review = try await service.removal(ticketID: nil, confirmation: "", authorization: nil)
+        let ticket = try XCTUnwrap(review.ticket)
+        disk.preCommandRefusalOnGrow = RemovalFailure(
+          message: RemovalText.activeResizeRunning,
+          refusedBeforeCommand: true
+        )
+        let reply = try await service.removal(
+          ticketID: ticket.id, confirmation: ticket.confirmation, authorization: authorization()
+        )
+        XCTAssertFalse(reply.completed)
+        XCTAssertFalse(reply.requiresReview)
+        let recordURL = root.appendingPathComponent("removal-\(ticket.id.uuidString).json")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: recordURL.path))
+        // Subsequent review succeeds cleanly (not locked out by an unfinished record).
+        disk.preCommandRefusalOnGrow = nil
+        let nextReview = try await service.removal(
+          ticketID: nil, confirmation: "", authorization: nil
+        )
+        XCTAssertNotNil(nextReview.ticket)
+      }
+
+      // Installation removal: once partitions have been deleted, a pre-command
+      // refusal on growContainer MUST still retain the removal record.
+      do {
+        let root = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let disk = FakeRemovalDisk(F.converged(), install: F.convergedInstall)
+        let service = server(root: root, disk: disk)
+        let review = try await service.removal(ticketID: nil, confirmation: "", authorization: nil)
+        let ticket = try XCTUnwrap(review.ticket)
+        disk.preCommandRefusalOnGrow = RemovalFailure(
+          message: RemovalText.activeResizeRunning,
+          refusedBeforeCommand: true
+        )
+        let reply = try await service.removal(
+          ticketID: ticket.id, confirmation: ticket.confirmation, authorization: authorization()
+        )
+        XCTAssertFalse(reply.completed)
+        XCTAssertTrue(reply.requiresReview)
+        let recordURL = root.appendingPathComponent("removal-\(ticket.id.uuidString).json")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: recordURL.path))
+      }
+    }
   }
 
   private struct RemovalCredentials: MachineOwnerCredentialValidating {
@@ -2539,8 +2661,18 @@
     func erasePartition(_ partition: RemovalPartition, disk: String) throws {
       try self.disk.erasePartition(partition, disk: disk)
     }
-    func growContainer(_ macOS: RemovalPartition, disk: String) throws {
-      try self.disk.growContainer(macOS, disk: disk)
+    func growContainer(
+      _ macOS: RemovalPartition,
+      expectedContainerUUID: String,
+      expectedCeiling: UInt64?,
+      disk: String
+    ) throws {
+      try self.disk.growContainer(
+        macOS,
+        expectedContainerUUID: expectedContainerUUID,
+        expectedCeiling: expectedCeiling,
+        disk: disk
+      )
     }
   }
 

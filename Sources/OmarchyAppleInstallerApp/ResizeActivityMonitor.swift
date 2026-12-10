@@ -124,7 +124,7 @@ final class ResizeActivityMonitor {
       return .finished
     case .probeFailed:
       return .unverifiable
-    case .active(let processes):
+    case .active(let processes, let unreadablePIDs):
       let expectedStore = normalizeBSDName(storeIdentifier)
       let stillPresent = processes.contains { process in
         if let pid, process.pid != pid {
@@ -135,7 +135,15 @@ final class ResizeActivityMonitor {
         }
         return true
       }
-      return stillPresent ? .running : .finished
+      if stillPresent {
+        return .running
+      }
+      // If the watched PID's argv became unreadable (`(diskutil)`) alongside
+      // another readable resize, treat it as unverifiable rather than finished.
+      if let pid {
+        return unreadablePIDs.contains(pid) ? .unverifiable : .finished
+      }
+      return unreadablePIDs.isEmpty ? .finished : .unverifiable
     }
   }
 

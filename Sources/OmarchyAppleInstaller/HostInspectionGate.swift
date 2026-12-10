@@ -62,17 +62,63 @@
       submitter: @escaping @Sendable () throws -> AuthenticatedEngineXPCSubmitter
     ) async -> Bool {
       let probe = SystemInstallerHelperProbe(submitter: submitter)
-      switch await probe.ping() {
-      case .refused:
-        return await probe.isLoaded()
+      return await evaluateOutdatedHelper(
+        ping: await probe.ping(),
+        isLoaded: { await probe.isLoaded() },
+        reportedVersion: { await probe.reportedVersion() },
+        installedVersion: { Self.installedHelperVersion() },
+        bundledVersion: InstallerHelperProvisioner.bundledHelperVersion()
+      )
+    }
+
+    static func evaluateOutdatedHelper(
+      ping: AuthenticatedEngineXPCSubmitter.PingResult,
+      isLoaded: @Sendable () async -> Bool,
+      reportedVersion: @Sendable () async -> String?,
+      installedVersion: @Sendable () -> String?,
+      bundledVersion: String?
+    ) async -> Bool {
+      guard let bundled = bundledVersion, !bundled.isEmpty else {
+        return false
+      }
+      switch ping {
       case .answered:
-        guard let bundled = InstallerHelperProvisioner.bundledHelperVersion() else {
+        // Only a confirmed non-empty version different from the bundled build
+        // proves an older helper; a failed/nil version lookup fails closed.
+        guard let reported = await reportedVersion(), !reported.isEmpty else {
           return false
         }
-        return await probe.reportedVersion() != bundled
+        return reported != bundled
+      case .refused:
+        // Only treat a refused ping as an idle outdated helper when launchd
+        // shows the job loaded AND the installed helper binary on disk carries
+        // a confirmed non-empty version strictly different from this app's build.
+        guard await isLoaded(),
+          let installed = installedVersion(), !installed.isEmpty
+        else {
+          return false
+        }
+        return installed != bundled
       case .noAnswer:
         return false
       }
+    }
+
+    static func installedHelperVersion(
+      label: String = InstallerProductIdentity.helperIdentifier,
+      launchDaemonPath: String = InstallerProductIdentity.systemLaunchDaemonPath
+    ) -> String? {
+      let binaryPath =
+        HelperRemovalFate.jobProgram(atPath: launchDaemonPath)
+        ?? "/Library/PrivilegedHelperTools/\(label)"
+      let helper = URL(fileURLWithPath: binaryPath, isDirectory: false)
+      guard FileManager.default.isExecutableFile(atPath: helper.path),
+        let info = CFBundleCopyInfoDictionaryForURL(helper as CFURL) as? [String: Any],
+        let version = info["CFBundleVersion"] as? String, !version.isEmpty
+      else {
+        return nil
+      }
+      return version
     }
 
     private static func liveProcessSnapshot() async -> ProcessSnapshot {
@@ -223,7 +269,7 @@
         return .helperWorkUnknown
       case .idle:
         switch resizeState {
-        case .active(let processes):
+        case .active(let processes, _):
           return .activeWork(helperWorking: false, activeResize: processes.first)
         case .probeFailed:
           return .helperWorkUnknown
@@ -244,7 +290,7 @@
         case .directToRecovery(let trailingFreeBytes):
           canRecoverViaRemoval =
             trailingFreeBytes >= RemovalLayout.minimumFreeSpace || notchBytes != nil
-        case .middlePartitionsPresent, .unreadable:
+        case .middlePartitionsPresent, .unexpectedLayout, .unreadable:
           canRecoverViaRemoval = false
         }
         return .trappedContainer(

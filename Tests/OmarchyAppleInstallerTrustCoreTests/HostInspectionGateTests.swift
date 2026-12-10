@@ -171,6 +171,7 @@
         MacOSTrappedTopology.directToRecovery(trailingFreeBytes: 0),
         .directToRecovery(trailingFreeBytes: 2 << 30),
         .middlePartitionsPresent,
+        .unexpectedLayout,
         .unreadable,
       ] {
         let counts = CallCounter()
@@ -265,9 +266,10 @@
         """
 
       let detector = ActiveAPFSResizeDetector(runPS: { psOutput })
-      guard case .active(let processes) = detector.detect() else {
+      guard case .active(let processes, let unreadablePIDs) = detector.detect() else {
         return XCTFail("Expected active resize processes")
       }
+      XCTAssertEqual(unreadablePIDs, [111])
       XCTAssertEqual(processes.count, 7)
       XCTAssertEqual(processes[0].pid, 101)
       XCTAssertEqual(processes[0].storeIdentifier, "disk0s2")
@@ -307,6 +309,21 @@
       })
       XCTAssertEqual(unreadableDiskutil.detect(), .probeFailed)
       XCTAssertTrue(unreadableDiskutil.hasActiveResizeProcess())
+
+      // Unreadable `(diskutil)` alongside another readable resize preserves
+      // the unreadable PID so active watchers don't falsely mark it finished.
+      let mixedDetector = ActiveAPFSResizeDetector(runPS: {
+        """
+        501 Thu Dec 10 11:40:00 2026 (diskutil)
+        502 Thu Dec 10 11:41:00 2026 /usr/sbin/diskutil apfs resizeContainer disk5s2 100g
+        """
+      })
+      guard case .active(let mixedProcesses, let mixedUnreadablePIDs) = mixedDetector.detect()
+      else {
+        return XCTFail("Expected .active with unreadablePIDs")
+      }
+      XCTAssertEqual(mixedProcesses.map(\.pid), [502])
+      XCTAssertEqual(mixedUnreadablePIDs, [501])
 
       let failedDetector = ActiveAPFSResizeDetector(runPS: {
         throw BoundedProcessError.nonZeroExit(status: 1, stderrLastLine: "denied")
@@ -357,6 +374,65 @@
       )
       let outdatedObs = await outdatedIdle.observeWork()
       XCTAssertEqual(outdatedObs, .idle)
+
+      // evaluateOutdatedHelper MUST fail closed (false) on nil reportedVersion,
+      // matching version, noAnswer, or refused ping when installed version matches/missing.
+      let nilVersionOutdated = await StartupHelperWorkProbe.evaluateOutdatedHelper(
+        ping: .answered,
+        isLoaded: { true },
+        reportedVersion: { nil },
+        installedVersion: { "2.3.0" },
+        bundledVersion: "2.4.0"
+      )
+      XCTAssertFalse(nilVersionOutdated)
+      let currentAnsweredOutdated = await StartupHelperWorkProbe.evaluateOutdatedHelper(
+        ping: .answered,
+        isLoaded: { true },
+        reportedVersion: { "2.4.0" },
+        installedVersion: { "2.4.0" },
+        bundledVersion: "2.4.0"
+      )
+      XCTAssertFalse(currentAnsweredOutdated)
+      let olderAnsweredOutdated = await StartupHelperWorkProbe.evaluateOutdatedHelper(
+        ping: .answered,
+        isLoaded: { true },
+        reportedVersion: { "2.3.0" },
+        installedVersion: { "2.3.0" },
+        bundledVersion: "2.4.0"
+      )
+      XCTAssertTrue(olderAnsweredOutdated)
+      let refusedSameBuildOutdated = await StartupHelperWorkProbe.evaluateOutdatedHelper(
+        ping: .refused,
+        isLoaded: { true },
+        reportedVersion: { nil },
+        installedVersion: { "2.4.0" },
+        bundledVersion: "2.4.0"
+      )
+      XCTAssertFalse(refusedSameBuildOutdated)
+      let refusedUnknownInstalledOutdated = await StartupHelperWorkProbe.evaluateOutdatedHelper(
+        ping: .refused,
+        isLoaded: { true },
+        reportedVersion: { nil },
+        installedVersion: { nil },
+        bundledVersion: "2.4.0"
+      )
+      XCTAssertFalse(refusedUnknownInstalledOutdated)
+      let refusedOlderInstalledOutdated = await StartupHelperWorkProbe.evaluateOutdatedHelper(
+        ping: .refused,
+        isLoaded: { true },
+        reportedVersion: { nil },
+        installedVersion: { "2.3.0" },
+        bundledVersion: "2.4.0"
+      )
+      XCTAssertTrue(refusedOlderInstalledOutdated)
+      let noAnswerOutdated = await StartupHelperWorkProbe.evaluateOutdatedHelper(
+        ping: .noAnswer,
+        isLoaded: { true },
+        reportedVersion: { "2.3.0" },
+        installedVersion: { "2.3.0" },
+        bundledVersion: "2.4.0"
+      )
+      XCTAssertFalse(noAnswerOutdated)
 
       // Busy RPC reply on a live childless helper reports .working.
       let busyReply = StartupHelperWorkProbe(

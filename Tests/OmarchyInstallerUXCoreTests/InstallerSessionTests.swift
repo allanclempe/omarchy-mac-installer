@@ -221,6 +221,27 @@
       XCTAssertFalse(occupiedFailure.remedy?.contains("nothing in macOS will be deleted") == true)
       XCTAssertTrue(occupiedFailure.plainDetail.contains("another partition"))
 
+      // Unexpected layout (for example extra partition after Recovery) MUST NOT
+      // falsely claim another partition sits between macOS and Apple Recovery.
+      environment.host = HostDisplay(
+        chipAndSpace: "Apple M1 Pro · 250 GB free",
+        supported: false,
+        trappedContainer: TrappedContainerDisplay(
+          containerBytes: 842_663_104_512,
+          partitionBytes: 994_662_584_320,
+          trappedBytes: 151_999_479_808,
+          physicalStoreIdentifier: "disk1s2",
+          canRecoverViaRemoval: false,
+          topology: .unexpectedLayout
+        )
+      )
+      await session.inspect()
+      guard case .unsupported(let unexpectedFailure) = session.phase else {
+        return XCTFail("Expected .unsupported for unexpected layout")
+      }
+      XCTAssertFalse(unexpectedFailure.plainDetail.contains("another partition"))
+      XCTAssertTrue(unexpectedFailure.plainDetail.contains("unexpected partition layout"))
+
       // Unreadable partition map MUST NOT falsely claim another partition exists.
       environment.host = HostDisplay(
         chipAndSpace: "Apple M1 Pro · 250 GB free",
@@ -963,20 +984,20 @@
       XCTAssertFalse(session.isExecutionInProgress)
     }
 
-    func testShouldBlockTerminationUnblocksOnlyAfterExtendedMacOSShrinkWait() async throws {
+    func testIsExtendedResizeWaitActivatesOnlyAfter30MinutesOfActiveMacOSShrink() async throws {
       let environment = MockInstallerEnvironment()
       let helperGate = OperationGate()
       environment.executeGate = helperGate
       let session = await ready(environment)
-      XCTAssertFalse(session.shouldBlockTermination())
+      XCTAssertFalse(session.isExtendedResizeWait())
 
       session.presentInstallCredentials()
       let credentials = try authorization()
       let task = Task { await session.submit(credentials) }
       await helperGate.waitUntilEntered()
 
-      // Executing before shrink starts -> termination blocked.
-      XCTAssertTrue(session.shouldBlockTermination())
+      // Executing before shrink starts -> not extended resize wait.
+      XCTAssertFalse(session.isExtendedResizeWait())
       let lines = try JournalFixture.lines()
       for line in lines.prefix(4) {
         environment.savedJournal?(line)
@@ -994,20 +1015,20 @@
         await task.value
         return XCTFail("Expected .installing with shrinkStartedAt")
       }
-      // Below 30 min -> still blocked.
-      XCTAssertTrue(
-        session.shouldBlockTermination(
+      // Below 30 min -> false.
+      XCTAssertFalse(
+        session.isExtendedResizeWait(
           now: shrinkStart.addingTimeInterval(PlainLanguage.resizeEscalationThresholdSeconds - 1)
         )
       )
-      // At/above 30 min -> unblocked so Apple menu → Restart succeeds.
-      XCTAssertFalse(
-        session.shouldBlockTermination(
+      // At/above 30 min -> true.
+      XCTAssertTrue(
+        session.isExtendedResizeWait(
           now: shrinkStart.addingTimeInterval(PlainLanguage.resizeEscalationThresholdSeconds)
         )
       )
 
-      // Once apfs-target-prepared completes -> shrink ends and termination blocks again!
+      // Once apfs-target-prepared completes -> shrink ends and returns false.
       environment.savedJournal?(lines[4])
       await waitUntil {
         if case .installing(let display) = session.phase {
@@ -1015,15 +1036,15 @@
         }
         return false
       }
-      XCTAssertTrue(
-        session.shouldBlockTermination(
+      XCTAssertFalse(
+        session.isExtendedResizeWait(
           now: shrinkStart.addingTimeInterval(PlainLanguage.resizeEscalationThresholdSeconds + 60)
         )
       )
 
       await helperGate.release()
       await task.value
-      XCTAssertFalse(session.shouldBlockTermination())
+      XCTAssertFalse(session.isExtendedResizeWait())
     }
 
     func testQuitDuringPayloadWaitPreventsLateSuccessfulWaitFromSubmitting() async throws {

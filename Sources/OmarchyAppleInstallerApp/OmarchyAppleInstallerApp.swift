@@ -4,12 +4,46 @@ import OmarchyInstallerUXCore
 import SwiftUI
 
 @MainActor
-private final class InstallerApplicationDelegate: NSObject, NSApplicationDelegate {
+final class InstallerApplicationDelegate: NSObject, NSApplicationDelegate {
   static var removalInProgress = false
   static weak var session: InstallerSession?
 
+  static func shouldBlockTermination(
+    removalInProgress: Bool,
+    isExecutionInProgress: Bool,
+    isExtendedResizeWait: Bool,
+    hasLiveBootContainerResize: () -> Bool
+  ) -> Bool {
+    if removalInProgress { return true }
+    guard isExecutionInProgress else { return false }
+    // Allow Apple menu → Restart ONLY while the extended shrink wait banner is
+    // active AND a live mutating `diskutil apfs resizeContainer` targeting the
+    // boot container is still running right now. Once `resizeContainer` exits
+    // into `addPartition` or subsequent disk work (even if the advisory journal
+    // tailer stopped), termination stays strictly blocked.
+    if isExtendedResizeWait && hasLiveBootContainerResize() {
+      return false
+    }
+    return true
+  }
+
+  private static func liveBootContainerResizeRunning() -> Bool {
+    guard case .active(let processes, _) = ActiveAPFSResizeDetector().detect() else {
+      return false
+    }
+    return processes.contains {
+      ResizeActivityMonitor.storeTargetsBootContainer($0.storeIdentifier)
+    }
+  }
+
   func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-    if Self.removalInProgress || Self.session?.shouldBlockTermination() == true {
+    let blocked = Self.shouldBlockTermination(
+      removalInProgress: Self.removalInProgress,
+      isExecutionInProgress: Self.session?.isExecutionInProgress == true,
+      isExtendedResizeWait: Self.session?.isExtendedResizeWait() == true,
+      hasLiveBootContainerResize: Self.liveBootContainerResizeRunning
+    )
+    if blocked {
       NSSound.beep()
       return .terminateCancel
     }

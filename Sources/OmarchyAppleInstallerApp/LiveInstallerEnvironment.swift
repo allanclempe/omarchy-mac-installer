@@ -163,6 +163,8 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
         displayTopology = .directToRecovery
       case .middlePartitionsPresent:
         displayTopology = .middlePartitionsPresent
+      case .unexpectedLayout:
+        displayTopology = .unexpectedLayout
       case .unreadable:
         displayTopology = .unreadable
       }
