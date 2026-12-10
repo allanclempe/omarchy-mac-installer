@@ -303,6 +303,7 @@
     var snapshotCalls = 0
     var evidenceReads = 0
     var limitOverride: UInt64?
+    var afterReviewEvidence: ((FakeRemovalDisk) -> Void)?
     var afterPlanning: ((FakeRemovalDisk) -> Void)?
     var safetyProbe: any RemovalHostSafetyProbing = StubRemovalHostSafetyProbe()
     /// A failing container delete first drops the container's last volume.
@@ -358,6 +359,7 @@
     }
     func evidence(for installation: RemovalInstallation, disk: String) throws -> RemovalEvidence {
       evidenceReads += 1
+      if evidenceReads == 1 { afterReviewEvidence?(self) }
       if evidenceReads == 2 { afterPlanning?(self) }
       guard let files else {
         throw RemovalFailure(message: "disk0s4 couldn’t be read without mounting it.")

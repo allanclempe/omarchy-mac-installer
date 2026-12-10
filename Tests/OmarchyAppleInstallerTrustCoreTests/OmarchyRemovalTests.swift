@@ -2655,6 +2655,26 @@
         XCTAssertTrue(FileManager.default.fileExists(atPath: recordURL.path))
       }
 
+      // Active resize starting during review-time evidence collection refuses
+      // immediately BEFORE calling `disks.startup(snapshot)` (`diskutil info`)
+      // and never issues a ticket.
+      do {
+        let root = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let disk = FakeRemovalDisk(F.converged(), install: F.convergedInstall)
+        disk.afterReviewEvidence = {
+          $0.safetyProbe = StubRemovalHostSafetyProbe(activeResize: true)
+        }
+        let service = server(root: root, disk: disk)
+        do {
+          _ = try await service.removal(ticketID: nil, confirmation: "", authorization: nil)
+          XCTFail("Expected activeResizeRunning refusal before startup read")
+        } catch let failure as RemovalFailure {
+          XCTAssertEqual(failure.message, RemovalText.activeResizeRunning)
+        }
+        XCTAssertEqual(disk.startupReads, 0)
+      }
+
       // Active resize starting during evidence recheck before the first deletion
       // refuses immediately BEFORE reading startup state (`diskutil info`),
       // modifying the startup disk, writing a journal, or deleting.

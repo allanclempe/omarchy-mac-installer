@@ -305,6 +305,9 @@
             for: Self.trappedGeometry(in: snapshot, macOS: macOS, ceiling: trappedCeiling)
           )
         }
+        guard !disks.hasActiveResizeProcess() else {
+          throw RemovalFailure(message: RemovalText.activeResizeRunning)
+        }
         let limit = try disks.growLimit(macOS, disk: snapshot.disk)
         guard limit.addingReportingOverflow(1_048_576).partialValue >= target else {
           throw RemovalFailure(
@@ -345,6 +348,9 @@
         }
         if let reason = evidence.problem(for: found) {
           throw RemovalFailure(message: RemovalText.unconfirmed(found, reason: reason))
+        }
+        guard !disks.hasActiveResizeProcess() else {
+          throw RemovalFailure(message: RemovalText.activeResizeRunning)
         }
         let startup = try disks.startup(snapshot)
         kind = .installation
@@ -975,7 +981,7 @@
       guard !disks.hasActiveResizeProcess() else {
         throw RemovalFailure(
           message:
-            "\(RemovalText.activeResizeRunningStopped) macOS accepted the startup disk change for “\(name)”, but the installer couldn’t verify startup state safely while a disk resize is running. Nothing was deleted.",
+            "\(RemovalText.activeResizeRunningStopped) macOS accepted the startup disk change for “\(name)”, but the installer couldn’t confirm startup state safely before verifying no disk resize is running. Nothing was deleted.",
           complete: true
         )
       }
@@ -998,7 +1004,7 @@
         guard !disks.hasActiveResizeProcess() else {
           throw RemovalFailure(
             message:
-              "\(RemovalText.activeResizeRunningStopped) macOS accepted the startup disk change for “\(name)”, but the installer couldn’t confirm the updated startup state safely while a disk resize is running. Nothing was deleted.",
+              "\(RemovalText.activeResizeRunningStopped) macOS accepted the startup disk change for “\(name)”, but the installer couldn’t confirm the updated startup state safely before verifying no disk resize is running. Nothing was deleted.",
             complete: true
           )
         }

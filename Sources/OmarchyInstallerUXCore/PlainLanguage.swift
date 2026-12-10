@@ -218,7 +218,7 @@
     }
 
     public static func relaunchResizeFinishedGuidance(storeIdentifier: String) -> String {
-      "The watched disk resize on \(storeIdentifier) appears to have finished. Choose Check again to inspect the current disk state and confirm no other disk operations are running."
+      "The watched disk resize on \(storeIdentifier) appears to have finished. Choose Check again to recheck for active installer work or APFS disk resizes and inspect the current disk state."
     }
 
     public static func relaunchResizeUnverifiableHeadline(storeIdentifier: String) -> String {
