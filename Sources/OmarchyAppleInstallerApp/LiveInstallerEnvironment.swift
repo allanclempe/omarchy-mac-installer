@@ -502,7 +502,16 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
   }
 
   func probeHelperStatus() async -> HelperDisplay {
-    await InstallerHelperSetup.probeDisplay()
+    let observation = await StartupHelperWorkProbe(
+      submitter: InstallerHelperSetup.submitter
+    ).observeDetailed()
+    if let passive = StartupHelperWorkProbe.passiveHelperStatus(
+      observation: observation,
+      canInstall: InstallerHelperSetup.canInstall
+    ) {
+      return HelperDisplay(status: passive, canInstall: InstallerHelperSetup.canInstall)
+    }
+    return await InstallerHelperSetup.probeDisplay()
   }
 
   func ensureHelper(

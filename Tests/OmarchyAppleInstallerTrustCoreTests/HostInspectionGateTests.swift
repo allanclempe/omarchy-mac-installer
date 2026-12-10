@@ -404,18 +404,20 @@
       XCTAssertEqual(childObs, .working)
     }
 
-    func testRemovalSheetStartGateBlocksUnverifiedLiveHelperAndAvoidsWakingStoppedOutdatedHelper() {
+    func testRemovalSheetStartGateBlocksUnverifiedLiveHelperAndAvoidsWakingStoppedOutdatedHelper()
+      throws
+    {
       let resize = ActiveAPFSResizeProcess(
         pid: 42, startTime: nil, storeIdentifier: "disk0s2", targetBytes: nil,
         commandLine: "/usr/sbin/diskutil apfs resizeContainer disk0s2 0"
       )
-      // Live unqueryable helper MUST refuse (.helperWorkUnknown) so it is never unloaded.
+      // Live unqueryable helper MUST refuse (.helperWorkUnknown) at precheck.
       XCTAssertEqual(
         RemovalSheetStartGate.evaluate(
           helperObservation: .init(work: .unknown, helperLoadedButStopped: false),
           resizeState: .none,
-          installedVersion: { "2.3.0" },
-          bundledVersion: "2.4.0"
+          canInstall: true,
+          installedMatchesCurrentApp: { false }
         ),
         .helperWorkUnknown
       )
@@ -424,8 +426,8 @@
         RemovalSheetStartGate.evaluate(
           helperObservation: .init(work: .unknown, helperLoadedButStopped: false),
           resizeState: .probeFailed,
-          installedVersion: { "2.3.0" },
-          bundledVersion: "2.4.0"
+          canInstall: true,
+          installedMatchesCurrentApp: { false }
         ),
         .resizeStatusUnknown
       )
@@ -434,8 +436,8 @@
         RemovalSheetStartGate.evaluate(
           helperObservation: .init(work: .idle, helperLoadedButStopped: true),
           resizeState: .active([resize]),
-          installedVersion: { "2.3.0" },
-          bundledVersion: "2.4.0"
+          canInstall: true,
+          installedMatchesCurrentApp: { false }
         ),
         .busy
       )
@@ -443,37 +445,41 @@
         RemovalSheetStartGate.evaluate(
           helperObservation: .init(work: .working, helperLoadedButStopped: false),
           resizeState: .none,
-          installedVersion: { "2.4.0" },
-          bundledVersion: "2.4.0"
+          canInstall: true,
+          installedMatchesCurrentApp: { true }
         ),
         .busy
       )
-      // Stopped outdated (or unversioned) helper routes straight to credentials without waking it.
+      // Self-installing build (`canInstall: true`) with a stopped incompatible helper
+      // (different build, different signing hash, or different pinned client CDHash)
+      // routes straight to credentials without waking the helper via XPC ping.
       XCTAssertEqual(
         RemovalSheetStartGate.evaluate(
           helperObservation: .init(work: .idle, helperLoadedButStopped: true),
           resizeState: .none,
-          installedVersion: { "2.3.0" },
-          bundledVersion: "2.4.0"
+          canInstall: true,
+          installedMatchesCurrentApp: { false }
         ),
         .stoppedOutdatedHelperNeedsCredentials
       )
+      // Package-managed build (`canInstall: false`) preserves the existing scan
+      // path even when the stopped helper binary differs.
       XCTAssertEqual(
         RemovalSheetStartGate.evaluate(
           helperObservation: .init(work: .idle, helperLoadedButStopped: true),
           resizeState: .none,
-          installedVersion: { nil },
-          bundledVersion: "2.4.0"
+          canInstall: false,
+          installedMatchesCurrentApp: { false }
         ),
-        .stoppedOutdatedHelperNeedsCredentials
+        .proceedToProbe
       )
       // Stopped matching helper or live idle current helper proceeds to probe.
       XCTAssertEqual(
         RemovalSheetStartGate.evaluate(
           helperObservation: .init(work: .idle, helperLoadedButStopped: true),
           resizeState: .none,
-          installedVersion: { "2.4.0" },
-          bundledVersion: "2.4.0"
+          canInstall: true,
+          installedMatchesCurrentApp: { true }
         ),
         .proceedToProbe
       )
@@ -481,10 +487,116 @@
         RemovalSheetStartGate.evaluate(
           helperObservation: .init(work: .idle, helperLoadedButStopped: false),
           resizeState: .none,
-          installedVersion: { "2.4.0" },
-          bundledVersion: "2.4.0"
+          canInstall: true,
+          installedMatchesCurrentApp: { true }
         ),
         .proceedToProbe
+      )
+
+      // Passive startup status override prevents inspectRecoveryAccount() and
+      // checkWhetherHelperIsSwitchedOff() from waking a stopped incompatible helper.
+      XCTAssertEqual(
+        StartupHelperWorkProbe.passiveHelperStatus(
+          observation: .init(work: .idle, helperLoadedButStopped: true),
+          canInstall: true,
+          installedMatchesCurrentApp: { false }
+        ),
+        .outdated
+      )
+      XCTAssertNil(
+        StartupHelperWorkProbe.passiveHelperStatus(
+          observation: .init(work: .idle, helperLoadedButStopped: true),
+          canInstall: true,
+          installedMatchesCurrentApp: { true }
+        )
+      )
+      XCTAssertNil(
+        StartupHelperWorkProbe.passiveHelperStatus(
+          observation: .init(work: .idle, helperLoadedButStopped: true),
+          canInstall: false,
+          installedMatchesCurrentApp: { false }
+        )
+      )
+      XCTAssertEqual(
+        StartupHelperWorkProbe.passiveHelperStatus(
+          observation: .init(work: .unknown, helperLoadedButStopped: false),
+          canInstall: true,
+          installedMatchesCurrentApp: { true }
+        ),
+        .busy
+      )
+
+      // File-level verification of installedHelperMatchesCurrentApp: compares
+      // helper binary SHA-256 AND LaunchDaemon clientRequirement (ad-hoc CDHash).
+      let tempRoot = FileManager.default.temporaryDirectory
+        .appendingPathComponent("helper-match-\(UUID().uuidString)", isDirectory: true)
+      try FileManager.default.createDirectory(at: tempRoot, withIntermediateDirectories: true)
+      defer { try? FileManager.default.removeItem(at: tempRoot) }
+
+      let label = "com.example.helper"
+      let appBundle = tempRoot.appendingPathComponent("App.app", isDirectory: true)
+      let launchServices = appBundle.appendingPathComponent(
+        "Contents/Library/LaunchServices", isDirectory: true
+      )
+      try FileManager.default.createDirectory(at: launchServices, withIntermediateDirectories: true)
+      let bundledBinary = launchServices.appendingPathComponent(label)
+      let installedBinary = tempRoot.appendingPathComponent("installed-helper")
+      let daemonPlist = tempRoot.appendingPathComponent("\(label).plist")
+
+      try Data("helper-v1-sig-A".utf8).write(to: bundledBinary)
+      try Data("helper-v1-sig-A".utf8).write(to: installedBinary)
+
+      func writePlist(clientRequirement: String?) throws {
+        var plist: [String: Any] = ["Program": installedBinary.path]
+        if let clientRequirement {
+          plist["EnvironmentVariables"] = [
+            InstallerProductIdentity.clientRequirementEnvironmentVariable: clientRequirement
+          ]
+        }
+        let data = try PropertyListSerialization.data(
+          fromPropertyList: plist, format: .xml, options: 0
+        )
+        try data.write(to: daemonPlist)
+      }
+
+      // Identical binary + no client requirement -> matches.
+      try writePlist(clientRequirement: nil)
+      XCTAssertTrue(
+        StartupHelperWorkProbe.installedHelperMatchesCurrentApp(
+          bundleURL: appBundle,
+          label: label,
+          launchDaemonPath: daemonPlist.path
+        )
+      )
+
+      // Different binary bytes (even with equal CFBundleVersion) -> mismatch!
+      try Data("helper-v1-sig-B".utf8).write(to: installedBinary)
+      XCTAssertFalse(
+        StartupHelperWorkProbe.installedHelperMatchesCurrentApp(
+          bundleURL: appBundle,
+          label: label,
+          launchDaemonPath: daemonPlist.path
+        )
+      )
+
+      // Identical binary + ad-hoc pinned client requirement satisfied vs rejected.
+      try Data("helper-v1-sig-A".utf8).write(to: installedBinary)
+      try writePlist(clientRequirement: "identifier \"app\" and cdhash H\"deadbeef\"")
+      XCTAssertTrue(
+        StartupHelperWorkProbe.installedHelperMatchesCurrentApp(
+          bundleURL: appBundle,
+          label: label,
+          launchDaemonPath: daemonPlist.path,
+          satisfiesClientRequirement: { _, _ in true }
+        )
+      )
+      XCTAssertFalse(
+        StartupHelperWorkProbe.installedHelperMatchesCurrentApp(
+          bundleURL: appBundle,
+          label: label,
+          launchDaemonPath: daemonPlist.path,
+          satisfiesClientRequirement: { _, _ in false }
+        )
       )
     }
 

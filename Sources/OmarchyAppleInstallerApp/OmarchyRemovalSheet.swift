@@ -417,7 +417,8 @@ struct OmarchyRemovalSheet: View {
     }.value
     return RemovalSheetStartGate.evaluate(
       helperObservation: helperObservation,
-      resizeState: resizeState
+      resizeState: resizeState,
+      canInstall: InstallerHelperSetup.canInstall
     )
   }
 

@@ -974,7 +974,7 @@
         guard !disks.hasActiveResizeProcess() else {
           throw RemovalFailure(
             message:
-              "\(RemovalText.activeResizeRunningStopped) “\(name)” is now set as the startup disk, but its one-time next-startup override couldn’t be cleared safely. Nothing was deleted.",
+              "\(RemovalText.activeResizeRunningStopped) macOS accepted the startup disk change for “\(name)”, but its one-time next-startup override couldn’t be cleared safely before confirming. Nothing was deleted.",
             complete: true
           )
         }

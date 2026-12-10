@@ -1,5 +1,7 @@
 #if os(macOS)
+  import CryptoKit
   import Foundation
+  import Security
 
   /// Strict startup-only helper work probe used by `HostInspectionGate` before
   /// invoking `diskutil`. Checks for another open installer, `launchctl` job
@@ -77,21 +79,85 @@
       )
     }
 
-    public static func installedHelperVersion(
+    /// Checks locally (zero XPC, never waking a stopped launchd helper) whether
+    /// the installed helper binary and its LaunchDaemon client requirement match
+    /// the helper bundled inside `bundleURL` and the app bundle itself.
+    public static func installedHelperMatchesCurrentApp(
+      bundleURL: URL = Bundle.main.bundleURL,
       label: String = InstallerProductIdentity.helperIdentifier,
-      launchDaemonPath: String = InstallerProductIdentity.systemLaunchDaemonPath
-    ) -> String? {
-      let binaryPath =
-        HelperRemovalFate.jobProgram(atPath: launchDaemonPath)
-        ?? "/Library/PrivilegedHelperTools/\(label)"
-      let helper = URL(fileURLWithPath: binaryPath, isDirectory: false)
-      guard FileManager.default.isExecutableFile(atPath: helper.path),
-        let info = CFBundleCopyInfoDictionaryForURL(helper as CFURL) as? [String: Any],
-        let version = info["CFBundleVersion"] as? String, !version.isEmpty
+      launchDaemonPath: String = InstallerProductIdentity.systemLaunchDaemonPath,
+      satisfiesClientRequirement: ((URL, String) -> Bool)? = nil
+    ) -> Bool {
+      let bundled =
+        bundleURL
+        .appendingPathComponent("Contents/Library/LaunchServices", isDirectory: true)
+        .appendingPathComponent(label, isDirectory: false)
+      guard let bundledData = try? Data(contentsOf: bundled), !bundledData.isEmpty else {
+        return false
+      }
+      guard let plistData = try? Data(contentsOf: URL(fileURLWithPath: launchDaemonPath)),
+        let plist = try? PropertyListSerialization.propertyList(from: plistData, format: nil)
+          as? [String: Any]
       else {
+        return false
+      }
+      let installedPath =
+        (plist["Program"] as? String)
+        ?? (plist["ProgramArguments"] as? [String])?.first
+        ?? "/Library/PrivilegedHelperTools/\(label)"
+      guard let installedData = try? Data(contentsOf: URL(fileURLWithPath: installedPath)),
+        !installedData.isEmpty
+      else {
+        return false
+      }
+      guard SHA256.hash(data: installedData) == SHA256.hash(data: bundledData) else {
+        return false
+      }
+      if let env = plist["EnvironmentVariables"] as? [String: String],
+        let requirement = env[InstallerProductIdentity.clientRequirementEnvironmentVariable],
+        !requirement.isEmpty
+      {
+        let check = satisfiesClientRequirement ?? Self.codeSatisfiesRequirement
+        return check(bundleURL, requirement)
+      }
+      return true
+    }
+
+    /// Passive status override before calling XPC `probeDisplay()` from startup
+    /// (`inspectRecoveryAccount`) or credential-sheet checks (`checkWhetherHelperIsSwitchedOff`),
+    /// avoiding waking a stopped helper from a previous build or signing identity.
+    public static func passiveHelperStatus(
+      observation: DetailedObservation,
+      canInstall: Bool,
+      installedMatchesCurrentApp: () -> Bool = { installedHelperMatchesCurrentApp() }
+    ) -> InstallerHelperStatus? {
+      switch observation.work {
+      case .working, .unknown:
+        return .busy
+      case .idle:
+        if observation.helperLoadedButStopped, canInstall, !installedMatchesCurrentApp() {
+          return .outdated
+        }
         return nil
       }
-      return version
+    }
+
+    private static func codeSatisfiesRequirement(bundleURL: URL, requirementText: String) -> Bool {
+      var requirement: SecRequirement?
+      guard
+        SecRequirementCreateWithString(requirementText as CFString, [], &requirement)
+          == errSecSuccess,
+        let requirement
+      else {
+        return false
+      }
+      var code: SecStaticCode?
+      guard SecStaticCodeCreateWithPath(bundleURL as CFURL, [], &code) == errSecSuccess,
+        let code
+      else {
+        return false
+      }
+      return SecStaticCodeCheckValidity(code, [], requirement) == errSecSuccess
     }
 
     private static func liveProcessSnapshot() async -> ProcessSnapshot {
@@ -191,8 +257,10 @@
     public static func evaluate(
       helperObservation: StartupHelperWorkProbe.DetailedObservation,
       resizeState: ActiveAPFSResizeDetectionResult,
-      installedVersion: () -> String? = { StartupHelperWorkProbe.installedHelperVersion() },
-      bundledVersion: String? = InstallerHelperProvisioner.bundledHelperVersion()
+      canInstall: Bool,
+      installedMatchesCurrentApp: () -> Bool = {
+        StartupHelperWorkProbe.installedHelperMatchesCurrentApp()
+      }
     ) -> RemovalSheetPrecheckOutcome {
       if case .active = resizeState {
         return .busy
@@ -207,12 +275,12 @@
         return .helperWorkUnknown
       }
       // Helper is verifiably idle and resizeState == .none.
-      // When loaded and stopped (zero PID), avoid waking an outdated binary
-      // with XPC ping before credentialed replacement.
-      if helperObservation.helperLoadedButStopped,
-        let bundled = bundledVersion, !bundled.isEmpty,
-        installedVersion() != bundled
-      {
+      // For self-installing builds (`canInstall == true`), when the helper is
+      // loaded and stopped (zero PID) and its installed binary or pinned client
+      // requirement does not match this app, avoid waking it via XPC ping
+      // before credentialed replacement. Package-managed builds (`canInstall == false`)
+      // proceed to probe so an existing registered helper can still scan.
+      if canInstall, helperObservation.helperLoadedButStopped, !installedMatchesCurrentApp() {
         return .stoppedOutdatedHelperNeedsCredentials
       }
       return .proceedToProbe
