@@ -60,6 +60,10 @@ class AsahiAdapterError(RuntimeError):
     pass
 
 
+class _GeometryConflictError(AsahiAdapterError):
+    """Disk layout or APFS container geometry conflicted during verification."""
+
+
 def verify_default_boot(dutil, group_uuid):
     """Read back the selected APFS group; bless exit status is insufficient."""
     try:
@@ -1704,7 +1708,7 @@ class AsahiStage1Adapter:
     def _verify_container_capacity(self, part):
         container = getattr(part, "container", None)
         if not isinstance(container, dict):
-            raise AsahiAdapterError(
+            raise _GeometryConflictError(
                 "approved APFS container capacity is unavailable"
             )
         raw_uuid = container.get("APFSContainerUUID")
@@ -1712,12 +1716,12 @@ class AsahiStage1Adapter:
             not isinstance(raw_uuid, str)
             or self._CANONICAL_UUID_PATTERN.fullmatch(raw_uuid.strip()) is None
         ):
-            raise AsahiAdapterError(
+            raise _GeometryConflictError(
                 "approved APFS container UUID is unavailable"
             )
         ceiling = container.get("CapacityCeiling")
         if type(ceiling) is not int or ceiling != part.size:
-            raise AsahiAdapterError(
+            raise _GeometryConflictError(
                 "approved APFS container capacity does not match partition size"
             )
 
@@ -1738,12 +1742,12 @@ class AsahiStage1Adapter:
         if current_size is not None and (
             type(current_size) is not int or current_size != source.size
         ):
-            raise AsahiAdapterError("approved APFS container size changed")
+            raise _GeometryConflictError("approved APFS container size changed")
         container_current = limits.get("ContainerCurrentSize")
         if container_current is not None and (
             type(container_current) is not int or container_current != source.size
         ):
-            raise AsahiAdapterError(
+            raise _GeometryConflictError(
                 "approved APFS container capacity does not match partition size"
             )
         min_preferred = limits.get("MinimumSizePreferred")
@@ -1813,7 +1817,7 @@ class AsahiStage1Adapter:
                 and preflight_snapshot[0] == plan.plan_digest
                 and self._partition_snapshot() != preflight_snapshot[1]
             ):
-                raise AsahiAdapterError("approved disk layout changed before mutation")
+                raise _GeometryConflictError("approved disk layout changed before mutation")
             self._verify_apfs_containers_consistent()
             if plan.candidate_kind == "resize":
                 source = self._find_partition(
@@ -1822,7 +1826,7 @@ class AsahiStage1Adapter:
                 )
                 self._verify_container_capacity(source)
                 if source.offset + source.size - plan.length_bytes != plan.offset_bytes:
-                    raise AsahiAdapterError("approved source geometry changed")
+                    raise _GeometryConflictError("approved source geometry changed")
                 new_size = source.size - plan.length_bytes
                 if new_size < plan.minimum_container_bytes:
                     raise AsahiAdapterError(
@@ -1845,13 +1849,22 @@ class AsahiStage1Adapter:
             )
             self.installer.part = self.target_part
             return self._target_evidence(plan)
-        except Exception:
+        except Exception as exc:
             if (
-                plan.candidate_kind != "replace"
+                not isinstance(exc, _GeometryConflictError)
+                and plan.candidate_kind != "replace"
                 and not preboot_may_mutate
                 and not mutation_attempted
+                and preflight_snapshot is not None
+                and preflight_snapshot[0] == plan.plan_digest
             ):
-                self._clean_abort = ("prepare_target", plan.plan_digest)
+                try:
+                    self._refresh_parts()
+                    self._verify_apfs_containers_consistent()
+                    if self._partition_snapshot() == preflight_snapshot[1]:
+                        self._clean_abort = ("prepare_target", plan.plan_digest)
+                except Exception:
+                    pass
             raise
 
     def install_stub_and_esp(self, plan):
@@ -2186,7 +2199,7 @@ class AsahiStage1Adapter:
             if part.name == name and part.free is free
         ]
         if len(matches) != 1:
-            raise AsahiAdapterError("approved source partition changed")
+            raise _GeometryConflictError("approved source partition changed")
         return matches[0]
 
     def _find_free_extent(self, plan):
@@ -2198,7 +2211,7 @@ class AsahiStage1Adapter:
             and part.size >= plan.length_bytes
         ]
         if len(matches) != 1:
-            raise AsahiAdapterError("approved free extent changed")
+            raise _GeometryConflictError("approved free extent changed")
         return matches[0]
 
     def _find_prepared_target(self, plan):
