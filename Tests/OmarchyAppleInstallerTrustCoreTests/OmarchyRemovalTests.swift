@@ -1978,7 +1978,8 @@
       try InstallBootSessionMarker.clearTrappedObservation(in: root)
 
       // 1d. Execution (allowRecordingObservation: false) NEVER writes an
-      //     observation on refusal.
+      //     observation on refusal and directs the owner to reopen Remove
+      //     Omarchy rather than claiming the layout was recorded.
       let execNoWriteProbe = SystemRemovalHostSafetyProbe(
         workingDirectory: root,
         activeResizeDetector: ActiveAPFSResizeDetector(runPS: { idlePS }),
@@ -1991,7 +1992,11 @@
           for: geometry,
           allowRecordingObservation: false
         )
-      )
+      ) { error in
+        let message = (error as? RemovalFailure)?.message ?? ""
+        XCTAssertEqual(message, RemovalText.restartObservationExpiredReopenReview)
+        XCTAssertFalse(message.contains("This layout has been recorded"))
+      }
       XCTAssertEqual(InstallBootSessionMarker.readTrappedObservation(in: root), .absent)
 
       // 2. Old Boot-1 marker with NO prior observation (for example an external
@@ -2306,6 +2311,12 @@
       let installTicket = installPlan.ticket(id: UUID())
       XCTAssertEqual(installTicket.reclaimBytes, installPlan.targetMacOSBytes - 600_000_000_000)
       XCTAssertEqual(installTicket.kept[0].bytes, 600_000_000_000)
+      XCTAssertTrue(
+        installTicket.notes.contains {
+          $0.contains("Only continue if you have restarted your Mac")
+        },
+        "Mixed installation + trapped-space tickets MUST include the restart warning note"
+      )
 
       // Intervening APFS ceiling drift between review (C == P) and execution
       // (C < P with unchanged GPT geometry) MUST invalidate the ticket before
@@ -2609,8 +2620,55 @@
         )
         XCTAssertFalse(reply.completed)
         XCTAssertTrue(reply.requiresReview)
+        XCTAssertFalse(
+          reply.message.contains("Nothing was changed."),
+          "Post-deletion refusal must never contradict removal with 'Nothing was changed.'"
+        )
+        XCTAssertTrue(reply.message.contains(RemovalText.activeResizeRunningStopped))
         let recordURL = root.appendingPathComponent("removal-\(ticket.id.uuidString).json")
         XCTAssertTrue(FileManager.default.fileExists(atPath: recordURL.path))
+      }
+
+      // Active resize starting between deletions stops before erasing further
+      // partitions, preserves the removal record, and never claims nothing changed.
+      do {
+        let root = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let disk = FakeRemovalDisk(F.converged(), install: F.convergedInstall)
+        let service = server(root: root, disk: disk)
+        let review = try await service.removal(ticketID: nil, confirmation: "", authorization: nil)
+        let ticket = try XCTUnwrap(review.ticket)
+        disk.activeResizeAfterOperations = 1
+        let reply = try await service.removal(
+          ticketID: ticket.id, confirmation: ticket.confirmation, authorization: authorization()
+        )
+        XCTAssertFalse(reply.completed)
+        XCTAssertTrue(reply.requiresReview)
+        XCTAssertEqual(disk.operations.count, 1)
+        XCTAssertFalse(reply.message.contains("Nothing was changed."))
+        XCTAssertTrue(reply.message.contains(RemovalText.activeResizeRunningStopped))
+        let recordURL = root.appendingPathComponent("removal-\(ticket.id.uuidString).json")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: recordURL.path))
+      }
+
+      // Active resize starting during evidence recheck before the first deletion
+      // refuses before writing any journal record or deleting any partition.
+      do {
+        let root = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let disk = FakeRemovalDisk(F.converged(), install: F.convergedInstall)
+        let service = server(root: root, disk: disk)
+        let review = try await service.removal(ticketID: nil, confirmation: "", authorization: nil)
+        let ticket = try XCTUnwrap(review.ticket)
+        disk.afterPlanning = { $0.safetyProbe = StubRemovalHostSafetyProbe(activeResize: true) }
+        let reply = try await service.removal(
+          ticketID: ticket.id, confirmation: ticket.confirmation, authorization: authorization()
+        )
+        XCTAssertFalse(reply.completed)
+        XCTAssertFalse(reply.requiresReview)
+        XCTAssertTrue(disk.operations.isEmpty)
+        let recordURL = root.appendingPathComponent("removal-\(ticket.id.uuidString).json")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: recordURL.path))
       }
     }
   }

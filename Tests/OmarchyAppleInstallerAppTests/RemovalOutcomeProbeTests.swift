@@ -45,8 +45,8 @@
       XCTAssertEqual(ResizeActivityMonitor.normalizeBSDName("disk0s2"), "disk0s2")
       XCTAssertNil(ResizeActivityMonitor.normalizeBSDName("disk0;rm"))
       XCTAssertNil(ResizeActivityMonitor.blockStorageTotalBytes(forBSDName: nil))
-      XCTAssertFalse(ResizeActivityMonitor.storeTargetsBootContainer(nil))
-      XCTAssertFalse(ResizeActivityMonitor.storeTargetsBootContainer("disk99s2"))
+      XCTAssertEqual(ResizeActivityMonitor.classifyTarget(nil), .unknown)
+      XCTAssertEqual(ResizeActivityMonitor.classifyTarget("disk99s2"), .unknown)
 
       let running = ActiveAPFSResizeDetectionResult.active([
         ActiveAPFSResizeProcess(
@@ -104,53 +104,59 @@
       )
     }
 
-    @MainActor
-    func testApplicationTerminationVetoRequiresLiveBootResizeDuringExtendedWait() {
-      // Not executing and not removing -> allowed.
-      XCTAssertFalse(
-        InstallerApplicationDelegate.shouldBlockTermination(
-          removalInProgress: false,
-          isExecutionInProgress: false,
-          isExtendedResizeWait: false,
-          hasLiveBootContainerResize: { false }
-        )
+    func testClassifyTargetDistinguishesBootNonBootAndLookupFailures() {
+      // Exact match to boot container disk -> .bootContainer.
+      XCTAssertEqual(
+        ResizeActivityMonitor.classifyTarget(
+          "/dev/disk3",
+          bootDiskResolver: { "disk3" },
+          preGPTChainResolver: { _ in [] }
+        ),
+        .bootContainer
       )
-      // Removal in progress -> always blocked.
-      XCTAssertTrue(
-        InstallerApplicationDelegate.shouldBlockTermination(
-          removalInProgress: true,
-          isExecutionInProgress: false,
-          isExtendedResizeWait: true,
-          hasLiveBootContainerResize: { true }
-        )
+      // Shared pre-GPT IOKit registry entry (boot physical store disk0s2) -> .bootContainer.
+      XCTAssertEqual(
+        ResizeActivityMonitor.classifyTarget(
+          "disk0s2",
+          bootDiskResolver: { "disk3" },
+          preGPTChainResolver: { bsd in bsd == "disk3" ? [10, 20] : [20, 30] }
+        ),
+        .bootContainer
       )
-      // Extended wait + live boot-container resizeContainer -> unblocked for Apple menu Restart.
-      XCTAssertFalse(
-        InstallerApplicationDelegate.shouldBlockTermination(
-          removalInProgress: false,
-          isExecutionInProgress: true,
-          isExtendedResizeWait: true,
-          hasLiveBootContainerResize: { true }
-        )
+      // Disjoint non-empty IOKit pre-GPT chains -> confirmed .nonBootDisk.
+      XCTAssertEqual(
+        ResizeActivityMonitor.classifyTarget(
+          "disk5s2",
+          bootDiskResolver: { "disk3" },
+          preGPTChainResolver: { bsd in bsd == "disk3" ? [10, 20] : [99] }
+        ),
+        .nonBootDisk
       )
-      // Extended wait banner still up, but resizeContainer already exited into
-      // addPartition (or lost checkpoint) -> MUST stay blocked!
-      XCTAssertTrue(
-        InstallerApplicationDelegate.shouldBlockTermination(
-          removalInProgress: false,
-          isExecutionInProgress: true,
-          isExtendedResizeWait: true,
-          hasLiveBootContainerResize: { false }
-        )
+      // Lookup failure (missing boot disk, missing target, or empty IOKit chain)
+      // MUST return .unknown rather than falsely claiming .nonBootDisk.
+      XCTAssertEqual(
+        ResizeActivityMonitor.classifyTarget(
+          "disk0s2",
+          bootDiskResolver: { nil },
+          preGPTChainResolver: { _ in [1] }
+        ),
+        .unknown
       )
-      // Below 30 min threshold -> blocked even when live boot resize is running.
-      XCTAssertTrue(
-        InstallerApplicationDelegate.shouldBlockTermination(
-          removalInProgress: false,
-          isExecutionInProgress: true,
-          isExtendedResizeWait: false,
-          hasLiveBootContainerResize: { true }
-        )
+      XCTAssertEqual(
+        ResizeActivityMonitor.classifyTarget(
+          "disk0s2",
+          bootDiskResolver: { "disk3" },
+          preGPTChainResolver: { bsd in bsd == "disk3" ? [] : [20] }
+        ),
+        .unknown
+      )
+      XCTAssertEqual(
+        ResizeActivityMonitor.classifyTarget(
+          "disk0s2",
+          bootDiskResolver: { "disk3" },
+          preGPTChainResolver: { bsd in bsd == "disk3" ? [10, 20] : [] }
+        ),
+        .unknown
       )
     }
 

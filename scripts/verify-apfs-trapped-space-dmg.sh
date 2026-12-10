@@ -27,6 +27,7 @@ done
 
 work_dir=$(mktemp -d "${TMPDIR:-/tmp}/omarchy-apfs-dmg-verify.XXXXXX")
 image_path="$work_dir/apfs-verify.sparseimage"
+image_created=0
 verified_attached_disk=""
 
 # Exit codes:
@@ -59,6 +60,30 @@ raise SystemExit(1)
 PY
 }
 
+# Exit codes:
+#   0 = hdiutil info confirmed image_path still has at least one attachment
+#   1 = hdiutil info succeeded and confirmed image_path has NO attachment
+#   2 = hdiutil info failed; attachment state is unknown
+image_has_attachment() {
+  python3 - "$image_path" <<'PY'
+import os
+import plistlib
+import subprocess
+import sys
+
+expected_image = os.path.realpath(sys.argv[1])
+try:
+    info = plistlib.loads(subprocess.check_output(["hdiutil", "info", "-plist"]))
+except Exception:
+    raise SystemExit(2)
+for image in info.get("images", []):
+    path = image.get("image-path")
+    if path and os.path.realpath(path) == expected_image:
+        raise SystemExit(0)
+raise SystemExit(1)
+PY
+}
+
 cleanup_finished=0
 
 cleanup() {
@@ -82,6 +107,17 @@ cleanup() {
       echo "Warning: could not verify attachment of $verified_attached_disk (hdiutil info failed); preserving $work_dir" >&2
     fi
   fi
+  if (( detach_ok == 1 && image_created == 1 )); then
+    local attached_rc=0
+    set +e
+    image_has_attachment >/dev/null 2>&1
+    attached_rc=$?
+    set -e
+    if (( attached_rc != 1 )); then
+      detach_ok=0
+      echo "Warning: could not confirm $image_path is detached (rc=$attached_rc); preserving $work_dir" >&2
+    fi
+  fi
   if (( detach_ok == 1 )); then
     rm -rf -- "$work_dir"
     verified_attached_disk=""
@@ -93,6 +129,7 @@ cleanup() {
 trap 'cleanup || true' EXIT
 
 echo "== T-DMG-1: Creating 4 GiB disposable GPT sparse image =="
+image_created=1
 hdiutil create -size 4g -type SPARSE -layout GPTSPUD "$image_path"
 candidate_disk=$(hdiutil attach -nomount -nobrowse "$image_path" | awk 'NR==1 {print $1}')
 

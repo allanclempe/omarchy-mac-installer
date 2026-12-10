@@ -31,23 +31,19 @@ struct CredentialSheet: View {
 
   var body: some View {
     VStack(alignment: .leading, spacing: 16) {
-      Text(isRetry ? PlainLanguage.authorizeRetryTitle : PlainLanguage.authorizeTitle)
+      Text(titleText)
         .font(OmarchyTheme.title)
         .foregroundStyle(OmarchyTheme.accent)
 
-      Text(
-        isSimulation
-          ? "This simulation uses a test account. No real password is needed."
-          : "Use a macOS account that is allowed to install on this Mac. Your password approves the disk changes you reviewed and the final setup."
-      )
-      .font(OmarchyTheme.body)
-      .fixedSize(horizontal: false, vertical: true)
+      Text(bodyText)
+        .font(OmarchyTheme.body)
+        .fixedSize(horizontal: false, vertical: true)
 
       HStack {
-        Text(isRetry ? "Approved operation" : "Space for Omarchy")
+        Text(isInstall ? "Space for Omarchy" : "Approved operation")
           .foregroundStyle(OmarchyTheme.secondaryText)
         Spacer()
-        Text(isRetry ? "Recovery authorization only" : approvedSize ?? "Reviewed size")
+        Text(operationSummary)
           .fontWeight(.medium)
       }
       .font(OmarchyTheme.body)
@@ -166,16 +162,59 @@ struct CredentialSheet: View {
     }
   }
 
+  private var isInstall: Bool {
+    context.kind == .install
+  }
+
   private var isRetry: Bool {
     context.kind == .retryRecoveryAuthorization
   }
 
+  private var isHelperUpdate: Bool {
+    context.kind == .updateHelper
+  }
+
+  private var titleText: String {
+    switch context.kind {
+    case .install: PlainLanguage.authorizeTitle
+    case .retryRecoveryAuthorization: PlainLanguage.authorizeRetryTitle
+    case .updateHelper: PlainLanguage.authorizeUpdateHelperTitle
+    }
+  }
+
+  private var bodyText: String {
+    if isSimulation {
+      return "This simulation uses a test account. No real password is needed."
+    }
+    if isHelperUpdate {
+      return
+        "Use a macOS administrator account to replace the older installation service before checking this Mac. No disk changes will be made."
+    }
+    return
+      "Use a macOS account that is allowed to install on this Mac. Your password approves the disk changes you reviewed and the final setup."
+  }
+
+  private var operationSummary: String {
+    switch context.kind {
+    case .install: approvedSize ?? "Reviewed size"
+    case .retryRecoveryAuthorization: "Recovery authorization only"
+    case .updateHelper: PlainLanguage.authorizeUpdateHelperTitle
+    }
+  }
+
   private var primaryTitle: String {
     if context.helperSwitchedOff && !isSimulation {
-      return isRetry
-        ? PlainLanguage.authorizeTurnOnAndRetry : PlainLanguage.authorizeTurnOnAndInstall
+      switch context.kind {
+      case .install: return PlainLanguage.authorizeTurnOnAndInstall
+      case .retryRecoveryAuthorization: return PlainLanguage.authorizeTurnOnAndRetry
+      case .updateHelper: return "Turn on & update"
+      }
     }
-    return isRetry ? "Authorize Recovery" : "Authorize & install"
+    switch context.kind {
+    case .install: return "Authorize & install"
+    case .retryRecoveryAuthorization: return "Authorize Recovery"
+    case .updateHelper: return "Update service"
+    }
   }
 
   private var errorMessage: String? {

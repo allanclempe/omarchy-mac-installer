@@ -3,6 +3,7 @@ import Foundation
 import IOKit
 import Observation
 import OmarchyAppleInstallerTrustCore
+import OmarchyInstallerUXCore
 
 /// Unprivileged, zero-`diskutil` IOKit throughput and process-liveness observer
 /// for active APFS resizes. Polls cumulative `IOBlockStorageDriver` byte
@@ -147,22 +148,29 @@ final class ResizeActivityMonitor {
     }
   }
 
-  /// Returns true when `storeIdentifier` (for example `disk0s2` or `disk3`)
+  /// Classifies whether `storeIdentifier` (for example `disk0s2` or `disk3`)
   /// resolves in IOKit to the boot macOS APFS container or its underlying
   /// physical store partition (stopping before `IOGUIDPartitionScheme` so
-  /// sibling partitions on `disk0` and external drives return `false`).
-  /// Uses zero `diskutil` calls.
-  nonisolated static func storeTargetsBootContainer(_ storeIdentifier: String?) -> Bool {
+  /// sibling partitions on `disk0` and external drives classify as `.nonBootDisk`),
+  /// returning `.unknown` whenever `statfs` or IOKit resolution fails rather than
+  /// misclaiming a non-boot disk. Uses zero `diskutil` calls.
+  nonisolated static func classifyTarget(
+    _ storeIdentifier: String?,
+    bootDiskResolver: () -> String? = bootDataContainerDisk,
+    preGPTChainResolver: (String) -> Set<UInt64> = preGPTRegistryEntryIDs(forBSDName:)
+  ) -> ActiveResizeTargetKind {
     guard let targetBSD = normalizeBSDName(storeIdentifier),
-      let bootDisk = bootDataContainerDisk()
-    else { return false }
+      let bootDisk = bootDiskResolver()
+    else { return .unknown }
     if targetBSD == bootDisk {
-      return true
+      return .bootContainer
     }
-    let bootPreGPTIDs = preGPTRegistryEntryIDs(forBSDName: bootDisk)
-    guard !bootPreGPTIDs.isEmpty else { return false }
-    let targetPreGPTIDs = preGPTRegistryEntryIDs(forBSDName: targetBSD)
-    return !bootPreGPTIDs.isDisjoint(with: targetPreGPTIDs)
+    let bootPreGPTIDs = preGPTChainResolver(bootDisk)
+    let targetPreGPTIDs = preGPTChainResolver(targetBSD)
+    guard !bootPreGPTIDs.isEmpty, !targetPreGPTIDs.isEmpty else {
+      return .unknown
+    }
+    return bootPreGPTIDs.isDisjoint(with: targetPreGPTIDs) ? .nonBootDisk : .bootContainer
   }
 
   private nonisolated static func preGPTRegistryEntryIDs(forBSDName bsdName: String) -> Set<UInt64>

@@ -740,8 +740,14 @@
     static let activeResizeRunning =
       "A macOS APFS disk resize is still running in the background, or its status couldn’t be verified. Wait for any disk resize to finish (or restart your Mac if it stopped responding) before opening Remove Omarchy. Nothing was changed."
 
+    static let activeResizeRunningStopped =
+      "Another macOS APFS disk resize started or couldn’t be verified before this step could run."
+
     static let restartRequiredBeforeTrappedSpaceRecovery =
       "Restart your Mac before reclaiming trapped space so macOS’s storage service starts cleanly. This layout has been recorded; reopen Remove Omarchy after restarting. Nothing was changed."
+
+    static let restartObservationExpiredReopenReview =
+      "Your earlier trapped-space review expired or changed before recovery started. Close this window and reopen Remove Omarchy to record the layout before restarting macOS."
 
     static let rebootStateUnverifiable =
       "The installer couldn’t verify whether this Mac was restarted since the last installation attempt. Restart your Mac and try again. Nothing was changed."

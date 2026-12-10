@@ -98,9 +98,12 @@
     }
 
     func testUnknownWorkStateOrFailedProcessProbeFailsClosedAsRetryable() async throws {
-      for (work, resize) in [
-        (InstallerHelperWorkObservation.unknown, ActiveAPFSResizeDetectionResult.none),
-        (InstallerHelperWorkObservation.idle, ActiveAPFSResizeDetectionResult.probeFailed),
+      for (work, resize, expectedClear) in [
+        (InstallerHelperWorkObservation.unknown, ActiveAPFSResizeDetectionResult.none, true),
+        (
+          InstallerHelperWorkObservation.unknown, ActiveAPFSResizeDetectionResult.probeFailed, false
+        ),
+        (InstallerHelperWorkObservation.idle, ActiveAPFSResizeDetectionResult.probeFailed, false),
       ] {
         let counts = CallCounter()
         let gate = HostInspectionGate(
@@ -120,7 +123,7 @@
           engineUnavailableMessage: "unavailable",
           engineIdentityMismatchMessage: "mismatch"
         )
-        XCTAssertEqual(outcome, .helperWorkUnknown)
+        XCTAssertEqual(outcome, .helperWorkUnknown(resizeProbeClear: expectedClear))
         XCTAssertEqual(counts.hostCalls, 0)
         XCTAssertEqual(counts.engineCalls, 0)
       }
@@ -355,84 +358,14 @@
         helperAliveWithoutChild: false
       )
 
-      // Missing RPC reply on a live childless current helper MUST fail closed (.unknown).
+      // Missing RPC reply on ANY live childless helper MUST fail closed (.unknown)
+      // so ordinary host disk inspection never runs without proven inactivity.
       let nilReply = StartupHelperWorkProbe(
         processObserver: { aliveWithoutChild },
-        finalizationQuery: { nil },
-        isOutdatedHelper: { false }
+        finalizationQuery: { nil }
       )
       let nilObs = await nilReply.observeWork()
       XCTAssertEqual(nilObs, .unknown)
-
-      // An idle outdated helper (no child process, rejecting the new app or
-      // predating removalFinalization) returns .idle so startup reaches the
-      // authorized helper-replacement flow instead of stranding the user.
-      let outdatedIdle = StartupHelperWorkProbe(
-        processObserver: { aliveWithoutChild },
-        finalizationQuery: { nil },
-        isOutdatedHelper: { true }
-      )
-      let outdatedObs = await outdatedIdle.observeWork()
-      XCTAssertEqual(outdatedObs, .idle)
-
-      // evaluateOutdatedHelper MUST fail closed (false) on nil reportedVersion,
-      // matching version, noAnswer, or refused ping when installed version matches/missing.
-      let nilVersionOutdated = await StartupHelperWorkProbe.evaluateOutdatedHelper(
-        ping: .answered,
-        isLoaded: { true },
-        reportedVersion: { nil },
-        installedVersion: { "2.3.0" },
-        bundledVersion: "2.4.0"
-      )
-      XCTAssertFalse(nilVersionOutdated)
-      let currentAnsweredOutdated = await StartupHelperWorkProbe.evaluateOutdatedHelper(
-        ping: .answered,
-        isLoaded: { true },
-        reportedVersion: { "2.4.0" },
-        installedVersion: { "2.4.0" },
-        bundledVersion: "2.4.0"
-      )
-      XCTAssertFalse(currentAnsweredOutdated)
-      let olderAnsweredOutdated = await StartupHelperWorkProbe.evaluateOutdatedHelper(
-        ping: .answered,
-        isLoaded: { true },
-        reportedVersion: { "2.3.0" },
-        installedVersion: { "2.3.0" },
-        bundledVersion: "2.4.0"
-      )
-      XCTAssertTrue(olderAnsweredOutdated)
-      let refusedSameBuildOutdated = await StartupHelperWorkProbe.evaluateOutdatedHelper(
-        ping: .refused,
-        isLoaded: { true },
-        reportedVersion: { nil },
-        installedVersion: { "2.4.0" },
-        bundledVersion: "2.4.0"
-      )
-      XCTAssertFalse(refusedSameBuildOutdated)
-      let refusedUnknownInstalledOutdated = await StartupHelperWorkProbe.evaluateOutdatedHelper(
-        ping: .refused,
-        isLoaded: { true },
-        reportedVersion: { nil },
-        installedVersion: { nil },
-        bundledVersion: "2.4.0"
-      )
-      XCTAssertFalse(refusedUnknownInstalledOutdated)
-      let refusedOlderInstalledOutdated = await StartupHelperWorkProbe.evaluateOutdatedHelper(
-        ping: .refused,
-        isLoaded: { true },
-        reportedVersion: { nil },
-        installedVersion: { "2.3.0" },
-        bundledVersion: "2.4.0"
-      )
-      XCTAssertTrue(refusedOlderInstalledOutdated)
-      let noAnswerOutdated = await StartupHelperWorkProbe.evaluateOutdatedHelper(
-        ping: .noAnswer,
-        isLoaded: { true },
-        reportedVersion: { "2.3.0" },
-        installedVersion: { "2.3.0" },
-        bundledVersion: "2.4.0"
-      )
-      XCTAssertFalse(noAnswerOutdated)
 
       // Busy RPC reply on a live childless helper reports .working.
       let busyReply = StartupHelperWorkProbe(

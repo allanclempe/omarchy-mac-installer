@@ -15,7 +15,6 @@
 
     private let processObserver: @Sendable () async -> ProcessSnapshot
     private let finalizationQuery: @Sendable () async -> RemovalFinalization?
-    private let isOutdatedHelper: @Sendable () async -> Bool
 
     public init(
       submitter: @escaping @Sendable () throws -> AuthenticatedEngineXPCSubmitter
@@ -25,19 +24,14 @@
         guard let client = try? submitter() else { return nil }
         return await client.removalFinalization(ticket: UUID())
       }
-      self.isOutdatedHelper = {
-        await Self.liveHelperIsOutdated(submitter: submitter)
-      }
     }
 
     init(
       processObserver: @escaping @Sendable () async -> ProcessSnapshot,
-      finalizationQuery: @escaping @Sendable () async -> RemovalFinalization?,
-      isOutdatedHelper: @escaping @Sendable () async -> Bool = { false }
+      finalizationQuery: @escaping @Sendable () async -> RemovalFinalization?
     ) {
       self.processObserver = processObserver
       self.finalizationQuery = finalizationQuery
-      self.isOutdatedHelper = isOutdatedHelper
     }
 
     public func observeWork() async -> InstallerHelperWorkObservation {
@@ -45,80 +39,15 @@
       guard snapshot.helperAliveWithoutChild else {
         return snapshot.observation
       }
-      if let reply = await finalizationQuery() {
-        return reply == .busy ? .working : .idle
+      // Strictly fail closed unless the running helper confirms via XPC that no
+      // in-process job (credential validation, package import, install, or
+      // removal) is active. Older helpers that cannot answer this call are
+      // replaced through the dedicated Update Service flow rather than bypassed
+      // into host disk inspection.
+      guard let reply = await finalizationQuery() else {
+        return .unknown
       }
-      // An older helper that rejects this app or predates `removalFinalization`
-      // has already been verified to have no running child process and no other
-      // open installer window. Treat it as idle so startup can reach the
-      // authorized helper-replacement flow instead of stranding the user.
-      if await isOutdatedHelper() {
-        return .idle
-      }
-      return .unknown
-    }
-
-    private static func liveHelperIsOutdated(
-      submitter: @escaping @Sendable () throws -> AuthenticatedEngineXPCSubmitter
-    ) async -> Bool {
-      let probe = SystemInstallerHelperProbe(submitter: submitter)
-      return await evaluateOutdatedHelper(
-        ping: await probe.ping(),
-        isLoaded: { await probe.isLoaded() },
-        reportedVersion: { await probe.reportedVersion() },
-        installedVersion: { Self.installedHelperVersion() },
-        bundledVersion: InstallerHelperProvisioner.bundledHelperVersion()
-      )
-    }
-
-    static func evaluateOutdatedHelper(
-      ping: AuthenticatedEngineXPCSubmitter.PingResult,
-      isLoaded: @Sendable () async -> Bool,
-      reportedVersion: @Sendable () async -> String?,
-      installedVersion: @Sendable () -> String?,
-      bundledVersion: String?
-    ) async -> Bool {
-      guard let bundled = bundledVersion, !bundled.isEmpty else {
-        return false
-      }
-      switch ping {
-      case .answered:
-        // Only a confirmed non-empty version different from the bundled build
-        // proves an older helper; a failed/nil version lookup fails closed.
-        guard let reported = await reportedVersion(), !reported.isEmpty else {
-          return false
-        }
-        return reported != bundled
-      case .refused:
-        // Only treat a refused ping as an idle outdated helper when launchd
-        // shows the job loaded AND the installed helper binary on disk carries
-        // a confirmed non-empty version strictly different from this app's build.
-        guard await isLoaded(),
-          let installed = installedVersion(), !installed.isEmpty
-        else {
-          return false
-        }
-        return installed != bundled
-      case .noAnswer:
-        return false
-      }
-    }
-
-    static func installedHelperVersion(
-      label: String = InstallerProductIdentity.helperIdentifier,
-      launchDaemonPath: String = InstallerProductIdentity.systemLaunchDaemonPath
-    ) -> String? {
-      let binaryPath =
-        HelperRemovalFate.jobProgram(atPath: launchDaemonPath)
-        ?? "/Library/PrivilegedHelperTools/\(label)"
-      let helper = URL(fileURLWithPath: binaryPath, isDirectory: false)
-      guard FileManager.default.isExecutableFile(atPath: helper.path),
-        let info = CFBundleCopyInfoDictionaryForURL(helper as CFURL) as? [String: Any],
-        let version = info["CFBundleVersion"] as? String, !version.isEmpty
-      else {
-        return nil
-      }
-      return version
+      return reply == .busy ? .working : .idle
     }
 
     private static func liveProcessSnapshot() async -> ProcessSnapshot {
@@ -192,7 +121,9 @@
     /// apfs resizeContainer`) is active. Zero `diskutil` calls were made.
     case activeWork(helperWorking: Bool, activeResize: ActiveAPFSResizeProcess?)
     /// Could not verify whether background work is running; retryable.
-    case helperWorkUnknown
+    /// `resizeProbeClear` is true only when `ActiveAPFSResizeDetector` confirmed
+    /// `.none` (no active resize and process probe succeeded).
+    case helperWorkUnknown(resizeProbeClear: Bool)
     /// Host inspection found `CapacityCeiling < PhysicalStore.Size` (trapped APFS
     /// space). The engine inspection runner was skipped to avoid crashing into a
     /// generic compatibility error.
@@ -266,13 +197,13 @@
         if let active = resizeState.firstActiveProcess {
           return .activeWork(helperWorking: false, activeResize: active)
         }
-        return .helperWorkUnknown
+        return .helperWorkUnknown(resizeProbeClear: resizeState == .none)
       case .idle:
         switch resizeState {
         case .active(let processes, _):
           return .activeWork(helperWorking: false, activeResize: processes.first)
         case .probeFailed:
-          return .helperWorkUnknown
+          return .helperWorkUnknown(resizeProbeClear: false)
         case .none:
           break
         }

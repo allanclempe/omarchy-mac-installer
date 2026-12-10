@@ -438,12 +438,14 @@
             "macOS reclaims both the \(RemovalText.size(trapped)) trapped inside its partition and the \(RemovalText.size(adjacentGap)) of unallocated space directly after it in one resize step without deleting any files."
           )
         }
-        notes.append(
-          "Only continue if you have restarted your Mac since the interrupted disk resize."
-        )
       } else {
         notes.append(
           "macOS takes all the unallocated space directly after it, whatever put it there.")
+      }
+      if trappedSpace != nil {
+        notes.append(
+          "Only continue if you have restarted your Mac since the interrupted disk resize."
+        )
       }
       let currentMacOSDisplayBytes = trappedSpace?.initialCeiling ?? macOS.size
       let kept = [
@@ -724,7 +726,10 @@
           } catch let error
             where !recorded || (error as? RemovalFailure)?.nothingDeleted == true
           {
-            let detail = (error as? RemovalFailure)?.message ?? error.localizedDescription
+            let rawDetail = (error as? RemovalFailure)?.message ?? error.localizedDescription
+            let detail =
+              rawDetail == RemovalText.activeResizeRunning
+              ? RemovalText.activeResizeRunningStopped : rawDetail
             throw RemovalFailure(
               message:
                 "\(detail) Your Mac now starts up from macOS “\(plan.macOSName)”. Nothing was deleted.",
@@ -778,14 +783,30 @@
         throw RemovalFailure(message: "The disk layout changed unexpectedly. Removal stopped.")
       }
       try record("returning-space-to-macos")
-      try disks.growContainer(
-        postNotchMacOS,
-        expectedContainerUUID: afterStep1.macOSContainerUUID,
-        expectedCeiling: postNotchCeiling,
-        disk: afterStep1.disk
-      )
+      guard !disks.hasActiveResizeProcess() else {
+        throw RemovalFailure(message: RemovalText.activeResizeRunningStopped)
+      }
+      do {
+        try disks.growContainer(
+          postNotchMacOS,
+          expectedContainerUUID: afterStep1.macOSContainerUUID,
+          expectedCeiling: postNotchCeiling,
+          disk: afterStep1.disk
+        )
+      } catch {
+        throw rewritePostMutationActiveResize(error)
+      }
       try plan.validate(disks.snapshot(), removed: [], macOSMode: .trappedComplete)
       try record("complete")
+    }
+
+    private func rewritePostMutationActiveResize(_ error: Error) -> Error {
+      if let failure = error as? RemovalFailure,
+        failure.message == RemovalText.activeResizeRunning
+      {
+        return RemovalFailure(message: RemovalText.activeResizeRunningStopped)
+      }
+      return error
     }
 
     /// If a first-step resize fails before changing any partition, container,
@@ -813,17 +834,37 @@
       // Delete the startup container first: if a volume is busy, diskutil refuses
       // before the Linux partitions are touched. No force-unmount or -force fallback.
       for (index, member) in plan.members.enumerated() {
+        guard !disks.hasActiveResizeProcess() else {
+          throw RemovalFailure(
+            message: index == 0
+              ? RemovalText.activeResizeRunning
+              : RemovalText.activeResizeRunningStopped
+          )
+        }
         let current = try disks.snapshot()
         try plan.validate(current, removed: removed)
         let target = try plan.live(member, in: current)
         try record("removing-\(member.uuid)")
         if index == 0 {
           // Without a new name, current macOS deletes the physical store too.
-          do { try disks.deleteContainer(target, disk: current.disk) } catch {
+          do {
+            try disks.deleteContainer(target, disk: current.disk)
+          } catch let error as RemovalFailure where error.refusedBeforeCommand {
+            throw RemovalFailure(
+              message: error.message,
+              complete: error.complete,
+              nothingDeleted: true,
+              refusedBeforeCommand: true
+            )
+          } catch {
             throw refusedDelete(plan, error)
           }
         } else {
-          try disks.erasePartition(target, disk: current.disk)
+          do {
+            try disks.erasePartition(target, disk: current.disk)
+          } catch {
+            throw rewritePostMutationActiveResize(error)
+          }
         }
         removed.insert(member.uuid)
         try plan.validate(disks.snapshot(), removed: removed)
@@ -831,6 +872,13 @@
       // With nothing deleted yet (free space only), a refused preflight must
       // not leave a journal behind that blocks later installs.
       if !plan.members.isEmpty { try record("returning-space-to-macos") }
+      guard !disks.hasActiveResizeProcess() else {
+        throw RemovalFailure(
+          message: plan.members.isEmpty
+            ? RemovalText.activeResizeRunning
+            : RemovalText.activeResizeRunningStopped
+        )
+      }
       let current = try disks.snapshot()
       try plan.validate(current, removed: removed)
       let macOS = try plan.live(plan.macOS, in: current)
@@ -862,12 +910,16 @@
           )
         }
       } else {
-        try disks.growContainer(
-          macOS,
-          expectedContainerUUID: current.macOSContainerUUID,
-          expectedCeiling: current.macOSContainerCeiling,
-          disk: current.disk
-        )
+        do {
+          try disks.growContainer(
+            macOS,
+            expectedContainerUUID: current.macOSContainerUUID,
+            expectedCeiling: current.macOSContainerCeiling,
+            disk: current.disk
+          )
+        } catch {
+          throw rewritePostMutationActiveResize(error)
+        }
       }
       try plan.validate(disks.snapshot(), removed: removed, expanded: true)
       if plan.trappedSpace != nil {
@@ -879,7 +931,8 @@
     /// diskutil refuses a busy container before deleting anything. Only a disk
     /// that still matches the approved layout and evidence counts as untouched.
     private func refusedDelete(_ plan: OmarchyRemovalPlan, _ error: Error) -> Error {
-      guard let installation = plan.installation, let now = try? disks.snapshot(),
+      guard !disks.hasActiveResizeProcess(),
+        let installation = plan.installation, let now = try? disks.snapshot(),
         (try? plan.validate(now, removed: [])) != nil, let live = installation.live(in: now),
         (try? disks.evidence(for: live, disk: now.disk)) == plan.evidence
       else { return error }

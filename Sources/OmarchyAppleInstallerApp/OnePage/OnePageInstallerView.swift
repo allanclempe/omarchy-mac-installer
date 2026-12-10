@@ -311,6 +311,14 @@ struct OnePageInstallerView: View {
       Button(PlainLanguage.checkAgain) { Task { await recheck() } }
         .omarchySecondaryButton()
         .disabled(session.isBusy)
+      if session.canUpdateHelper {
+        Button(PlainLanguage.updateServiceAction) {
+          session.presentHelperUpdateCredentials()
+        }
+        .omarchyPrimaryButton()
+        .disabled(session.isBusy)
+        .keyboardShortcut(.defaultAction)
+      }
 
     case .welcome:
       Button(PlainLanguage.checkContinue) { Task { await session.continueToPlan() } }
@@ -1129,12 +1137,33 @@ private struct RelaunchResizeMonitorPanel: View {
               if monitor.watchedResizeState == .running,
                 PlainLanguage.shouldShowResizeEscalation(elapsed: elapsed)
               {
-                if activeWork.activeResizeTargetsBootContainer {
-                  ResizeExtendedWaitBanner()
-                } else if let store = activeWork.activeResizeStoreIdentifier {
-                  Text(PlainLanguage.externalResizeExtendedWaitGuidance(storeIdentifier: store))
+                switch (activeWork.activeResizeTarget, activeWork.activeResizeTargetBytes) {
+                case (.bootContainer, .some):
+                  ResizeExtendedWaitBanner(
+                    guidance: PlainLanguage.relaunchResizeExtendedWaitGuidance
+                  )
+                case (.bootContainer, .none):
+                  if let store = activeWork.activeResizeStoreIdentifier {
+                    Text(
+                      PlainLanguage.bootContainerGrowExtendedWaitGuidance(storeIdentifier: store)
+                    )
                     .font(OmarchyTheme.detail)
                     .foregroundStyle(OmarchyTheme.secondaryText)
+                  }
+                case (.nonBootDisk, _):
+                  if let store = activeWork.activeResizeStoreIdentifier {
+                    Text(PlainLanguage.externalResizeExtendedWaitGuidance(storeIdentifier: store))
+                      .font(OmarchyTheme.detail)
+                      .foregroundStyle(OmarchyTheme.secondaryText)
+                  }
+                case (.unknown, _):
+                  if let store = activeWork.activeResizeStoreIdentifier {
+                    Text(
+                      PlainLanguage.unknownTargetResizeExtendedWaitGuidance(storeIdentifier: store)
+                    )
+                    .font(OmarchyTheme.detail)
+                    .foregroundStyle(OmarchyTheme.secondaryText)
+                  }
                 }
               }
             }
@@ -1161,12 +1190,14 @@ private struct RelaunchResizeMonitorPanel: View {
 }
 
 private struct ResizeExtendedWaitBanner: View {
+  var guidance: String = PlainLanguage.resizeExtendedWaitGuidance
+
   var body: some View {
     VStack(alignment: .leading, spacing: 6) {
       Text(PlainLanguage.resizeExtendedWaitHeadline)
         .font(OmarchyTheme.detail.weight(.semibold))
         .foregroundStyle(OmarchyTheme.caution)
-      Text(PlainLanguage.resizeExtendedWaitGuidance)
+      Text(guidance)
         .font(OmarchyTheme.detail)
         .foregroundStyle(OmarchyTheme.secondaryText)
     }

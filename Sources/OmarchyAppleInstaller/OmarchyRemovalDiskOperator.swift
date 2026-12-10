@@ -459,11 +459,21 @@
     }
 
     func deleteContainer(_ stub: RemovalPartition, disk: String) throws {
-      try requireIdentity(stub, disk: disk)
+      try preCommand {
+        guard !effectiveSafetyProbe.hasActiveResizeProcess() else {
+          throw RemovalFailure(message: RemovalText.activeResizeRunning)
+        }
+        try requireIdentity(stub, disk: disk)
+      }
       try mutate(["apfs", "deleteContainer", stub.identifier])
     }
     func erasePartition(_ partition: RemovalPartition, disk: String) throws {
-      try requireIdentity(partition, disk: disk)
+      try preCommand {
+        guard !effectiveSafetyProbe.hasActiveResizeProcess() else {
+          throw RemovalFailure(message: RemovalText.activeResizeRunning)
+        }
+        try requireIdentity(partition, disk: disk)
+      }
       try mutate(["eraseVolume", "free", "none", partition.identifier])
     }
     func resizeContainer(

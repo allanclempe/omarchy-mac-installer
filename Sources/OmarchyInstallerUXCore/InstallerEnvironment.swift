@@ -33,6 +33,10 @@
     public let activeWork: ActiveWorkDisplay?
     /// True when the installer couldn't verify whether background work is active.
     public let workStateUnknown: Bool
+    /// True when startup paused because an older helper could not be queried for
+    /// in-process work, no disk resize is active, and this build can replace the
+    /// helper directly before re-running disk checks.
+    public let helperUpdateAvailable: Bool
     /// Set when host inspection found `CapacityCeiling < PhysicalStore.Size`
     /// (trapped APFS space after an interrupted shrink).
     public let trappedContainer: TrappedContainerDisplay?
@@ -47,6 +51,7 @@
       unsupportedModel: UnsupportedModelDisplay? = nil,
       activeWork: ActiveWorkDisplay? = nil,
       workStateUnknown: Bool = false,
+      helperUpdateAvailable: Bool = false,
       trappedContainer: TrappedContainerDisplay? = nil,
       powerButtonGuide: MacPowerButtonGuide = .generic
     ) {
@@ -60,6 +65,7 @@
       self.unsupportedModel = unsupportedModel
       self.activeWork = activeWork
       self.workStateUnknown = workStateUnknown
+      self.helperUpdateAvailable = helperUpdateAvailable
       self.trappedContainer = trappedContainer
     }
 
@@ -88,6 +94,19 @@
     }
   }
 
+  /// Classification of a running `diskutil apfs resizeContainer` target store
+  /// using unprivileged IOKit matching (zero `diskutil` calls).
+  public enum ActiveResizeTargetKind: Equatable, Sendable {
+    /// Confirmed to resolve to the running boot macOS APFS container or its
+    /// physical store partition.
+    case bootContainer
+    /// Confirmed to resolve cleanly in IOKit to a disk/partition disjoint from
+    /// the boot macOS container.
+    case nonBootDisk
+    /// Could not verify whether the target belongs to the boot container.
+    case unknown
+  }
+
   /// Active background work or another open installer detected before disk
   /// inspection ran. Carries optional resize metadata so the relaunch screen
   /// can show elapsed time and disk activity without calling `diskutil`.
@@ -96,20 +115,25 @@
     public let activeResizePID: Int32?
     public let activeResizeStartTime: Date?
     public let activeResizeStoreIdentifier: String?
-    public let activeResizeTargetsBootContainer: Bool
+    public let activeResizeTarget: ActiveResizeTargetKind
+    /// Explicit numeric target byte size from `diskutil apfs resizeContainer`
+    /// (present for shrinks; `nil` for grow-to-maximum `0` or non-byte targets).
+    public let activeResizeTargetBytes: UInt64?
 
     public init(
       helperWorking: Bool,
       activeResizePID: Int32? = nil,
       activeResizeStartTime: Date? = nil,
       activeResizeStoreIdentifier: String? = nil,
-      activeResizeTargetsBootContainer: Bool = false
+      activeResizeTarget: ActiveResizeTargetKind = .unknown,
+      activeResizeTargetBytes: UInt64? = nil
     ) {
       self.helperWorking = helperWorking
       self.activeResizePID = activeResizePID
       self.activeResizeStartTime = activeResizeStartTime
       self.activeResizeStoreIdentifier = activeResizeStoreIdentifier
-      self.activeResizeTargetsBootContainer = activeResizeTargetsBootContainer
+      self.activeResizeTarget = activeResizeTarget
+      self.activeResizeTargetBytes = activeResizeTargetBytes
     }
   }
 
@@ -540,6 +564,7 @@
   public enum InstallOperationKind: String, Equatable, Sendable {
     case install
     case retryRecoveryAuthorization
+    case updateHelper
   }
 
   public enum CredentialSheetError: String, Equatable, Sendable {

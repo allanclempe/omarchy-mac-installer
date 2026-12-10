@@ -434,11 +434,24 @@
         []
       )
 
-      // Active resize detected at the mutation boundary blocks both resizeContainer
-      // and growContainer with zero diskutil resize mutations.
+      // Active resize detected at the mutation boundary blocks deleteContainer,
+      // erasePartition, resizeContainer, and growContainer with refusedBeforeCommand
+      // and zero diskutil mutations.
       let busyFake = FakeDiskutil(model)
       var busyDisk = busyFake.makeOperator()
       busyDisk.safetyProbe = StubRemovalHostSafetyProbe(activeResize: true)
+      XCTAssertThrowsError(try busyDisk.deleteContainer(model.partitions[1], disk: "disk0")) {
+        error in
+        let failure = error as? RemovalFailure
+        XCTAssertEqual(failure?.message, RemovalText.activeResizeRunning)
+        XCTAssertEqual(failure?.refusedBeforeCommand, true)
+      }
+      XCTAssertThrowsError(try busyDisk.erasePartition(model.partitions[1], disk: "disk0")) {
+        error in
+        let failure = error as? RemovalFailure
+        XCTAssertEqual(failure?.message, RemovalText.activeResizeRunning)
+        XCTAssertEqual(failure?.refusedBeforeCommand, true)
+      }
       XCTAssertThrowsError(
         try busyDisk.resizeContainer(
           model.partitions[1],
@@ -465,7 +478,10 @@
         XCTAssertEqual(failure?.refusedBeforeCommand, true)
       }
       XCTAssertEqual(
-        busyFake.log.filter { $0.first == "apfs" && $0[1] == "resizeContainer" },
+        busyFake.log.filter {
+          ($0.first == "apfs" && ($0[1] == "resizeContainer" || $0[1] == "deleteContainer"))
+            || $0.first == "eraseVolume"
+        },
         []
       )
 

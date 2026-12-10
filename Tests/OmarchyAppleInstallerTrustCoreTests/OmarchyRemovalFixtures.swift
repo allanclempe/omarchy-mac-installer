@@ -316,6 +316,7 @@
     var driftOffsetAfterStep1 = false
     var preCommandRefusalOnGrow: RemovalFailure?
     var preCommandRefusalFlipsActiveResize = false
+    var activeResizeAfterOperations: Int?
     let failAt: Int?
     let skipGrowth: Bool
 
@@ -331,7 +332,10 @@
     }
 
     func hasActiveResizeProcess() -> Bool {
-      safetyProbe.hasActiveResizeProcess()
+      if let threshold = activeResizeAfterOperations, operations.count >= threshold {
+        return true
+      }
+      return safetyProbe.hasActiveResizeProcess()
     }
     func requireRebootBeforeTrappedSpaceRecovery(
       for geometry: TrappedSpaceGeometry,

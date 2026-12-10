@@ -473,21 +473,22 @@
       }
 
       func recordCurrentBootObservationAndRefuse() throws -> Never {
-        if allowRecordingObservation {
-          let observation = TrappedSpaceObservation(
-            bootSessionUUID: currentUUID,
-            storeUUID: canonicalGeometry.storeUUID,
-            containerUUID: canonicalGeometry.containerUUID,
-            partitionOffset: canonicalGeometry.partitionOffset,
-            partitionBytes: canonicalGeometry.partitionBytes,
-            containerCeilingBytes: canonicalGeometry.containerCeilingBytes,
-            observedAtUnixSeconds: now.timeIntervalSince1970
-          )
-          do {
-            try writeObservation(observation, workingDirectory)
-          } catch {
-            throw RemovalFailure(message: RemovalText.rebootStateUnverifiable)
-          }
+        guard allowRecordingObservation else {
+          throw RemovalFailure(message: RemovalText.restartObservationExpiredReopenReview)
+        }
+        let observation = TrappedSpaceObservation(
+          bootSessionUUID: currentUUID,
+          storeUUID: canonicalGeometry.storeUUID,
+          containerUUID: canonicalGeometry.containerUUID,
+          partitionOffset: canonicalGeometry.partitionOffset,
+          partitionBytes: canonicalGeometry.partitionBytes,
+          containerCeilingBytes: canonicalGeometry.containerCeilingBytes,
+          observedAtUnixSeconds: now.timeIntervalSince1970
+        )
+        do {
+          try writeObservation(observation, workingDirectory)
+        } catch {
+          throw RemovalFailure(message: RemovalText.rebootStateUnverifiable)
         }
         throw RemovalFailure(message: RemovalText.restartRequiredBeforeTrappedSpaceRecovery)
       }

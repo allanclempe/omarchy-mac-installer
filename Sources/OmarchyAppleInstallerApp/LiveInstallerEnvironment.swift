@@ -125,13 +125,13 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
     switch outcome {
     case .activeWork(let helperWorking, let activeResize):
       resetInspectionState()
-      let targetsBoot: Bool
+      let targetKind: ActiveResizeTargetKind
       if let store = activeResize?.storeIdentifier {
-        targetsBoot = await Task.detached(priority: .userInitiated) {
-          ResizeActivityMonitor.storeTargetsBootContainer(store)
+        targetKind = await Task.detached(priority: .userInitiated) {
+          ResizeActivityMonitor.classifyTarget(store)
         }.value
       } else {
-        targetsBoot = false
+        targetKind = .unknown
       }
       return HostDisplay(
         chipAndSpace: "",
@@ -141,16 +141,23 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
           activeResizePID: activeResize?.pid,
           activeResizeStartTime: activeResize?.startTime,
           activeResizeStoreIdentifier: activeResize?.storeIdentifier,
-          activeResizeTargetsBootContainer: targetsBoot
+          activeResizeTarget: targetKind,
+          activeResizeTargetBytes: activeResize?.targetBytes
         )
       )
 
-    case .helperWorkUnknown:
+    case .helperWorkUnknown(let resizeProbeClear):
       resetInspectionState()
+      var helperUpdateAvailable = false
+      if resizeProbeClear {
+        let helper = await probeHelperStatus()
+        helperUpdateAvailable = helper.status == .outdated && helper.canInstall
+      }
       return HostDisplay(
         chipAndSpace: "",
         supported: false,
-        workStateUnknown: true
+        workStateUnknown: true,
+        helperUpdateAvailable: helperUpdateAvailable
       )
 
     case .trappedContainer(let host, let topology, _, let canRecoverViaRemoval):
@@ -653,6 +660,8 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
           machineOwnerAuthorization: authorization,
           journalProgress: journal
         )
+      case .updateHelper:
+        throw InstallerHelperSetupError.unavailable
       }
     } catch let EngineXPCSubmissionError.engineFailed(notice) {
       EngineFailureUserLog.write(notice, operation: String(describing: operation))

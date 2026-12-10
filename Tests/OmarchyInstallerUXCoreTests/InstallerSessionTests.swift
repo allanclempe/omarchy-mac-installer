@@ -311,7 +311,22 @@
         return XCTFail("Expected .unsupported for unknown work state")
       }
       XCTAssertEqual(unknownFailure.headline, PlainLanguage.workStateUnknown.headline)
+      XCTAssertFalse(session.canUpdateHelper)
       XCTAssertTrue(session.canInspect)
+
+      // Extended-wait guidance distinguishes in-app (Force Quit first since
+      // Restart stays vetoed) vs relaunch shrink, grow-to-maximum, external,
+      // and unknown-target resizes.
+      XCTAssertTrue(PlainLanguage.resizeExtendedWaitGuidance.contains("Force Quit"))
+      XCTAssertFalse(PlainLanguage.relaunchResizeExtendedWaitGuidance.contains("Force Quit"))
+      XCTAssertTrue(
+        PlainLanguage.bootContainerGrowExtendedWaitGuidance(storeIdentifier: "disk0s2")
+          .contains("expanding macOS storage")
+      )
+      XCTAssertTrue(
+        PlainLanguage.unknownTargetResizeExtendedWaitGuidance(storeIdentifier: "disk0s2")
+          .contains("couldn’t confirm which disk")
+      )
 
       let metricsNotice = EngineFailureNotice(
         reason: .inconsistentMacOSResizeMetrics,
@@ -984,67 +999,51 @@
       XCTAssertFalse(session.isExecutionInProgress)
     }
 
-    func testIsExtendedResizeWaitActivatesOnlyAfter30MinutesOfActiveMacOSShrink() async throws {
+    func testOutdatedHelperUpdateFlowReplacesServiceAndReinspectsWithoutRunningDiskChecksFirst()
+      async throws
+    {
       let environment = MockInstallerEnvironment()
-      let helperGate = OperationGate()
-      environment.executeGate = helperGate
-      let session = await ready(environment)
-      XCTAssertFalse(session.isExtendedResizeWait())
-
-      session.presentInstallCredentials()
-      let credentials = try authorization()
-      let task = Task { await session.submit(credentials) }
-      await helperGate.waitUntilEntered()
-
-      // Executing before shrink starts -> not extended resize wait.
-      XCTAssertFalse(session.isExtendedResizeWait())
-      let lines = try JournalFixture.lines()
-      for line in lines.prefix(4) {
-        environment.savedJournal?(line)
-      }
-      await waitUntil {
-        if case .installing(let display) = session.phase {
-          return display.isShrinkingMacOS && display.shrinkStartedAt != nil
-        }
-        return false
-      }
-      guard case .installing(let shrinkDisplay) = session.phase,
-        let shrinkStart = shrinkDisplay.shrinkStartedAt
-      else {
-        await helperGate.release()
-        await task.value
-        return XCTFail("Expected .installing with shrinkStartedAt")
-      }
-      // Below 30 min -> false.
-      XCTAssertFalse(
-        session.isExtendedResizeWait(
-          now: shrinkStart.addingTimeInterval(PlainLanguage.resizeEscalationThresholdSeconds - 1)
-        )
+      environment.host = HostDisplay(
+        chipAndSpace: "",
+        supported: false,
+        workStateUnknown: true,
+        helperUpdateAvailable: true
       )
-      // At/above 30 min -> true.
-      XCTAssertTrue(
-        session.isExtendedResizeWait(
-          now: shrinkStart.addingTimeInterval(PlainLanguage.resizeEscalationThresholdSeconds)
-        )
-      )
+      let session = InstallerSession(environment: environment)
+      await session.inspect()
 
-      // Once apfs-target-prepared completes -> shrink ends and returns false.
-      environment.savedJournal?(lines[4])
-      await waitUntil {
-        if case .installing(let display) = session.phase {
-          return !display.isShrinkingMacOS
-        }
-        return false
+      guard case .unsupported(let failure) = session.phase else {
+        return XCTFail("Expected .unsupported for outdated helper")
       }
-      XCTAssertFalse(
-        session.isExtendedResizeWait(
-          now: shrinkStart.addingTimeInterval(PlainLanguage.resizeEscalationThresholdSeconds + 60)
-        )
-      )
+      XCTAssertEqual(failure.headline, PlainLanguage.outdatedHelperBlocked.headline)
+      XCTAssertTrue(session.canUpdateHelper)
+      XCTAssertFalse(session.hasExecutionStarted)
 
-      await helperGate.release()
-      await task.value
-      XCTAssertFalse(session.isExtendedResizeWait())
+      session.presentHelperUpdateCredentials()
+      XCTAssertEqual(session.credentialSheet.context?.kind, .updateHelper)
+      XCTAssertFalse(session.canUpdateHelper)
+
+      // A busy helper error stays in place on the update sheet without starting execution.
+      environment.ensureHelperError = InstallerHelperSetupError.busy
+      await session.submit(try authorization())
+      XCTAssertEqual(session.credentialSheet.context?.error, .helperBusy)
+      XCTAssertFalse(session.hasExecutionStarted)
+      XCTAssertEqual(environment.executeCount, 0)
+
+      // Once ensureHelper succeeds, the sheet closes and inspect() runs cleanly.
+      environment.ensureHelperError = nil
+      environment.host = HostDisplay(
+        chipAndSpace: "Apple M1 Pro · 464 GB free",
+        supported: true
+      )
+      await session.submit(try authorization())
+      XCTAssertNil(session.credentialSheet.context)
+      XCTAssertFalse(session.hasExecutionStarted)
+      XCTAssertEqual(environment.executeCount, 0)
+      guard case .welcome = session.phase else {
+        return XCTFail(
+          "Expected .welcome after helper update and re-inspection, got \(session.phase)")
+      }
     }
 
     func testQuitDuringPayloadWaitPreventsLateSuccessfulWaitFromSubmitting() async throws {
