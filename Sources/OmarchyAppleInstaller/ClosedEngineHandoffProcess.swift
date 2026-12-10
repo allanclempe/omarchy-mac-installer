@@ -262,7 +262,7 @@
       )
       var hasher = SHA256()
       var size: UInt64 = 0
-      while let chunk = try sourceHandle.read(upToCount: 1_048_576), !chunk.isEmpty {
+      try streamChunksAutoreleased(from: sourceHandle) { chunk in
         size += UInt64(chunk.count)
         guard size <= RestoreImageHelper.maximumBytes else {
           throw ClosedEngineHandoffError.artifactSizeMismatch("restore-image")
@@ -352,7 +352,7 @@
         defer { try? snapshot.close() }
         var hasher = SHA256()
         var size: UInt64 = 0
-        while let chunk = try snapshot.read(upToCount: 4 * 1_048_576), !chunk.isEmpty {
+        try streamChunksAutoreleased(from: snapshot, chunkBytes: 4 * 1_048_576) { chunk in
           size += UInt64(chunk.count)
           hasher.update(data: chunk)
         }
@@ -390,9 +390,7 @@
       )
       var hasher = SHA256()
       var size: UInt64 = 0
-      while let chunk = try sourceHandle.read(upToCount: 1_048_576),
-        !chunk.isEmpty
-      {
+      try streamChunksAutoreleased(from: sourceHandle) { chunk in
         try destinationHandle.write(contentsOf: chunk)
         hasher.update(data: chunk)
         let (updatedSize, overflow) = size.addingReportingOverflow(
