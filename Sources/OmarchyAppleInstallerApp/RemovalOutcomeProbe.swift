@@ -54,21 +54,24 @@ enum RemovalOutcomeProbe {
     return answer
   }
 
-  /// The size of the APFS container macOS runs from.
-  static func macOSContainerBytes() -> UInt64? {
-    let process = Process()
-    process.executableURL = URL(fileURLWithPath: "/usr/sbin/diskutil")
-    process.arguments = ["info", "-plist", "/"]
-    let output = Pipe()
-    process.standardOutput = output
-    process.standardError = FileHandle.nullDevice
-    do { try process.run() } catch { return nil }
-    let data = output.fileHandleForReading.readDataToEndOfFile()
-    process.waitUntilExit()
-    guard process.terminationStatus == 0,
-      let info = try? PropertyListSerialization.propertyList(from: data, format: nil)
-        as? [String: Any]
-    else { return nil }
-    return (info["APFSContainerSize"] as? NSNumber)?.uint64Value
+  /// The size of the APFS container macOS runs from, queried off the main actor
+  /// with a hard wall-clock timeout so a stalled storage daemon never freezes
+  /// the recovery UI.
+  static func macOSContainerBytes() async -> UInt64? {
+    await Task.detached(priority: .userInitiated) {
+      guard
+        let data = try? BoundedProcessRunner.run(
+          executable: "/usr/sbin/diskutil",
+          arguments: ["info", "-plist", "/"],
+          timeout: 15
+        ),
+        let info = try? PropertyListSerialization.propertyList(from: data, format: nil)
+          as? [String: Any],
+        let number = info["APFSContainerSize"] as? NSNumber,
+        CFGetTypeID(number) != CFBooleanGetTypeID()
+      else { return nil }
+      let value = number.int64Value
+      return value > 0 ? UInt64(value) : nil
+    }.value
   }
 }

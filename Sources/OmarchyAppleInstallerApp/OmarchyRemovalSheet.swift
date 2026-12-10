@@ -297,6 +297,31 @@ struct OmarchyRemovalSheet: View {
       }
     #endif
     if !keepingAccount {
+      // Check helper/resize activity BEFORE probing XPC so a live helper that
+      // cannot confirm inactivity is never unloaded and a stopped older helper
+      // is not woken before credentialed replacement.
+      let precheck = await removalStartPrecheck()
+      switch precheck {
+      case .busy:
+        message = PlainLanguage.removalServiceBusy
+        return
+      case .helperWorkUnknown:
+        message = PlainLanguage.removalWorkStateUnknown
+        return
+      case .resizeStatusUnknown:
+        message = PlainLanguage.removalResizeStatusUnknown
+        return
+      case .stoppedOutdatedHelperNeedsCredentials:
+        if InstallerHelperSetup.canInstall {
+          needsAccountFirst = true
+          message = PlainLanguage.removalCredentialsFirst
+        } else {
+          message = PlainLanguage.removalServiceMissing
+        }
+        return
+      case .proceedToProbe:
+        break
+      }
       // No model is refused by name; removal recognises an installation by
       // its own records on any Mac the installer could have installed.
       switch RemovalHelperStart(helper: await InstallerHelperSetup.probeDisplay()) {
@@ -319,12 +344,23 @@ struct OmarchyRemovalSheet: View {
         return
       }
     }
+    guard
+      RemovalSheetStartGate.canSendRemovalRPC(canInstall: InstallerHelperSetup.canInstall)
+    else {
+      password = ""
+      message = PlainLanguage.removalServiceMismatch
+      return
+    }
     do {
-      let submitter = try InstallerHelperSetup.submitter()
-      client = submitter
+      let submitter = try InstallerHelperSetup.removalSubmitter()
       let reply = try await submitter.removal()
+      client = submitter
       ticket = reply.ticket
       message = reply.message
+    } catch EngineXPCSubmissionError.invalidCodeSigningRequirement {
+      message = PlainLanguage.removalServiceMismatch
+    } catch EngineXPCSubmissionError.peerCodeSigningMismatch {
+      message = PlainLanguage.removalRunningServiceMismatch
     } catch {
       message =
         InstallerHelperSetup.canInstall
@@ -349,6 +385,25 @@ struct OmarchyRemovalSheet: View {
     }
     busy = true
     message = "Setting up the removal service…"
+    switch await removalStartPrecheck() {
+    case .proceedToProbe, .stoppedOutdatedHelperNeedsCredentials:
+      break
+    case .busy:
+      busy = false
+      password = ""
+      message = PlainLanguage.removalServiceBusy
+      return
+    case .helperWorkUnknown:
+      busy = false
+      password = ""
+      message = PlainLanguage.removalWorkStateUnknown
+      return
+    case .resizeStatusUnknown:
+      busy = false
+      password = ""
+      message = PlainLanguage.removalResizeStatusUnknown
+      return
+    }
     do {
       try await InstallerHelperSetup.ensure(
         authorization, reenablingSwitchedOff: reenablingHelper)
@@ -358,10 +413,34 @@ struct OmarchyRemovalSheet: View {
       message = PlainLanguage.removalHelperSetupMessage(for: error)
       return
     }
+    guard
+      RemovalSheetStartGate.canSendRemovalRPC(canInstall: InstallerHelperSetup.canInstall)
+    else {
+      busy = false
+      password = ""
+      needsAccountFirst = false
+      reenablingHelper = false
+      message = PlainLanguage.removalServiceMismatch
+      return
+    }
     busy = false
     needsAccountFirst = false
     reenablingHelper = false
     await prepare(keepingAccount: true)
+  }
+
+  private func removalStartPrecheck() async -> RemovalSheetPrecheckOutcome {
+    let helperObservation = await StartupHelperWorkProbe(
+      submitter: InstallerHelperSetup.submitter
+    ).observeDetailed()
+    let resizeState = await Task.detached(priority: .userInitiated) {
+      ActiveAPFSResizeDetector().detect()
+    }.value
+    return RemovalSheetStartGate.evaluate(
+      helperObservation: helperObservation,
+      resizeState: resizeState,
+      canInstall: InstallerHelperSetup.canInstall
+    )
   }
 
   @MainActor private func remove() async {
@@ -397,12 +476,23 @@ struct OmarchyRemovalSheet: View {
       message = PlainLanguage.removalNotStarted
       return
     }
+    guard
+      RemovalSheetStartGate.canSendRemovalRPC(canInstall: InstallerHelperSetup.canInstall)
+    else {
+      submitted = false
+      message = PlainLanguage.removalServiceMismatch
+      return
+    }
     do {
       let reply = try await client.removal(
         ticket: ticket, confirmation: ticket.confirmation, authorization: authorization)
       completed = reply.completed
       if reply.requiresReview { onRequiresReview() }
       message = reply.message
+    } catch EngineXPCSubmissionError.peerCodeSigningMismatch {
+      // Rejected by XPC code-signing requirement before removal started.
+      submitted = false
+      message = PlainLanguage.removalRunningServiceMismatch
     } catch EngineXPCSubmissionError.notSubmitted {
       // Never sent, so nothing started and nothing needs review.
       submitted = false
@@ -419,9 +509,13 @@ struct OmarchyRemovalSheet: View {
         : await RemovalOutcomeProbe.finalization {
           await client.removalFinalization(ticket: ticket.id)
         }
+      // Skip diskutil when the helper explicitly reports .busy — a stalled
+      // storage daemon can block diskutil and would confirm nothing anyway.
+      let macOSBytes: UInt64? =
+        keptHelper == .busy ? nil : await RemovalOutcomeProbe.macOSContainerBytes()
       let outcome = RemovalConnectionLoss(
         helperRetired: helperRetired, helperStays: helperStays, keptHelper: keptHelper,
-        macOSContainerBytes: RemovalOutcomeProbe.macOSContainerBytes(),
+        macOSContainerBytes: macOSBytes,
         macOSBytesAfter: ticket.macOSBytesAfter, reclaimBytes: ticket.reclaimBytes)
       switch outcome {
       case .completed:
@@ -543,6 +637,7 @@ private struct RemovalSheetHeightCapReader: NSViewRepresentable {
     case startupDisk = "Starts up from Omarchy"
     case startupFailed = "Startup disk not changed"
     case freeSpace = "Free space only"
+    case trappedSpace = "Trapped resize space"
     case none = "No installation"
     case ambiguous = "Unfamiliar or partial layout"
     case helperUnavailable = "Helper unavailable"
@@ -589,6 +684,16 @@ private struct RemovalSheetHeightCapReader: NSViewRepresentable {
               "macOS takes all the unallocated space directly after it, whatever put it there."
             ]),
           "No installation was found, but 32.8 GB directly after macOS is unallocated. macOS can take it back. Nothing will be deleted."
+        )
+      case .trappedSpace:
+        return (
+          ticket(
+            kind: .freeSpace, macOS: 842_663_104_512, deletions: [], free: 151_999_479_808,
+            recovery: "disk0s3",
+            notes: [
+              "macOS reclaims the trapped space inside its partition in two resize steps without deleting any files."
+            ]),
+          "No installation was found, but 152.0 GB inside your macOS partition is trapped from an interrupted resize (container 842.7 GB inside a 994.7 GB partition). macOS can reclaim it in two steps. Nothing will be deleted."
         )
       case .asahi:
         return (
@@ -638,6 +743,7 @@ private struct RemovalSheetHeightCapReader: NSViewRepresentable {
       case .asahi:
         "“Arch Linux ARM” and its data have been removed. The freed space is now part of macOS."
       case .freeSpace: "The free space is now part of macOS."
+      case .trappedSpace: "The trapped space has been returned to macOS."
       case .startupDisk:
         "“Omarchy” and its data have been removed. The freed space is now part of macOS."
       case .startupFailed:

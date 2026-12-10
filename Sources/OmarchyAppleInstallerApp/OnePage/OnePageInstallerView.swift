@@ -18,6 +18,7 @@ struct OnePageInstallerView: View {
   /// The size the owner chose for Omarchy, kept through installation so the
   /// header names it instead of the most Omarchy could take.
   @State private var chosenOmarchyBytes: UInt64?
+  @State private var relaunchResizeState: ResizeActivityMonitor.WatchedResizeState?
   @State private var contentHeight: CGFloat = 400
   /// Set while the native Recovery handoff is prepared before shutdown, and
   /// what to tell the owner if that or the shutdown request fails.
@@ -178,13 +179,49 @@ struct OnePageInstallerView: View {
       statusPanel(title: PlainLanguage.inspectingSubheadline)
 
     case .unsupported(let failure):
+      let relaunchWork =
+        !session.isSimulation && failure.device?.activeWork?.activeResizeStoreIdentifier != nil
+        ? failure.device?.activeWork : nil
+      let displayedHeadline: String = {
+        guard let store = relaunchWork?.activeResizeStoreIdentifier else { return failure.headline }
+        switch relaunchResizeState {
+        case .finished: return PlainLanguage.relaunchResizeFinishedHeadline(storeIdentifier: store)
+        case .unverifiable:
+          return PlainLanguage.relaunchResizeUnverifiableHeadline(storeIdentifier: store)
+        default: return failure.headline
+        }
+      }()
+      let displayedDetail: String = {
+        guard let store = relaunchWork?.activeResizeStoreIdentifier else {
+          return failure.plainDetail
+        }
+        switch relaunchResizeState {
+        case .finished: return PlainLanguage.relaunchResizeFinishedGuidance(storeIdentifier: store)
+        case .unverifiable:
+          return PlainLanguage.relaunchResizeUnverifiableGuidance(storeIdentifier: store)
+        default: return failure.plainDetail
+        }
+      }()
+      let displayedRemedy: String? = {
+        guard relaunchWork != nil else { return failure.remedy }
+        switch relaunchResizeState {
+        case .finished, .unverifiable: return nil
+        default: return failure.remedy
+        }
+      }()
       messagePanel(
-        headline: failure.headline,
-        detail: failure.plainDetail,
-        remedy: failure.remedy,
+        headline: displayedHeadline,
+        detail: displayedDetail,
+        remedy: displayedRemedy,
         technical: failure.technicalDetail,
         isError: false
       )
+      if let activeWork = relaunchWork {
+        RelaunchResizeMonitorPanel(
+          activeWork: activeWork,
+          onStateChange: { relaunchResizeState = $0 }
+        )
+      }
 
     case .welcome:
       Text(PlainLanguage.checkSubheadline)
@@ -247,7 +284,7 @@ struct OnePageInstallerView: View {
       }
 
     case .installing(let progress):
-      InstallPanel(progress: progress)
+      InstallPanel(progress: progress, isSimulation: session.isSimulation)
 
     case .awaitingRecovery(let handoff):
       recoveryPanel(handoff)
@@ -969,8 +1006,11 @@ private struct DiskSplitPanel: View {
 /// stays one click away.
 private struct InstallPanel: View {
   let progress: InstallProgressDisplay
+  let isSimulation: Bool
   @State private var estimate = InstallationProgressEstimate(
     expectedSeconds: InstallationTimingHistory.expectedSeconds)
+  @State private var monitor = ResizeActivityMonitor()
+  @State private var shrinkStartedAt: Date?
 
   var body: some View {
     Panel {
@@ -981,17 +1021,33 @@ private struct InstallPanel: View {
           .truncationMode(.tail)
         TimelineView(.periodic(from: progress.startedAt, by: 1)) { context in
           let elapsed = max(0, context.date.timeIntervalSince(progress.startedAt))
-          VStack(alignment: .leading, spacing: 6) {
-            ProgressTrack(fraction: estimate.fraction, height: 18)
-            Group {
-              if let minutes = estimate.remainingMinutes(elapsed: elapsed) {
-                Text("About \(minutes) min remaining")
-              } else {
-                Text("Taking longer than estimated")
+          let shrinkOrigin = progress.shrinkStartedAt ?? shrinkStartedAt ?? progress.startedAt
+          let shrinkElapsed = max(0, context.date.timeIntervalSince(shrinkOrigin))
+          VStack(alignment: .leading, spacing: 8) {
+            VStack(alignment: .leading, spacing: 6) {
+              ProgressTrack(fraction: estimate.fraction, height: 18)
+              Group {
+                if progress.isShrinkingMacOS {
+                  VStack(alignment: .leading, spacing: 4) {
+                    Text(PlainLanguage.elapsedTime(shrinkElapsed))
+                    Text(PlainLanguage.installShrinkingMacOSGuidance)
+                  }
+                } else if let minutes = estimate.remainingMinutes(
+                  elapsed: elapsed, isShrinkingMacOS: false)
+                {
+                  Text("About \(minutes) min remaining")
+                } else {
+                  Text("Taking longer than estimated")
+                }
               }
+              .font(OmarchyTheme.detail)
+              .foregroundStyle(OmarchyTheme.secondaryText)
             }
-            .font(OmarchyTheme.detail)
-            .foregroundStyle(OmarchyTheme.secondaryText)
+            if progress.isShrinkingMacOS,
+              PlainLanguage.shouldShowResizeEscalation(elapsed: shrinkElapsed)
+            {
+              ResizeExtendedWaitBanner()
+            }
           }
           .onChange(of: context.date, initial: true) { _, date in
             estimate.update(
@@ -1000,8 +1056,19 @@ private struct InstallPanel: View {
           }
         }
         DisclosureGroup("View activity") {
-          ForEach(progress.feed) { line in
-            Text(line.text).font(OmarchyTheme.technical).textSelection(.enabled)
+          VStack(alignment: .leading, spacing: 4) {
+            if progress.isShrinkingMacOS && !isSimulation {
+              Text(
+                PlainLanguage.diskActivitySummary(
+                  throughputBytesPerSecond: monitor.throughputBytesPerSecond
+                )
+              )
+              .font(OmarchyTheme.technical)
+              .foregroundStyle(OmarchyTheme.secondaryText)
+            }
+            ForEach(progress.feed) { line in
+              Text(line.text).font(OmarchyTheme.technical).textSelection(.enabled)
+            }
           }
         }
         if progress.degraded {
@@ -1011,6 +1078,128 @@ private struct InstallPanel: View {
       }
       .padding(.vertical, 4)
     }
+    .onChange(of: progress.isShrinkingMacOS, initial: true) { _, shrinking in
+      if shrinking {
+        if shrinkStartedAt == nil {
+          shrinkStartedAt = progress.shrinkStartedAt ?? Date()
+        }
+        if !isSimulation {
+          monitor.start()
+        }
+      } else {
+        shrinkStartedAt = nil
+        monitor.stop()
+      }
+    }
+    .onDisappear {
+      monitor.stop()
+    }
+  }
+}
+
+private struct RelaunchResizeMonitorPanel: View {
+  let activeWork: ActiveWorkDisplay
+  let onStateChange: (ResizeActivityMonitor.WatchedResizeState) -> Void
+  @State private var monitor = ResizeActivityMonitor()
+  @State private var appearedAt = Date()
+
+  var body: some View {
+    let origin = activeWork.activeResizeStartTime ?? appearedAt
+    Panel {
+      Group {
+        switch monitor.watchedResizeState {
+        case .finished:
+          if let store = activeWork.activeResizeStoreIdentifier {
+            Text(PlainLanguage.relaunchResizeFinishedGuidance(storeIdentifier: store))
+              .font(OmarchyTheme.detail)
+              .foregroundStyle(OmarchyTheme.secondaryText)
+          }
+        case .unverifiable:
+          if let store = activeWork.activeResizeStoreIdentifier {
+            Text(PlainLanguage.relaunchResizeUnverifiableGuidance(storeIdentifier: store))
+              .font(OmarchyTheme.detail)
+              .foregroundStyle(OmarchyTheme.secondaryText)
+          }
+        case .notWatched, .checking, .running:
+          TimelineView(.periodic(from: origin, by: 1)) { context in
+            let elapsed = max(0, context.date.timeIntervalSince(origin))
+            VStack(alignment: .leading, spacing: 8) {
+              Text(PlainLanguage.elapsedTime(elapsed))
+                .font(OmarchyTheme.detail)
+                .foregroundStyle(OmarchyTheme.secondaryText)
+              Text(
+                PlainLanguage.diskActivitySummary(
+                  throughputBytesPerSecond: monitor.throughputBytesPerSecond
+                )
+              )
+              .font(OmarchyTheme.technical)
+              .foregroundStyle(OmarchyTheme.secondaryText)
+              if monitor.watchedResizeState == .running,
+                PlainLanguage.shouldShowResizeEscalation(elapsed: elapsed),
+                let store = activeWork.activeResizeStoreIdentifier
+              {
+                switch activeWork.activeResizeTarget {
+                case .bootContainer:
+                  ResizeExtendedWaitBanner(
+                    guidance: PlainLanguage.bootContainerResizeExtendedWaitGuidance(
+                      storeIdentifier: store
+                    )
+                  )
+                case .otherContainer:
+                  Text(
+                    PlainLanguage.otherContainerResizeExtendedWaitGuidance(storeIdentifier: store)
+                  )
+                  .font(OmarchyTheme.detail)
+                  .foregroundStyle(OmarchyTheme.secondaryText)
+                case .unknown:
+                  Text(
+                    PlainLanguage.unknownTargetResizeExtendedWaitGuidance(storeIdentifier: store)
+                  )
+                  .font(OmarchyTheme.detail)
+                  .foregroundStyle(OmarchyTheme.secondaryText)
+                }
+              }
+            }
+          }
+        }
+      }
+      .padding(.vertical, 4)
+    }
+    .onChange(of: monitor.watchedResizeState, initial: true) { _, state in
+      onStateChange(state)
+    }
+    .onAppear {
+      monitor.start(
+        targetStoreIdentifier: activeWork.activeResizeStoreIdentifier,
+        watchedResizePID: activeWork.activeResizePID,
+        watchProcess: true
+      )
+    }
+    .onDisappear {
+      monitor.stop()
+      onStateChange(.notWatched)
+    }
+  }
+}
+
+private struct ResizeExtendedWaitBanner: View {
+  var guidance: String = PlainLanguage.resizeExtendedWaitGuidance
+
+  var body: some View {
+    VStack(alignment: .leading, spacing: 6) {
+      Text(PlainLanguage.resizeExtendedWaitHeadline)
+        .font(OmarchyTheme.detail.weight(.semibold))
+        .foregroundStyle(OmarchyTheme.caution)
+      Text(guidance)
+        .font(OmarchyTheme.detail)
+        .foregroundStyle(OmarchyTheme.secondaryText)
+    }
+    .padding(10)
+    .frame(maxWidth: .infinity, alignment: .leading)
+    .background(
+      RoundedRectangle(cornerRadius: 8)
+        .fill(OmarchyTheme.caution.opacity(0.08))
+    )
   }
 }
 

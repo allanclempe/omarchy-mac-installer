@@ -22,7 +22,11 @@
     }
 
     public func remainingMinutes(elapsed: TimeInterval) -> Int? {
-      guard elapsed < expectedSeconds else { return nil }
+      remainingMinutes(elapsed: elapsed, isShrinkingMacOS: false)
+    }
+
+    public func remainingMinutes(elapsed: TimeInterval, isShrinkingMacOS: Bool) -> Int? {
+      guard !isShrinkingMacOS, elapsed < expectedSeconds else { return nil }
       let remaining = min(expectedSeconds - max(0, elapsed), expectedSeconds * (1 - fraction))
       return max(1, Int(ceil(remaining / 60)))
     }

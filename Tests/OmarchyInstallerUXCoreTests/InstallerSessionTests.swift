@@ -175,6 +175,258 @@
       XCTAssertEqual(environment.requestShutdownCount, before + 1)
     }
 
+    func testTrappedContainerBlocksInstallAndAllowsRemovalWhenEligible() async {
+      let environment = MockInstallerEnvironment()
+      environment.host = HostDisplay(
+        chipAndSpace: "Apple M1 Pro · 250 GB free",
+        supported: false,
+        trappedContainer: TrappedContainerDisplay(
+          containerBytes: 842_663_104_512,
+          partitionBytes: 994_662_584_320,
+          trappedBytes: 151_999_479_808,
+          canRecoverViaRemoval: true,
+          middlePartitionsPresent: false
+        )
+      )
+      let session = InstallerSession(environment: environment)
+      await session.inspect()
+
+      guard case .unsupported(let failure) = session.phase else {
+        return XCTFail("Expected .unsupported for trapped container, got \(session.phase)")
+      }
+      XCTAssertTrue(session.installationBlocked)
+      XCTAssertFalse(session.canStartInstallation)
+      XCTAssertTrue(session.canOpenRemoval)
+      XCTAssertFalse(failure.isBlockedModel)
+      XCTAssertTrue(failure.remedy?.contains("Remove Omarchy") == true)
+      XCTAssertTrue(failure.plainDetail.contains("No disk changes were made"))
+      XCTAssertFalse(failure.plainDetail.contains("Your macOS data is intact"))
+
+      // Middle partitions present must NOT promise non-destructive trapped-space removal.
+      environment.host = HostDisplay(
+        chipAndSpace: "Apple M1 Pro · 250 GB free",
+        supported: false,
+        trappedContainer: TrappedContainerDisplay(
+          containerBytes: 842_663_104_512,
+          partitionBytes: 994_662_584_320,
+          trappedBytes: 151_999_479_808,
+          canRecoverViaRemoval: false,
+          middlePartitionsPresent: true
+        )
+      )
+      await session.inspect()
+      guard case .unsupported(let occupiedFailure) = session.phase else {
+        return XCTFail("Expected .unsupported for occupied middle")
+      }
+      XCTAssertFalse(occupiedFailure.remedy?.contains("nothing in macOS will be deleted") == true)
+      XCTAssertTrue(occupiedFailure.plainDetail.contains("another partition"))
+
+      // Unexpected layout (for example extra partition after Recovery) MUST NOT
+      // falsely claim another partition sits between macOS and Apple Recovery.
+      environment.host = HostDisplay(
+        chipAndSpace: "Apple M1 Pro · 250 GB free",
+        supported: false,
+        trappedContainer: TrappedContainerDisplay(
+          containerBytes: 842_663_104_512,
+          partitionBytes: 994_662_584_320,
+          trappedBytes: 151_999_479_808,
+          physicalStoreIdentifier: "disk1s2",
+          canRecoverViaRemoval: false,
+          topology: .unexpectedLayout
+        )
+      )
+      await session.inspect()
+      guard case .unsupported(let unexpectedFailure) = session.phase else {
+        return XCTFail("Expected .unsupported for unexpected layout")
+      }
+      XCTAssertFalse(unexpectedFailure.plainDetail.contains("another partition"))
+      XCTAssertTrue(unexpectedFailure.plainDetail.contains("unexpected partition layout"))
+
+      // Unreadable partition map MUST NOT falsely claim another partition exists.
+      environment.host = HostDisplay(
+        chipAndSpace: "Apple M1 Pro · 250 GB free",
+        supported: false,
+        trappedContainer: TrappedContainerDisplay(
+          containerBytes: 842_663_104_512,
+          partitionBytes: 994_662_584_320,
+          trappedBytes: 151_999_479_808,
+          physicalStoreIdentifier: "disk1s2",
+          canRecoverViaRemoval: false,
+          topology: .unreadable
+        )
+      )
+      await session.inspect()
+      guard case .unsupported(let unreadableFailure) = session.phase else {
+        return XCTFail("Expected .unsupported for unreadable topology")
+      }
+      XCTAssertFalse(unreadableFailure.plainDetail.contains("another partition"))
+      XCTAssertTrue(unreadableFailure.plainDetail.contains("couldn’t read"))
+
+      // Support fallback names the actual physicalStoreIdentifier instead of hardcoding disk0s2.
+      environment.host = HostDisplay(
+        chipAndSpace: "Apple M1 Pro · 250 GB free",
+        supported: false,
+        trappedContainer: TrappedContainerDisplay(
+          containerBytes: 499_500_000_000,
+          partitionBytes: 500_000_000_000,
+          trappedBytes: 500_000_000,
+          physicalStoreIdentifier: "disk1s2",
+          canRecoverViaRemoval: false,
+          topology: .directToRecovery
+        )
+      )
+      await session.inspect()
+      guard case .unsupported(let smallGapFailure) = session.phase else {
+        return XCTFail("Expected .unsupported for small trapped gap")
+      }
+      XCTAssertTrue(
+        smallGapFailure.remedy?.contains("diskutil apfs resizeContainer disk1s2 limits") == true
+      )
+      XCTAssertFalse(smallGapFailure.remedy?.contains("disk0s2") == true)
+
+      // Ultra-low free space (including MiB-aligned 32.5 MiB trapped + 40 MiB free)
+      // tells user to free space rather than falsely claiming the gap is too small.
+      environment.host = HostDisplay(
+        chipAndSpace: "Apple M2 Max · 42 MB free",
+        supported: false,
+        trappedContainer: TrappedContainerDisplay(
+          containerBytes: 500 * (1 << 30) - (32 << 20) - (512 << 10),
+          partitionBytes: 500 * (1 << 30),
+          trappedBytes: (32 << 20) + (512 << 10),
+          containerFreeBytes: 40 << 20,
+          notchBlockedByLowFreeSpace: true,
+          physicalStoreIdentifier: "disk0s2",
+          canRecoverViaRemoval: false,
+          topology: .directToRecovery
+        )
+      )
+      await session.inspect()
+      guard case .unsupported(let lowFreeFailure) = session.phase else {
+        return XCTFail("Expected .unsupported for ultra-low free space trapped container")
+      }
+      XCTAssertTrue(lowFreeFailure.plainDetail.contains("currently free inside macOS"))
+      XCTAssertTrue(lowFreeFailure.remedy?.contains("Free at least 200 MB") == true)
+    }
+
+    func testActiveWorkAndUnknownWorkStatesSurfaceAccurateCopyAndAllowRetry() async {
+      let environment = MockInstallerEnvironment()
+      environment.host = HostDisplay(
+        chipAndSpace: "",
+        supported: false,
+        activeWork: ActiveWorkDisplay(helperWorking: true)
+      )
+      let session = InstallerSession(environment: environment)
+      await session.inspect()
+      guard case .unsupported(let busyFailure) = session.phase else {
+        return XCTFail("Expected .unsupported for active work")
+      }
+      XCTAssertTrue(busyFailure.plainDetail.contains("another copy"))
+      XCTAssertTrue(busyFailure.plainDetail.contains("background"))
+      XCTAssertTrue(session.canInspect)
+      XCTAssertFalse(session.canOpenRemoval)
+
+      environment.host = HostDisplay(
+        chipAndSpace: "",
+        supported: false,
+        workStateUnknown: true,
+        workStateUnknownReason: .helperUnverifiable
+      )
+      await session.inspect()
+      guard case .unsupported(let unknownFailure) = session.phase else {
+        return XCTFail("Expected .unsupported for unknown work state")
+      }
+      XCTAssertEqual(unknownFailure.headline, PlainLanguage.workStateUnknown.headline)
+      XCTAssertTrue(unknownFailure.remedy?.contains("restart your Mac") == true)
+      XCTAssertTrue(session.canInspect)
+      XCTAssertFalse(session.canOpenRemoval)
+
+      // Failed resize probe shows dedicated copy with ZERO post-update restart advice.
+      environment.host = HostDisplay(
+        chipAndSpace: "",
+        supported: false,
+        workStateUnknown: true,
+        workStateUnknownReason: .resizeProbeFailed
+      )
+      await session.inspect()
+      guard case .unsupported(let resizeUnknownFailure) = session.phase else {
+        return XCTFail("Expected .unsupported for unreadable resize status")
+      }
+      XCTAssertEqual(resizeUnknownFailure.headline, PlainLanguage.resizeStatusUnknown.headline)
+      XCTAssertFalse(resizeUnknownFailure.remedy?.lowercased().contains("restart") == true)
+      XCTAssertTrue(session.canInspect)
+      XCTAssertFalse(session.canOpenRemoval)
+
+      // Extended-wait guidance is direction-neutral and never recommends Force
+      // Quit or Restart during an active install or unverified relaunch resize.
+      XCTAssertFalse(PlainLanguage.resizeExtendedWaitGuidance.contains("Force Quit"))
+      let bootGuidance = PlainLanguage.bootContainerResizeExtendedWaitGuidance(
+        storeIdentifier: "disk0s2"
+      )
+      XCTAssertTrue(bootGuidance.contains("startup disk"))
+      XCTAssertFalse(bootGuidance.contains("restart macOS"))
+      XCTAssertFalse(bootGuidance.contains("expanding"))
+      XCTAssertFalse(bootGuidance.contains("shrink"))
+      XCTAssertTrue(
+        PlainLanguage.otherContainerResizeExtendedWaitGuidance(storeIdentifier: "disk0s5")
+          .contains("another storage container")
+      )
+      XCTAssertFalse(
+        PlainLanguage.otherContainerResizeExtendedWaitGuidance(storeIdentifier: "disk0s5")
+          .contains("non-boot disk")
+      )
+      XCTAssertTrue(
+        PlainLanguage.unknownTargetResizeExtendedWaitGuidance(storeIdentifier: "disk0s2")
+          .contains("couldn’t confirm which disk")
+      )
+      XCTAssertTrue(
+        PlainLanguage.relaunchResizeFinishedHeadline(storeIdentifier: "disk0s2")
+          .contains("disk0s2")
+      )
+      XCTAssertTrue(
+        PlainLanguage.relaunchResizeFinishedGuidance(storeIdentifier: "disk0s2")
+          .contains("disk0s2")
+      )
+      XCTAssertTrue(
+        PlainLanguage.relaunchResizeUnverifiableHeadline(storeIdentifier: "disk0s2")
+          .contains("disk0s2")
+      )
+      XCTAssertTrue(
+        PlainLanguage.relaunchResizeUnverifiableGuidance(storeIdentifier: "disk0s2")
+          .contains("disk0s2")
+      )
+
+      // Persistent on-disk removal service mismatch never suggests an ineffective
+      // restart; live in-memory service mismatch directs restart or package reinstall.
+      XCTAssertFalse(PlainLanguage.removalServiceMismatch.lowercased().contains("restart"))
+      XCTAssertTrue(PlainLanguage.removalServiceMismatch.contains("matching build"))
+      XCTAssertTrue(PlainLanguage.removalRunningServiceMismatch.contains("Restart your Mac"))
+      XCTAssertTrue(PlainLanguage.removalRunningServiceMismatch.contains("No disk changes"))
+
+      let metricsNotice = EngineFailureNotice(
+        reason: .inconsistentMacOSResizeMetrics,
+        exitStatus: 1,
+        diskUnchanged: true,
+        summary: "omarchy_planner.PlanningError: inconsistent macOS resize metrics"
+      )
+      let mapped = PlainLanguage.engineFailure(metricsNotice, technicalDetail: "detail")
+      XCTAssertTrue(mapped.remedy?.contains("Remove Omarchy") == true)
+      XCTAssertFalse(mapped.plainDetail.contains("Your macOS data is intact"))
+
+      let trappedPrep = PlainLanguage.failure(
+        for: InstallerPlanPreparationError.trappedMacOSContainer(
+          partitionSizeBytes: 994_662_584_320,
+          containerCeilingBytes: 842_663_104_512
+        )
+      )
+      XCTAssertTrue(trappedPrep.headline.contains("trapped space"))
+      XCTAssertTrue(trappedPrep.remedy?.contains("Remove Omarchy") == true)
+
+      let bootUnavailable = PlainLanguage.failure(
+        for: ClosedEngineHelperError.bootSessionUnavailable
+      )
+      XCTAssertTrue(bootUnavailable.plainDetail.contains("No disk changes"))
+    }
+
     func testAHandoffThatTurnsDeferredKeepsTheSetupStepsOnScreen() async throws {
       let environment = MockInstallerEnvironment()
       environment.host = HostDisplay(

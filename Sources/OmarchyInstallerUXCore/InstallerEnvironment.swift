@@ -28,6 +28,17 @@
     /// identifier (`apple,j504`), its model identifier (`Mac15,3`), and the
     /// device identifiers the signed catalog admits when it could be read.
     public let unsupportedModel: UnsupportedModelDisplay?
+    /// Set when another installer window, active helper job, or running
+    /// `diskutil apfs resizeContainer` prevented safe disk inspection.
+    public let activeWork: ActiveWorkDisplay?
+    /// True when the installer couldn't verify whether background work is active.
+    public let workStateUnknown: Bool
+    /// Distinguishes an unverifiable helper from a failed resize process probe
+    /// so post-update restart advice is never shown for an unreadable `(diskutil)`.
+    public let workStateUnknownReason: HostWorkUnknownReason?
+    /// Set when host inspection found `CapacityCeiling < PhysicalStore.Size`
+    /// (trapped APFS space after an interrupted shrink).
+    public let trappedContainer: TrappedContainerDisplay?
 
     public init(
       chipAndSpace: String,
@@ -37,6 +48,10 @@
       existingInstalls: [ExistingInstallDisplay] = [],
       spaceShortfall: InstallerAllocationRecommendationError? = nil,
       unsupportedModel: UnsupportedModelDisplay? = nil,
+      activeWork: ActiveWorkDisplay? = nil,
+      workStateUnknown: Bool = false,
+      workStateUnknownReason: HostWorkUnknownReason? = nil,
+      trappedContainer: TrappedContainerDisplay? = nil,
       powerButtonGuide: MacPowerButtonGuide = .generic
     ) {
       self.chipAndSpace = chipAndSpace
@@ -47,6 +62,11 @@
       self.existingInstalls = existingInstalls
       self.spaceShortfall = spaceShortfall
       self.unsupportedModel = unsupportedModel
+      self.activeWork = activeWork
+      self.workStateUnknown = workStateUnknown || workStateUnknownReason != nil
+      self.workStateUnknownReason =
+        workStateUnknownReason ?? (workStateUnknown ? .helperUnverifiable : nil)
+      self.trappedContainer = trappedContainer
     }
 
     /// The header line. Before the owner chooses a size it says the most
@@ -71,6 +91,111 @@
       self.deviceIdentifier = deviceIdentifier
       self.modelIdentifier = modelIdentifier
       self.supportedDeviceIdentifiers = supportedDeviceIdentifiers
+    }
+  }
+
+  /// Classification of a running `diskutil apfs resizeContainer` target store
+  /// using unprivileged IOKit matching (zero `diskutil` calls).
+  public enum ActiveResizeTargetKind: Equatable, Sendable {
+    /// Confirmed to resolve to the running boot macOS APFS container or its
+    /// physical store partition.
+    case bootContainer
+    /// Confirmed to resolve cleanly in IOKit to another container/partition
+    /// disjoint from the boot macOS container (for example a sibling container
+    /// on the internal SSD or an external disk).
+    case otherContainer
+    /// Could not verify whether the target belongs to the boot container.
+    case unknown
+  }
+
+  /// Active background work or another open installer detected before disk
+  /// inspection ran. Carries optional resize metadata so the relaunch screen
+  /// can show elapsed time and disk activity without calling `diskutil`.
+  public struct ActiveWorkDisplay: Equatable, Sendable {
+    public let helperWorking: Bool
+    public let activeResizePID: Int32?
+    public let activeResizeStartTime: Date?
+    public let activeResizeStoreIdentifier: String?
+    public let activeResizeTarget: ActiveResizeTargetKind
+
+    public init(
+      helperWorking: Bool,
+      activeResizePID: Int32? = nil,
+      activeResizeStartTime: Date? = nil,
+      activeResizeStoreIdentifier: String? = nil,
+      activeResizeTarget: ActiveResizeTargetKind = .unknown
+    ) {
+      self.helperWorking = helperWorking
+      self.activeResizePID = activeResizePID
+      self.activeResizeStartTime = activeResizeStartTime
+      self.activeResizeStoreIdentifier = activeResizeStoreIdentifier
+      self.activeResizeTarget = activeResizeTarget
+    }
+  }
+
+  /// Partition topology around a trapped macOS APFS container (`CapacityCeiling < Size`).
+  public enum TrappedContainerTopology: Equatable, Sendable {
+    case directToRecovery
+    case middlePartitionsPresent
+    case unexpectedLayout
+    case unreadable
+  }
+
+  /// Pre-engine trapped APFS space summary (`CapacityCeiling < PhysicalStore.Size`).
+  public struct TrappedContainerDisplay: Equatable, Sendable {
+    public let containerBytes: UInt64
+    public let partitionBytes: UInt64
+    public let trappedBytes: UInt64
+    public let containerFreeBytes: UInt64?
+    public let notchBlockedByLowFreeSpace: Bool
+    public let physicalStoreIdentifier: String
+    public let canRecoverViaRemoval: Bool
+    public let topology: TrappedContainerTopology
+
+    public var middlePartitionsPresent: Bool {
+      topology == .middlePartitionsPresent
+    }
+
+    public init(
+      containerBytes: UInt64,
+      partitionBytes: UInt64,
+      trappedBytes: UInt64,
+      containerFreeBytes: UInt64? = nil,
+      notchBlockedByLowFreeSpace: Bool = false,
+      physicalStoreIdentifier: String = "disk0s2",
+      canRecoverViaRemoval: Bool,
+      topology: TrappedContainerTopology
+    ) {
+      self.containerBytes = containerBytes
+      self.partitionBytes = partitionBytes
+      self.trappedBytes = trappedBytes
+      self.containerFreeBytes = containerFreeBytes
+      self.notchBlockedByLowFreeSpace = notchBlockedByLowFreeSpace
+      self.physicalStoreIdentifier = physicalStoreIdentifier
+      self.canRecoverViaRemoval = canRecoverViaRemoval
+      self.topology = topology
+    }
+
+    public init(
+      containerBytes: UInt64,
+      partitionBytes: UInt64,
+      trappedBytes: UInt64,
+      containerFreeBytes: UInt64? = nil,
+      notchBlockedByLowFreeSpace: Bool = false,
+      physicalStoreIdentifier: String = "disk0s2",
+      canRecoverViaRemoval: Bool,
+      middlePartitionsPresent: Bool
+    ) {
+      self.init(
+        containerBytes: containerBytes,
+        partitionBytes: partitionBytes,
+        trappedBytes: trappedBytes,
+        containerFreeBytes: containerFreeBytes,
+        notchBlockedByLowFreeSpace: notchBlockedByLowFreeSpace,
+        physicalStoreIdentifier: physicalStoreIdentifier,
+        canRecoverViaRemoval: canRecoverViaRemoval,
+        topology: middlePartitionsPresent ? .middlePartitionsPresent : .directToRecovery
+      )
     }
   }
 
@@ -321,19 +446,25 @@
     public let feed: [JournalFeedLine]
     public let degraded: Bool
     public let startedAt: Date
+    public let isShrinkingMacOS: Bool
+    public let shrinkStartedAt: Date?
 
     public init(
       phaseTitle: String,
       stageFractions: [Double],
       feed: [JournalFeedLine],
       degraded: Bool,
-      startedAt: Date
+      startedAt: Date,
+      isShrinkingMacOS: Bool = false,
+      shrinkStartedAt: Date? = nil
     ) {
       self.phaseTitle = phaseTitle
       self.stageFractions = stageFractions
       self.feed = feed
       self.degraded = degraded
       self.startedAt = startedAt
+      self.isShrinkingMacOS = isShrinkingMacOS
+      self.shrinkStartedAt = shrinkStartedAt
     }
   }
 

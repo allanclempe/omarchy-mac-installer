@@ -131,7 +131,7 @@
       let fake = FakeDiskutil(model)
       fake.espFiles = F.files(for: F.alarmInstall, in: model)
       let disk = fake.makeOperator()
-      guard case .installation(let found, _, _) = try RemovalLayout.recognize(model) else {
+      guard case .installation(let found, _, _, _) = try RemovalLayout.recognize(model) else {
         return XCTFail("installation expected")
       }
       let esp = found.esp
@@ -284,6 +284,7 @@
       ]
       let changes = [
         ["apfs", "deleteContainer", "disk0s3"], ["eraseVolume", "free", "none", "disk0s4"],
+        ["apfs", "resizeContainer", "disk0s2", "992514932736"],
         ["apfs", "resizeContainer", "disk0s2", "0"],
       ]
       for argv in queries { XCTAssertTrue(MacRemovalDiskOperator.isQuery(argv), "\(argv)") }
@@ -319,9 +320,14 @@
       let disk = fake.makeOperator()
       try disk.deleteContainer(model.partitions[2], disk: "disk0")
       try disk.erasePartition(model.partitions[3], disk: "disk0")
-      try disk.growContainer(model.partitions[1], disk: "disk0")
+      try disk.growContainer(
+        model.partitions[1],
+        expectedContainerUUID: model.macOSContainerUUID,
+        expectedCeiling: model.partitions[1].size,
+        disk: "disk0"
+      )
       XCTAssertEqual(
-        fake.log.filter { $0.first != "info" },
+        fake.log.filter { $0.first != "info" && $0 != ["apfs", "list", "-plist"] },
         [
           ["apfs", "deleteContainer", "disk0s3"], ["eraseVolume", "free", "none", "disk0s4"],
           ["apfs", "resizeContainer", "disk0s2", "0"],
@@ -330,7 +336,8 @@
       fake.override["info -plist disk0s4"] = ["DiskUUID": F.id(98)]
       XCTAssertThrowsError(try disk.erasePartition(model.partitions[3], disk: "disk0"))
       XCTAssertThrowsError(try disk.deleteContainer(model.partitions[2], disk: "disk9"))
-      XCTAssertEqual(fake.log.filter { $0.first != "info" }, [])
+      XCTAssertEqual(
+        fake.log.filter { $0.first != "info" && $0 != ["apfs", "list", "-plist"] }, [])
     }
 
     func testGrowLimitReadsResizeLimits() throws {
@@ -339,6 +346,330 @@
       XCTAssertEqual(
         try fake.makeOperator().growLimit(model.partitions[1], disk: "disk0"), 494_384_793_600)
       XCTAssertEqual(fake.log.last, ["apfs", "resizeContainer", "disk0s2", "limits", "-plist"])
+    }
+
+    func testSnapshotParsesCapacityCeilingAndResizeContainerPassesExactDecimalBytes() throws {
+      let model = F.trappedSpace()
+      let fake = FakeDiskutil(model)
+      let disk = fake.makeOperator()
+      let snapshot = try disk.snapshot()
+      XCTAssertEqual(snapshot.macOSContainerCeiling, 842_663_104_512)
+      XCTAssertEqual(snapshot.macOSContainerFree, 842_663_104_512)
+
+      let notch: UInt64 = 992_514_932_736
+      let reviewedCeiling: UInt64 = 842_663_104_512
+      try disk.resizeContainer(
+        model.partitions[1],
+        expectedContainerUUID: model.macOSContainerUUID,
+        expectedCeiling: reviewedCeiling,
+        to: notch,
+        disk: "disk0"
+      )
+      try disk.growContainer(
+        model.partitions[1],
+        expectedContainerUUID: model.macOSContainerUUID,
+        expectedCeiling: reviewedCeiling,
+        disk: "disk0"
+      )
+      XCTAssertEqual(
+        fake.log.filter { $0.first == "apfs" && $0[1] == "resizeContainer" },
+        [
+          ["apfs", "resizeContainer", "disk0s2", "992514932736"],
+          ["apfs", "resizeContainer", "disk0s2", "0"],
+        ]
+      )
+
+      // Pre-dispatch live CapacityFree drop below safety margin refuses BEFORE
+      // spawning diskutil (avoiding -69605): 512 MiB notch reviewed at 672 MB
+      // free, then live free drops to 424,943,616 B before dispatch.
+      let tightP: UInt64 = 10_790_264_832
+      let tightC: UInt64 = 8_000_000_000
+      let notch512 = try XCTUnwrap(
+        RemovalLayout.trappedSpaceNotchBytes(
+          partitionSize: tightP, containerCeiling: tightC, containerFreeBytes: 672_407_552
+        )
+      )
+      let droppedModel = F.trappedSpace(
+        partitionSize: tightP,
+        containerCeiling: tightC,
+        containerFree: 424_943_616
+      )
+      let droppedFake = FakeDiskutil(droppedModel)
+      let droppedDisk = droppedFake.makeOperator()
+      XCTAssertThrowsError(
+        try droppedDisk.resizeContainer(
+          droppedModel.partitions[1],
+          expectedContainerUUID: droppedModel.macOSContainerUUID,
+          expectedCeiling: tightC,
+          to: notch512,
+          disk: "disk0"
+        )
+      ) { error in
+        let failure = error as? RemovalFailure
+        XCTAssertEqual(failure?.refusedBeforeCommand, true)
+      }
+      XCTAssertTrue(
+        droppedFake.log.filter { $0.first == "apfs" && $0[1] == "resizeContainer" }.isEmpty,
+        "Pre-dispatch free-space drop must emit zero resizeContainer commands"
+      )
+
+      // Rechecks EXACT approved container UUID and ceiling right before
+      // resizeContainer AND growContainer: even a shifted ceiling STILL below
+      // notch (e.g. 850 GB instead of reviewed 842 GB) or a mismatched container
+      // UUID MUST refuse with zero resizeContainer mutations.
+      for shiftedCeiling in [UInt64(850_000_000_000), notch] {
+        var driftedModel = model
+        driftedModel.macOSContainerCeiling = shiftedCeiling
+        let driftedFake = FakeDiskutil(driftedModel)
+        let driftedDisk = driftedFake.makeOperator()
+        XCTAssertThrowsError(
+          try driftedDisk.resizeContainer(
+            model.partitions[1],
+            expectedContainerUUID: model.macOSContainerUUID,
+            expectedCeiling: reviewedCeiling,
+            to: notch,
+            disk: "disk0"
+          )
+        )
+        XCTAssertThrowsError(
+          try driftedDisk.growContainer(
+            model.partitions[1],
+            expectedContainerUUID: model.macOSContainerUUID,
+            expectedCeiling: reviewedCeiling,
+            disk: "disk0"
+          )
+        )
+        XCTAssertEqual(
+          driftedFake.log.filter { $0.first == "apfs" && $0[1] == "resizeContainer" },
+          []
+        )
+      }
+
+      let wrongUUIDFake = FakeDiskutil(model)
+      let wrongUUIDDisk = wrongUUIDFake.makeOperator()
+      XCTAssertThrowsError(
+        try wrongUUIDDisk.resizeContainer(
+          model.partitions[1],
+          expectedContainerUUID: F.id(999),
+          expectedCeiling: reviewedCeiling,
+          to: notch,
+          disk: "disk0"
+        )
+      )
+      XCTAssertThrowsError(
+        try wrongUUIDDisk.growContainer(
+          model.partitions[1],
+          expectedContainerUUID: F.id(999),
+          expectedCeiling: reviewedCeiling,
+          disk: "disk0"
+        )
+      )
+      XCTAssertEqual(
+        wrongUUIDFake.log.filter { $0.first == "apfs" && $0[1] == "resizeContainer" },
+        []
+      )
+
+      // Active resize detected at the mutation boundary blocks deleteContainer,
+      // erasePartition, resizeContainer, and growContainer with refusedBeforeCommand
+      // and zero diskutil mutations.
+      let busyFake = FakeDiskutil(model)
+      var busyDisk = busyFake.makeOperator()
+      busyDisk.safetyProbe = StubRemovalHostSafetyProbe(activeResize: true)
+      XCTAssertThrowsError(try busyDisk.deleteContainer(model.partitions[1], disk: "disk0")) {
+        error in
+        let failure = error as? RemovalFailure
+        XCTAssertEqual(failure?.message, RemovalText.activeResizeRunning)
+        XCTAssertEqual(failure?.refusedBeforeCommand, true)
+      }
+      XCTAssertThrowsError(try busyDisk.erasePartition(model.partitions[1], disk: "disk0")) {
+        error in
+        let failure = error as? RemovalFailure
+        XCTAssertEqual(failure?.message, RemovalText.activeResizeRunning)
+        XCTAssertEqual(failure?.refusedBeforeCommand, true)
+      }
+      XCTAssertThrowsError(
+        try busyDisk.resizeContainer(
+          model.partitions[1],
+          expectedContainerUUID: model.macOSContainerUUID,
+          expectedCeiling: reviewedCeiling,
+          to: notch,
+          disk: "disk0"
+        )
+      ) { error in
+        let failure = error as? RemovalFailure
+        XCTAssertEqual(failure?.message, RemovalText.activeResizeRunning)
+        XCTAssertEqual(failure?.refusedBeforeCommand, true)
+      }
+      XCTAssertThrowsError(
+        try busyDisk.growContainer(
+          model.partitions[1],
+          expectedContainerUUID: model.macOSContainerUUID,
+          expectedCeiling: reviewedCeiling,
+          disk: "disk0"
+        )
+      ) { error in
+        let failure = error as? RemovalFailure
+        XCTAssertEqual(failure?.message, RemovalText.activeResizeRunning)
+        XCTAssertEqual(failure?.refusedBeforeCommand, true)
+      }
+      XCTAssertEqual(
+        busyFake.log.filter {
+          ($0.first == "apfs" && ($0[1] == "resizeContainer" || $0[1] == "deleteContainer"))
+            || $0.first == "eraseVolume"
+        },
+        []
+      )
+
+      // Active resize flipping true AS THE FINAL VALIDATION QUERY RETURNS
+      // (`info -plist` for delete/erase/growLimit/setMacOSStartup, `apfs list -plist`
+      // for resizeContainer/growContainer) MUST refuse with `refusedBeforeCommand == true`
+      // and dispatch ZERO mutating `diskutil` or `bless` commands.
+      do {
+        func assertZeroMutations(_ fake: FakeDiskutil) {
+          XCTAssertEqual(
+            fake.log.filter {
+              ($0.first == "apfs"
+                && ($0[1] == "deleteContainer"
+                  || ($0[1] == "resizeContainer" && $0.count == 4)))
+                || $0.first == "eraseVolume"
+            },
+            []
+          )
+          XCTAssertTrue(fake.blessed.isEmpty)
+        }
+
+        // deleteContainer: flips during `info -plist disk0s2` identity read.
+        let deleteFake = FakeDiskutil(model)
+        let deleteProbe = MutableRemovalHostSafetyProbe()
+        deleteFake.afterCommand = { args in
+          if args == ["info", "-plist", "disk0s2"] { deleteProbe.activeResize = true }
+        }
+        var deleteDisk = deleteFake.makeOperator()
+        deleteDisk.safetyProbe = deleteProbe
+        XCTAssertThrowsError(try deleteDisk.deleteContainer(model.partitions[1], disk: "disk0")) {
+          error in
+          let failure = error as? RemovalFailure
+          XCTAssertEqual(failure?.message, RemovalText.activeResizeRunning)
+          XCTAssertEqual(failure?.refusedBeforeCommand, true)
+        }
+        assertZeroMutations(deleteFake)
+
+        // erasePartition: flips during `info -plist disk0s2` identity read.
+        let eraseFake = FakeDiskutil(model)
+        let eraseProbe = MutableRemovalHostSafetyProbe()
+        eraseFake.afterCommand = { args in
+          if args == ["info", "-plist", "disk0s2"] { eraseProbe.activeResize = true }
+        }
+        var eraseDisk = eraseFake.makeOperator()
+        eraseDisk.safetyProbe = eraseProbe
+        XCTAssertThrowsError(try eraseDisk.erasePartition(model.partitions[1], disk: "disk0")) {
+          error in
+          let failure = error as? RemovalFailure
+          XCTAssertEqual(failure?.message, RemovalText.activeResizeRunning)
+          XCTAssertEqual(failure?.refusedBeforeCommand, true)
+        }
+        assertZeroMutations(eraseFake)
+
+        // resizeContainer: flips during final `apfs list -plist` validation read.
+        let resizeFake = FakeDiskutil(model)
+        let resizeProbe = MutableRemovalHostSafetyProbe()
+        resizeFake.afterCommand = { args in
+          if args == ["apfs", "list", "-plist"] { resizeProbe.activeResize = true }
+        }
+        var resizeDisk = resizeFake.makeOperator()
+        resizeDisk.safetyProbe = resizeProbe
+        XCTAssertThrowsError(
+          try resizeDisk.resizeContainer(
+            model.partitions[1],
+            expectedContainerUUID: model.macOSContainerUUID,
+            expectedCeiling: reviewedCeiling,
+            to: notch,
+            disk: "disk0"
+          )
+        ) { error in
+          let failure = error as? RemovalFailure
+          XCTAssertEqual(failure?.message, RemovalText.activeResizeRunning)
+          XCTAssertEqual(failure?.refusedBeforeCommand, true)
+        }
+        assertZeroMutations(resizeFake)
+
+        // growContainer: flips during final `apfs list -plist` validation read.
+        let growFake = FakeDiskutil(model)
+        let growProbe = MutableRemovalHostSafetyProbe()
+        growFake.afterCommand = { args in
+          if args == ["apfs", "list", "-plist"] { growProbe.activeResize = true }
+        }
+        var growDisk = growFake.makeOperator()
+        growDisk.safetyProbe = growProbe
+        XCTAssertThrowsError(
+          try growDisk.growContainer(
+            model.partitions[1],
+            expectedContainerUUID: model.macOSContainerUUID,
+            expectedCeiling: reviewedCeiling,
+            disk: "disk0"
+          )
+        ) { error in
+          let failure = error as? RemovalFailure
+          XCTAssertEqual(failure?.message, RemovalText.activeResizeRunning)
+          XCTAssertEqual(failure?.refusedBeforeCommand, true)
+        }
+        assertZeroMutations(growFake)
+
+        // growLimit: flips during `info -plist disk0s2` identity read -> zero `limits` query.
+        let limitFake = FakeDiskutil(model)
+        let limitProbe = MutableRemovalHostSafetyProbe()
+        limitFake.afterCommand = { args in
+          if args == ["info", "-plist", "disk0s2"] { limitProbe.activeResize = true }
+        }
+        var limitDisk = limitFake.makeOperator()
+        limitDisk.safetyProbe = limitProbe
+        XCTAssertThrowsError(try limitDisk.growLimit(model.partitions[1], disk: "disk0")) { error in
+          let failure = error as? RemovalFailure
+          XCTAssertEqual(failure?.message, RemovalText.activeResizeRunning)
+        }
+        XCTAssertEqual(
+          limitFake.log.filter { $0.contains("limits") },
+          []
+        )
+
+        // setMacOSStartup (both persistent and `--nextonly`): flips during
+        // `bootedGroup`'s final validation read (`info -plist disk0s2`, after
+        // `info -plist /`) -> zero `bless` dispatch.
+        let auth = try MachineOwnerAuthorization(username: "owner", password: Data("pw".utf8))
+        for nextOnly in [false, true] {
+          let blessFake = FakeDiskutil(model)
+          let blessProbe = MutableRemovalHostSafetyProbe()
+          blessFake.afterCommand = { args in
+            if args == ["info", "-plist", "disk0s2"] { blessProbe.activeResize = true }
+          }
+          var blessDisk = blessFake.makeOperator()
+          blessDisk.safetyProbe = blessProbe
+          XCTAssertThrowsError(
+            try blessDisk.setMacOSStartup(model, nextOnly: nextOnly, authorization: auth)
+          ) { error in
+            let failure = error as? RemovalFailure
+            XCTAssertEqual(failure?.message, RemovalText.activeResizeRunning)
+            XCTAssertEqual(failure?.refusedBeforeCommand, true)
+          }
+          XCTAssertTrue(blessFake.log.contains(["info", "-plist", "/"]))
+          XCTAssertTrue(blessFake.log.contains(["info", "-plist", "disk0s2"]))
+          assertZeroMutations(blessFake)
+        }
+      }
+
+      // Actual diskutil command failure keeps refusedBeforeCommand == false.
+      let failingFake = FakeDiskutil(model)
+      failingFake.failCommand = "apfs resizeContainer disk0s2 0"
+      XCTAssertThrowsError(
+        try failingFake.makeOperator().growContainer(
+          model.partitions[1],
+          expectedContainerUUID: model.macOSContainerUUID,
+          expectedCeiling: reviewedCeiling,
+          disk: "disk0"
+        )
+      ) { error in
+        XCTAssertEqual((error as? RemovalFailure)?.refusedBeforeCommand, false)
+      }
     }
 
     func testNativeParserAcceptsAppleSSDReportedAsUnknownWhenListedPhysical() throws {
@@ -450,6 +781,21 @@
     }
   }
 
+  private final class MutableRemovalHostSafetyProbe: RemovalHostSafetyProbing, @unchecked Sendable {
+    private let lock = NSLock()
+    private var _activeResize = false
+    var activeResize: Bool {
+      get { lock.withLock { _activeResize } }
+      set { lock.withLock { _activeResize = newValue } }
+    }
+    func hasActiveResizeProcess() -> Bool { activeResize }
+    func requireRebootBeforeTrappedSpaceRecovery(
+      for geometry: TrappedSpaceGeometry,
+      allowRecordingObservation: Bool
+    ) throws {}
+    func clearTrappedObservation() throws {}
+  }
+
   /// Answers diskutil, bless and nvram from a model snapshot, in the key shapes
   /// those tools print on Apple silicon (`info -plist`, `list -plist`,
   /// `apfs list -plist`, `apfs listVolumeGroups -plist`).
@@ -475,6 +821,8 @@
     var blessed = [(arguments: [String], input: Data)]()
     var blessRefusal: String?
     var log = [[String]]()
+    var failCommand: String?
+    var afterCommand: (([String]) -> Void)?
     var createdMountPoints = [String]()
     private let lock = NSLock()
 
@@ -523,7 +871,8 @@
             image.setFAT(first, first)
           }
           return try OmarchyRemovalFATVolumeTests.volume(image.data)
-        })
+        },
+        safetyProbe: StubRemovalHostSafetyProbe())
     }
 
     func run(_ arguments: [String]) throws -> Data {
@@ -531,6 +880,9 @@
       defer { lock.unlock() }
       log.append(arguments)
       let key = arguments.joined(separator: " ")
+      if failCommand == key {
+        throw RemovalFailure(message: "injected command failure")
+      }
       if arguments.first == "mount" {
         let identifier = arguments.last!
         let path = arguments[arguments.count - 2]
@@ -560,7 +912,11 @@
         throw RemovalFailure(message: "unexpected command \(key)")
       }
       for (name, value) in override[key] ?? [:] { object[name] = value }
-      return try PropertyListSerialization.data(fromPropertyList: object, format: .xml, options: 0)
+      let encoded = try PropertyListSerialization.data(
+        fromPropertyList: object, format: .xml, options: 0
+      )
+      afterCommand?(arguments)
+      return encoded
     }
 
     private func response(_ arguments: [String]) -> [String: Any]? {
@@ -593,9 +949,17 @@
         return [
           "Containers": model.containers.map { container -> [String: Any] in
             let store = model.partitions.first { $0.uuid == container.storeUUID }!
+            let ceiling =
+              container.uuid == model.macOSContainerUUID
+              ? (model.macOSContainerCeiling ?? store.size) : store.size
+            let free =
+              container.uuid == model.macOSContainerUUID
+              ? (model.macOSContainerFree ?? ceiling) : store.size
             return [
               "ContainerReference": reference(container), "APFSContainerUUID": container.uuid,
-              "PhysicalStores": [["DeviceIdentifier": store.identifier]],
+              "CapacityCeiling": ceiling,
+              "CapacityFree": free,
+              "PhysicalStores": [["DeviceIdentifier": store.identifier, "DiskUUID": store.uuid]],
               "Volumes": container.volumes.map {
                 [
                   "APFSVolumeUUID": $0.uuid, "Name": $0.name, "Roles": $0.roles,
