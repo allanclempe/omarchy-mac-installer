@@ -113,20 +113,29 @@
 
       // Before any event arrives (inspection + inventory + plan), title reflects
       // disk preflight rather than account verification.
+      let t0 = Date(timeIntervalSince1970: 1_800_000_000)
       for line in lines.prefix(3) {
-        model.consume(line)
+        model.consume(line, at: t0)
       }
       XCTAssertEqual(model.phaseTitle, "Checking the disk…")
       XCTAssertFalse(model.isShrinkingMacOS)
+      XCTAssertNil(model.shrinkStartedAt)
 
-      // Once apfs_preparation_started arrives on a resize plan, isShrinkingMacOS becomes true.
-      model.consume(lines[3])
+      // Once apfs_preparation_started arrives on a resize plan, isShrinkingMacOS becomes true
+      // and shrinkStartedAt records the exact shrink onset (separate from install start).
+      let shrinkStart = t0.addingTimeInterval(120)
+      model.consume(lines[3], at: shrinkStart)
       XCTAssertTrue(model.isShrinkingMacOS)
-      XCTAssertEqual(model.display(startedAt: Date()).isShrinkingMacOS, true)
+      XCTAssertEqual(model.shrinkStartedAt, shrinkStart)
+      let display = model.display(startedAt: t0)
+      XCTAssertTrue(display.isShrinkingMacOS)
+      XCTAssertEqual(display.shrinkStartedAt, shrinkStart)
 
-      // Once apfs-target-prepared checkpoint arrives, isShrinkingMacOS turns false.
-      model.consume(lines[4])
+      // Once apfs-target-prepared checkpoint arrives, isShrinkingMacOS turns false
+      // and shrinkStartedAt clears.
+      model.consume(lines[4], at: shrinkStart.addingTimeInterval(600))
       XCTAssertFalse(model.isShrinkingMacOS)
+      XCTAssertNil(model.shrinkStartedAt)
     }
 
     func testResizeEscalationThresholdAndDiskActivitySummaries() {

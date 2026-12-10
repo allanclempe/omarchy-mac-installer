@@ -359,6 +359,42 @@
           ["apfs", "resizeContainer", "disk0s2", "0"],
         ]
       )
+
+      // Rechecks live APFS CapacityCeiling right before resizeContainer: if an
+      // external operation raised the ceiling >= notch while GPT stayed identical,
+      // resizeContainer MUST refuse rather than shrinking the container.
+      fake.log = []
+      var raisedModel = model
+      raisedModel.macOSContainerCeiling = notch
+      let raisedFake = FakeDiskutil(raisedModel)
+      let raisedDisk = raisedFake.makeOperator()
+      XCTAssertThrowsError(
+        try raisedDisk.resizeContainer(model.partitions[1], to: notch, disk: "disk0")
+      )
+      XCTAssertEqual(
+        raisedFake.log.filter { $0.first == "apfs" && $0[1] == "resizeContainer" },
+        []
+      )
+
+      // Active resize detected at the mutation boundary blocks both resizeContainer
+      // and growContainer with zero diskutil resize mutations.
+      let busyFake = FakeDiskutil(model)
+      var busyDisk = busyFake.makeOperator()
+      busyDisk.safetyProbe = StubRemovalHostSafetyProbe(activeResize: true)
+      XCTAssertThrowsError(
+        try busyDisk.resizeContainer(model.partitions[1], to: notch, disk: "disk0")
+      ) { error in
+        XCTAssertEqual((error as? RemovalFailure)?.message, RemovalText.activeResizeRunning)
+      }
+      XCTAssertThrowsError(
+        try busyDisk.growContainer(model.partitions[1], disk: "disk0")
+      ) { error in
+        XCTAssertEqual((error as? RemovalFailure)?.message, RemovalText.activeResizeRunning)
+      }
+      XCTAssertEqual(
+        busyFake.log.filter { $0.first == "apfs" && $0[1] == "resizeContainer" },
+        []
+      )
     }
 
     func testNativeParserAcceptsAppleSSDReportedAsUnknownWhenListedPhysical() throws {
@@ -620,7 +656,7 @@
             return [
               "ContainerReference": reference(container), "APFSContainerUUID": container.uuid,
               "CapacityCeiling": ceiling,
-              "PhysicalStores": [["DeviceIdentifier": store.identifier]],
+              "PhysicalStores": [["DeviceIdentifier": store.identifier, "DiskUUID": store.uuid]],
               "Volumes": container.volumes.map {
                 [
                   "APFSVolumeUUID": $0.uuid, "Name": $0.name, "Roles": $0.roles,

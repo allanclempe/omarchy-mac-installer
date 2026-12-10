@@ -93,18 +93,31 @@
   /// can show elapsed time and disk activity without calling `diskutil`.
   public struct ActiveWorkDisplay: Equatable, Sendable {
     public let helperWorking: Bool
+    public let activeResizePID: Int32?
     public let activeResizeStartTime: Date?
     public let activeResizeStoreIdentifier: String?
+    public let activeResizeTargetsBootContainer: Bool
 
     public init(
       helperWorking: Bool,
+      activeResizePID: Int32? = nil,
       activeResizeStartTime: Date? = nil,
-      activeResizeStoreIdentifier: String? = nil
+      activeResizeStoreIdentifier: String? = nil,
+      activeResizeTargetsBootContainer: Bool = false
     ) {
       self.helperWorking = helperWorking
+      self.activeResizePID = activeResizePID
       self.activeResizeStartTime = activeResizeStartTime
       self.activeResizeStoreIdentifier = activeResizeStoreIdentifier
+      self.activeResizeTargetsBootContainer = activeResizeTargetsBootContainer
     }
+  }
+
+  /// Partition topology around a trapped macOS APFS container (`CapacityCeiling < Size`).
+  public enum TrappedContainerTopology: Equatable, Sendable {
+    case directToRecovery
+    case middlePartitionsPresent
+    case unreadable
   }
 
   /// Pre-engine trapped APFS space summary (`CapacityCeiling < PhysicalStore.Size`).
@@ -112,21 +125,46 @@
     public let containerBytes: UInt64
     public let partitionBytes: UInt64
     public let trappedBytes: UInt64
+    public let physicalStoreIdentifier: String
     public let canRecoverViaRemoval: Bool
-    public let middlePartitionsPresent: Bool
+    public let topology: TrappedContainerTopology
+
+    public var middlePartitionsPresent: Bool {
+      topology == .middlePartitionsPresent
+    }
 
     public init(
       containerBytes: UInt64,
       partitionBytes: UInt64,
       trappedBytes: UInt64,
+      physicalStoreIdentifier: String = "disk0s2",
       canRecoverViaRemoval: Bool,
-      middlePartitionsPresent: Bool
+      topology: TrappedContainerTopology
     ) {
       self.containerBytes = containerBytes
       self.partitionBytes = partitionBytes
       self.trappedBytes = trappedBytes
+      self.physicalStoreIdentifier = physicalStoreIdentifier
       self.canRecoverViaRemoval = canRecoverViaRemoval
-      self.middlePartitionsPresent = middlePartitionsPresent
+      self.topology = topology
+    }
+
+    public init(
+      containerBytes: UInt64,
+      partitionBytes: UInt64,
+      trappedBytes: UInt64,
+      physicalStoreIdentifier: String = "disk0s2",
+      canRecoverViaRemoval: Bool,
+      middlePartitionsPresent: Bool
+    ) {
+      self.init(
+        containerBytes: containerBytes,
+        partitionBytes: partitionBytes,
+        trappedBytes: trappedBytes,
+        physicalStoreIdentifier: physicalStoreIdentifier,
+        canRecoverViaRemoval: canRecoverViaRemoval,
+        topology: middlePartitionsPresent ? .middlePartitionsPresent : .directToRecovery
+      )
     }
   }
 
@@ -378,6 +416,7 @@
     public let degraded: Bool
     public let startedAt: Date
     public let isShrinkingMacOS: Bool
+    public let shrinkStartedAt: Date?
 
     public init(
       phaseTitle: String,
@@ -385,7 +424,8 @@
       feed: [JournalFeedLine],
       degraded: Bool,
       startedAt: Date,
-      isShrinkingMacOS: Bool = false
+      isShrinkingMacOS: Bool = false,
+      shrinkStartedAt: Date? = nil
     ) {
       self.phaseTitle = phaseTitle
       self.stageFractions = stageFractions
@@ -393,6 +433,7 @@
       self.degraded = degraded
       self.startedAt = startedAt
       self.isShrinkingMacOS = isShrinkingMacOS
+      self.shrinkStartedAt = shrinkStartedAt
     }
   }
 

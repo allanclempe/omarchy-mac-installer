@@ -53,12 +53,18 @@ PY
 }
 
 cleanup() {
+  local detach_ok=1
   if [[ -n "$verified_attached_disk" ]]; then
     if disk_matches_image "$verified_attached_disk" >/dev/null 2>&1; then
-      hdiutil detach -force "$verified_attached_disk" >/dev/null 2>&1 || true
+      if ! hdiutil detach -force "$verified_attached_disk" >/dev/null 2>&1; then
+        detach_ok=0
+        echo "Warning: failed to detach $verified_attached_disk; preserving $work_dir" >&2
+      fi
     fi
   fi
-  rm -rf -- "$work_dir"
+  if (( detach_ok == 1 )); then
+    rm -rf -- "$work_dir"
+  fi
 }
 trap cleanup EXIT
 
@@ -265,7 +271,9 @@ python3 - "$mount_point/fill.bin" <<'PY'
 import os, sys
 path = sys.argv[1]
 chunk = os.urandom(1024 * 1024)
-with open(path, "wb") as f:
+flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+fd = os.open(path, flags, 0o600)
+with os.fdopen(fd, "wb") as f:
     for _ in range(2200):
         f.write(chunk)
     f.flush()
@@ -312,6 +320,9 @@ if (( tight_rc == 0 )); then
   require_verified_image_disk
   diskutil apfs resizeContainer "$store_id" 0 >/dev/null
   measure_state "tight-restored" "$initial_size"
+elif ! grep -Eqi -- '-69605|-69519|not enough free space' <<<"$tight_out"; then
+  echo "Tight notch_1g failed for an unexpected reason (not APFS space refusal): $tight_out" >&2
+  exit 1
 fi
 
 require_verified_mount_point

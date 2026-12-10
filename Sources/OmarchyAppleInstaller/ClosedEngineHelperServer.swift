@@ -366,6 +366,9 @@
             message =
               (error as? RemovalFailure)?.complete == true
               ? detail : "\(detail) No disk changes were made."
+          } else if approved.plan.isTrappedSpaceRecovery {
+            message =
+              "Trapped-space recovery stopped partway. \(detail) Don’t start again; the removal record was kept for recovery."
           } else if approved.plan.kind == .freeSpace {
             message =
               "macOS couldn’t confirm it took the free space. The space may still be unallocated. \(detail) Don’t start again; the removal record was kept for recovery."
@@ -455,6 +458,7 @@
         throw ClosedEngineHelperError.bootSessionUnavailable
       }
       do {
+        try InstallBootSessionMarker.clearTrappedObservation(in: workingDirectory)
         try InstallBootSessionMarker.write(uuid: bootSessionUUID, in: workingDirectory)
       } catch {
         throw ClosedEngineHelperError.bootSessionUnavailable

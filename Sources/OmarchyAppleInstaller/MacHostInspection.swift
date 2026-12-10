@@ -68,6 +68,18 @@
     }
   }
 
+  /// Partition topology between the macOS APFS physical store and Apple Recovery.
+  public enum MacOSTrappedTopology: Equatable, Sendable {
+    /// Standard `[Apple_APFS_ISC, macOS, Apple_APFS_Recovery]` frame with
+    /// `trailingFreeBytes` unallocated directly after macOS before Apple Recovery.
+    case directToRecovery(trailingFreeBytes: UInt64)
+    /// Another partition sits between macOS and Apple Recovery (or the frame
+    /// does not match `[Apple_APFS_ISC, macOS, Apple_APFS_Recovery]`).
+    case middlePartitionsPresent
+    /// The partition list or partition offsets could not be read.
+    case unreadable
+  }
+
   public enum AppleSiliconHostInspectionError: Error, Equatable, Sendable {
     case hardwarePropertyUnavailable(String)
     case invalidHardwareProperty(String)
@@ -125,18 +137,18 @@
       )
     }
 
-    /// Checks whether any partitions exist between the macOS physical store
-    /// and Apple Recovery on the internal physical disk. Fails closed (`true`)
-    /// if the partition map cannot be read or does not match the expected
-    /// three-partition `[Apple_APFS_ISC, macOS, Apple_APFS_Recovery]` frame.
-    public func hasPartitionsBetweenMacOSAndRecovery(physicalStoreIdentifier: String) -> Bool {
+    /// Inspects the partition topology between the macOS physical store and
+    /// Apple Recovery on the internal physical disk, including any unallocated
+    /// trailing gap directly after macOS when the three-partition
+    /// `[Apple_APFS_ISC, macOS, Apple_APFS_Recovery]` frame holds.
+    public func trappedTopology(physicalStoreIdentifier: String) -> MacOSTrappedTopology {
       guard let data = try? commands.run(.internalPhysicalDisks),
         let list = try? PropertyListSerialization.propertyList(
           from: data, options: [], format: nil
         ) as? [String: Any],
         let disks = list["AllDisksAndPartitions"] as? [[String: Any]]
       else {
-        return true
+        return .unreadable
       }
       let matchingDisks = disks.filter { disk in
         guard let partitions = disk["Partitions"] as? [[String: Any]] else { return false }
@@ -145,16 +157,49 @@
         }
       }
       guard matchingDisks.count == 1,
-        let partitions = matchingDisks[0]["Partitions"] as? [[String: Any]],
-        partitions.count == 3,
+        let partitions = matchingDisks[0]["Partitions"] as? [[String: Any]]
+      else {
+        return .unreadable
+      }
+      guard partitions.count == 3,
         (partitions[0]["Content"] as? String) == "Apple_APFS_ISC",
         (partitions[1]["DeviceIdentifier"] as? String) == physicalStoreIdentifier,
         (partitions[1]["Content"] as? String) == "Apple_APFS",
-        (partitions[2]["Content"] as? String) == "Apple_APFS_Recovery"
+        (partitions[2]["Content"] as? String) == "Apple_APFS_Recovery",
+        let recoveryIdentifier = partitions[2]["DeviceIdentifier"] as? String
       else {
-        return true
+        return .middlePartitionsPresent
       }
-      return false
+      guard let macOSID = APFSVolumeIdentifier(physicalStoreIdentifier),
+        let recoveryID = APFSVolumeIdentifier(recoveryIdentifier),
+        let macOSInfo = partitionInfo(for: macOSID),
+        let recoveryInfo = partitionInfo(for: recoveryID),
+        let macOSOffset = nonBooleanUInt64(macOSInfo["PartitionMapPartitionOffset"]),
+        let macOSSize = nonBooleanUInt64(macOSInfo["Size"]),
+        let recoveryOffset = nonBooleanUInt64(recoveryInfo["PartitionMapPartitionOffset"]),
+        macOSSize <= UInt64.max - macOSOffset,
+        recoveryOffset >= macOSOffset + macOSSize
+      else {
+        return .unreadable
+      }
+      return .directToRecovery(trailingFreeBytes: recoveryOffset - (macOSOffset + macOSSize))
+    }
+
+    private func partitionInfo(for identifier: APFSVolumeIdentifier) -> [String: Any]? {
+      guard let data = try? commands.run(.physicalStoreInfo(identifier)) else {
+        return nil
+      }
+      return try? PropertyListSerialization.propertyList(
+        from: data, options: [], format: nil
+      ) as? [String: Any]
+    }
+
+    private func nonBooleanUInt64(_ raw: Any?) -> UInt64? {
+      guard let number = raw as? NSNumber,
+        CFGetTypeID(number) != CFBooleanGetTypeID()
+      else { return nil }
+      let signed = number.int64Value
+      return signed >= 0 ? UInt64(signed) : nil
     }
 
     private func inspectIdentity() throws -> AppleMacIdentity {

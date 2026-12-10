@@ -990,17 +990,15 @@ private struct InstallPanel: View {
           .truncationMode(.tail)
         TimelineView(.periodic(from: progress.startedAt, by: 1)) { context in
           let elapsed = max(0, context.date.timeIntervalSince(progress.startedAt))
-          let shrinkElapsed = max(
-            0,
-            context.date.timeIntervalSince(shrinkStartedAt ?? progress.startedAt)
-          )
+          let shrinkOrigin = progress.shrinkStartedAt ?? shrinkStartedAt ?? progress.startedAt
+          let shrinkElapsed = max(0, context.date.timeIntervalSince(shrinkOrigin))
           VStack(alignment: .leading, spacing: 8) {
             VStack(alignment: .leading, spacing: 6) {
               ProgressTrack(fraction: estimate.fraction, height: 18)
               Group {
                 if progress.isShrinkingMacOS {
                   VStack(alignment: .leading, spacing: 4) {
-                    Text(PlainLanguage.elapsedTime(elapsed))
+                    Text(PlainLanguage.elapsedTime(shrinkElapsed))
                     Text(PlainLanguage.installShrinkingMacOSGuidance)
                   }
                 } else if let minutes = estimate.remainingMinutes(
@@ -1052,7 +1050,7 @@ private struct InstallPanel: View {
     .onChange(of: progress.isShrinkingMacOS, initial: true) { _, shrinking in
       if shrinking {
         if shrinkStartedAt == nil {
-          shrinkStartedAt = Date()
+          shrinkStartedAt = progress.shrinkStartedAt ?? Date()
         }
         if !isSimulation {
           monitor.start()
@@ -1076,28 +1074,53 @@ private struct RelaunchResizeMonitorPanel: View {
   var body: some View {
     let origin = activeWork.activeResizeStartTime ?? appearedAt
     Panel {
-      TimelineView(.periodic(from: origin, by: 1)) { context in
-        let elapsed = max(0, context.date.timeIntervalSince(origin))
-        VStack(alignment: .leading, spacing: 8) {
-          Text(PlainLanguage.elapsedTime(elapsed))
+      Group {
+        switch monitor.watchedResizeState {
+        case .finished:
+          Text(PlainLanguage.relaunchResizeFinishedGuidance)
             .font(OmarchyTheme.detail)
             .foregroundStyle(OmarchyTheme.secondaryText)
-          Text(
-            PlainLanguage.diskActivitySummary(
-              throughputBytesPerSecond: monitor.throughputBytesPerSecond
-            )
-          )
-          .font(OmarchyTheme.technical)
-          .foregroundStyle(OmarchyTheme.secondaryText)
-          if PlainLanguage.shouldShowResizeEscalation(elapsed: elapsed) {
-            ResizeExtendedWaitBanner()
+        case .unverifiable:
+          Text(PlainLanguage.relaunchResizeUnverifiableGuidance)
+            .font(OmarchyTheme.detail)
+            .foregroundStyle(OmarchyTheme.secondaryText)
+        case .notWatched, .checking, .running:
+          TimelineView(.periodic(from: origin, by: 1)) { context in
+            let elapsed = max(0, context.date.timeIntervalSince(origin))
+            VStack(alignment: .leading, spacing: 8) {
+              Text(PlainLanguage.elapsedTime(elapsed))
+                .font(OmarchyTheme.detail)
+                .foregroundStyle(OmarchyTheme.secondaryText)
+              Text(
+                PlainLanguage.diskActivitySummary(
+                  throughputBytesPerSecond: monitor.throughputBytesPerSecond
+                )
+              )
+              .font(OmarchyTheme.technical)
+              .foregroundStyle(OmarchyTheme.secondaryText)
+              if monitor.watchedResizeState == .running,
+                PlainLanguage.shouldShowResizeEscalation(elapsed: elapsed)
+              {
+                if activeWork.activeResizeTargetsBootContainer {
+                  ResizeExtendedWaitBanner()
+                } else if let store = activeWork.activeResizeStoreIdentifier {
+                  Text(PlainLanguage.externalResizeExtendedWaitGuidance(storeIdentifier: store))
+                    .font(OmarchyTheme.detail)
+                    .foregroundStyle(OmarchyTheme.secondaryText)
+                }
+              }
+            }
           }
         }
-        .padding(.vertical, 4)
       }
+      .padding(.vertical, 4)
     }
     .onAppear {
-      monitor.start()
+      monitor.start(
+        targetStoreIdentifier: activeWork.activeResizeStoreIdentifier,
+        watchedResizePID: activeWork.activeResizePID,
+        watchProcess: true
+      )
     }
     .onDisappear {
       monitor.stop()

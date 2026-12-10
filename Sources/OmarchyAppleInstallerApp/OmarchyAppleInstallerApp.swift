@@ -9,7 +9,7 @@ private final class InstallerApplicationDelegate: NSObject, NSApplicationDelegat
   static weak var session: InstallerSession?
 
   func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-    if Self.removalInProgress || Self.session?.isExecutionInProgress == true {
+    if Self.removalInProgress || Self.session?.shouldBlockTermination() == true {
       NSSound.beep()
       return .terminateCancel
     }

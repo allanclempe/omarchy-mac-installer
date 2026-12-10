@@ -2,27 +2,68 @@ import Darwin
 import Foundation
 import IOKit
 import Observation
+import OmarchyAppleInstallerTrustCore
 
-/// Unprivileged, zero-`diskutil` IOKit throughput observer for active APFS
-/// resizes. Polls cumulative `IOBlockStorageDriver` byte counters on the boot
-/// macOS APFS container every 5 seconds to display disk activity.
+/// Unprivileged, zero-`diskutil` IOKit throughput and process-liveness observer
+/// for active APFS resizes. Polls cumulative `IOBlockStorageDriver` byte
+/// counters on the target disk (or boot macOS APFS container during live
+/// install) every 5 seconds, and on relaunch verifies that the detected
+/// `diskutil apfs resizeContainer` process is still running.
 @MainActor
 @Observable
 final class ResizeActivityMonitor {
+  enum WatchedResizeState: Equatable {
+    case notWatched
+    case checking
+    case running
+    case finished
+    case unverifiable
+  }
+
   private(set) var throughputBytesPerSecond: Double?
+  private(set) var watchedResizeState: WatchedResizeState = .notWatched
   private var pollingTask: Task<Void, Never>?
 
-  func start() {
+  func start(
+    targetStoreIdentifier: String? = nil,
+    watchedResizePID: Int32? = nil,
+    watchProcess: Bool = false
+  ) {
     guard pollingTask == nil else { return }
+    watchedResizeState = watchProcess ? .checking : .notWatched
     pollingTask = Task { [weak self] in
       var previous: (timestamp: Date, totalBytes: UInt64)?
       while !Task.isCancelled {
-        let reading = await Task.detached(priority: .utility) {
-          Self.blockStorageTotalBytes(bootContainerDisk: Self.bootDataContainerDisk())
+        let sample = await Task.detached(priority: .utility) {
+          let processState: WatchedResizeState
+          if watchProcess {
+            processState = Self.pollWatchedResizeState(
+              pid: watchedResizePID,
+              storeIdentifier: targetStoreIdentifier
+            )
+          } else {
+            processState = .notWatched
+          }
+          let bsdTarget = targetStoreIdentifier ?? Self.bootDataContainerDisk()
+          let bytes = Self.blockStorageTotalBytes(forBSDName: bsdTarget)
+          return (processState, bytes)
         }.value
         guard let self, !Task.isCancelled else { break }
+        if watchProcess {
+          self.watchedResizeState = sample.0
+          if sample.0 == .finished {
+            self.throughputBytesPerSecond = nil
+            break
+          }
+          if sample.0 == .unverifiable {
+            self.throughputBytesPerSecond = nil
+            previous = nil
+            try? await Task.sleep(for: .seconds(5))
+            continue
+          }
+        }
         let now = Date()
-        if let totalBytes = reading {
+        if let totalBytes = sample.1 {
           if let last = previous {
             let dt = now.timeIntervalSince(last.timestamp)
             if dt > 0, dt <= 30, totalBytes >= last.totalBytes {
@@ -45,6 +86,7 @@ final class ResizeActivityMonitor {
     pollingTask?.cancel()
     pollingTask = nil
     throughputBytesPerSecond = nil
+    watchedResizeState = .notWatched
   }
 
   nonisolated static func containerDisk(fromMountDevice raw: String) -> String? {
@@ -60,6 +102,91 @@ final class ResizeActivityMonitor {
       return nil
     }
     return String(trimmed[..<sliceIndex])
+  }
+
+  nonisolated static func normalizeBSDName(_ raw: String?) -> String? {
+    guard let raw else { return nil }
+    let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    let stripped = trimmed.hasPrefix("/dev/") ? String(trimmed.dropFirst(5)) : trimmed
+    guard stripped.hasPrefix("disk"),
+      stripped.range(of: #"\Adisk[0-9]+(s[0-9]+)*\z"#, options: .regularExpression) != nil
+    else { return nil }
+    return stripped
+  }
+
+  nonisolated static func pollWatchedResizeState(
+    pid: Int32?,
+    storeIdentifier: String?,
+    detect: () -> ActiveAPFSResizeDetectionResult = { ActiveAPFSResizeDetector().detect() }
+  ) -> WatchedResizeState {
+    switch detect() {
+    case .none:
+      return .finished
+    case .probeFailed:
+      return .unverifiable
+    case .active(let processes):
+      let expectedStore = normalizeBSDName(storeIdentifier)
+      let stillPresent = processes.contains { process in
+        if let pid, process.pid != pid {
+          return false
+        }
+        if let expectedStore, normalizeBSDName(process.storeIdentifier) != expectedStore {
+          return false
+        }
+        return true
+      }
+      return stillPresent ? .running : .finished
+    }
+  }
+
+  /// Returns true when `storeIdentifier` (for example `disk0s2` or `disk3`)
+  /// resolves in IOKit to the boot macOS APFS container or its underlying
+  /// physical store partition (stopping before `IOGUIDPartitionScheme` so
+  /// sibling partitions on `disk0` and external drives return `false`).
+  /// Uses zero `diskutil` calls.
+  nonisolated static func storeTargetsBootContainer(_ storeIdentifier: String?) -> Bool {
+    guard let targetBSD = normalizeBSDName(storeIdentifier),
+      let bootDisk = bootDataContainerDisk()
+    else { return false }
+    if targetBSD == bootDisk {
+      return true
+    }
+    let bootPreGPTIDs = preGPTRegistryEntryIDs(forBSDName: bootDisk)
+    guard !bootPreGPTIDs.isEmpty else { return false }
+    let targetPreGPTIDs = preGPTRegistryEntryIDs(forBSDName: targetBSD)
+    return !bootPreGPTIDs.isDisjoint(with: targetPreGPTIDs)
+  }
+
+  private nonisolated static func preGPTRegistryEntryIDs(forBSDName bsdName: String) -> Set<UInt64>
+  {
+    guard let matching = IOBSDNameMatching(kIOMainPortDefault, 0, bsdName) else { return [] }
+    let media = IOServiceGetMatchingService(kIOMainPortDefault, matching)
+    guard media != 0 else { return [] }
+    defer { IOObjectRelease(media) }
+
+    var ids = Set<UInt64>()
+    var current: io_registry_entry_t = media
+    IOObjectRetain(current)
+    defer { IOObjectRelease(current) }
+
+    for _ in 0..<8 {
+      if IOObjectConformsTo(current, "IOGUIDPartitionScheme") != 0
+        || IOObjectConformsTo(current, "IOBlockStorageDriver") != 0
+      {
+        break
+      }
+      var entryID: UInt64 = 0
+      if IORegistryEntryGetRegistryEntryID(current, &entryID) == KERN_SUCCESS {
+        ids.insert(entryID)
+      }
+      var parent: io_registry_entry_t = 0
+      guard IORegistryEntryGetParentEntry(current, kIOServicePlane, &parent) == KERN_SUCCESS,
+        parent != 0
+      else { break }
+      IOObjectRelease(current)
+      current = parent
+    }
+    return ids
   }
 
   private nonisolated static func bootDataContainerDisk() -> String? {
@@ -82,10 +209,10 @@ final class ResizeActivityMonitor {
   }
 
   /// Reads cumulative read + write bytes from the `IOBlockStorageDriver`
-  /// ancestor of the resolved boot macOS container disk.
-  nonisolated static func blockStorageTotalBytes(bootContainerDisk: String?) -> UInt64? {
-    guard let bootContainerDisk,
-      let matching = IOBSDNameMatching(kIOMainPortDefault, 0, bootContainerDisk)
+  /// ancestor of `bsdName` (for example `disk0s2`, `disk3`, or an external disk).
+  nonisolated static func blockStorageTotalBytes(forBSDName bsdName: String?) -> UInt64? {
+    guard let normalized = normalizeBSDName(bsdName),
+      let matching = IOBSDNameMatching(kIOMainPortDefault, 0, normalized)
     else { return nil }
     let media = IOServiceGetMatchingService(kIOMainPortDefault, matching)
     guard media != 0 else { return nil }

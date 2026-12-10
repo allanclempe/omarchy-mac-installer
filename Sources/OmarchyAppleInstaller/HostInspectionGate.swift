@@ -15,6 +15,7 @@
 
     private let processObserver: @Sendable () async -> ProcessSnapshot
     private let finalizationQuery: @Sendable () async -> RemovalFinalization?
+    private let isOutdatedHelper: @Sendable () async -> Bool
 
     public init(
       submitter: @escaping @Sendable () throws -> AuthenticatedEngineXPCSubmitter
@@ -24,14 +25,19 @@
         guard let client = try? submitter() else { return nil }
         return await client.removalFinalization(ticket: UUID())
       }
+      self.isOutdatedHelper = {
+        await Self.liveHelperIsOutdated(submitter: submitter)
+      }
     }
 
     init(
       processObserver: @escaping @Sendable () async -> ProcessSnapshot,
-      finalizationQuery: @escaping @Sendable () async -> RemovalFinalization?
+      finalizationQuery: @escaping @Sendable () async -> RemovalFinalization?,
+      isOutdatedHelper: @escaping @Sendable () async -> Bool = { false }
     ) {
       self.processObserver = processObserver
       self.finalizationQuery = finalizationQuery
+      self.isOutdatedHelper = isOutdatedHelper
     }
 
     public func observeWork() async -> InstallerHelperWorkObservation {
@@ -39,10 +45,34 @@
       guard snapshot.helperAliveWithoutChild else {
         return snapshot.observation
       }
-      guard let reply = await finalizationQuery() else {
-        return .unknown
+      if let reply = await finalizationQuery() {
+        return reply == .busy ? .working : .idle
       }
-      return reply == .busy ? .working : .idle
+      // An older helper that rejects this app or predates `removalFinalization`
+      // has already been verified to have no running child process and no other
+      // open installer window. Treat it as idle so startup can reach the
+      // authorized helper-replacement flow instead of stranding the user.
+      if await isOutdatedHelper() {
+        return .idle
+      }
+      return .unknown
+    }
+
+    private static func liveHelperIsOutdated(
+      submitter: @escaping @Sendable () throws -> AuthenticatedEngineXPCSubmitter
+    ) async -> Bool {
+      let probe = SystemInstallerHelperProbe(submitter: submitter)
+      switch await probe.ping() {
+      case .refused:
+        return await probe.isLoaded()
+      case .answered:
+        guard let bundled = InstallerHelperProvisioner.bundledHelperVersion() else {
+          return false
+        }
+        return await probe.reportedVersion() != bundled
+      case .noAnswer:
+        return false
+      }
     }
 
     private static func liveProcessSnapshot() async -> ProcessSnapshot {
@@ -122,8 +152,9 @@
     /// generic compatibility error.
     case trappedContainer(
       host: AppleSiliconHostInspection,
-      middlePartitionsPresent: Bool,
-      notchBytes: UInt64?
+      topology: MacOSTrappedTopology,
+      notchBytes: UInt64?,
+      canRecoverViaRemoval: Bool
     )
     /// Normal host + engine inspection path completed.
     case inspected(
@@ -151,7 +182,8 @@
     private let observeHelperWork: @Sendable () async -> InstallerHelperWorkObservation
     private let detectActiveResize: @Sendable () async -> ActiveAPFSResizeDetectionResult
     private let inspectHost: @Sendable () async throws -> AppleSiliconHostInspection
-    private let hasMiddlePartitions: @Sendable (AppleSiliconHostInspection) async -> Bool
+    private let inspectTrappedTopology:
+      @Sendable (AppleSiliconHostInspection) async -> MacOSTrappedTopology
     private let inspectEngine:
       @Sendable (AppleSiliconHostInspection) async throws -> EngineInspectionOutput
 
@@ -159,14 +191,15 @@
       observeHelperWork: @escaping @Sendable () async -> InstallerHelperWorkObservation,
       detectActiveResize: @escaping @Sendable () async -> ActiveAPFSResizeDetectionResult,
       inspectHost: @escaping @Sendable () async throws -> AppleSiliconHostInspection,
-      hasMiddlePartitions: @escaping @Sendable (AppleSiliconHostInspection) async -> Bool,
+      inspectTrappedTopology:
+        @escaping @Sendable (AppleSiliconHostInspection) async -> MacOSTrappedTopology,
       inspectEngine:
         @escaping @Sendable (AppleSiliconHostInspection) async throws -> EngineInspectionOutput
     ) {
       self.observeHelperWork = observeHelperWork
       self.detectActiveResize = detectActiveResize
       self.inspectHost = inspectHost
-      self.hasMiddlePartitions = hasMiddlePartitions
+      self.inspectTrappedTopology = inspectTrappedTopology
       self.inspectEngine = inspectEngine
     }
 
@@ -201,15 +234,24 @@
 
       let host = try await inspectHost()
       if host.storage.trappedContainerBytes > 0 {
-        let middlePresent = await hasMiddlePartitions(host)
+        let topology = await inspectTrappedTopology(host)
         let notchBytes = RemovalLayout.trappedSpaceNotchBytes(
           partitionSize: host.storage.physicalStoreSizeBytes,
           containerCeiling: host.storage.containerCeilingBytes
         )
+        let canRecoverViaRemoval: Bool
+        switch topology {
+        case .directToRecovery(let trailingFreeBytes):
+          canRecoverViaRemoval =
+            trailingFreeBytes >= RemovalLayout.minimumFreeSpace || notchBytes != nil
+        case .middlePartitionsPresent, .unreadable:
+          canRecoverViaRemoval = false
+        }
         return .trappedContainer(
           host: host,
-          middlePartitionsPresent: middlePresent,
-          notchBytes: notchBytes
+          topology: topology,
+          notchBytes: notchBytes,
+          canRecoverViaRemoval: canRecoverViaRemoval
         )
       }
 

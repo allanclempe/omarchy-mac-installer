@@ -147,10 +147,11 @@
       XCTAssertEqual(host.storage.physicalStoreSizeBytes, 994_662_584_320)
       XCTAssertEqual(host.storage.containerCeilingBytes, 842_663_104_512)
       XCTAssertEqual(host.storage.trappedContainerBytes, 151_999_479_808)
-      XCTAssertFalse(
-        hostInspector.hasPartitionsBetweenMacOSAndRecovery(
+      XCTAssertEqual(
+        hostInspector.trappedTopology(
           physicalStoreIdentifier: host.storage.physicalStoreIdentifier
-        )
+        ),
+        .directToRecovery(trailingFreeBytes: 0)
       )
     }
 

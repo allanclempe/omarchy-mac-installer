@@ -101,9 +101,9 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
           try AppleSiliconHostInspector().inspect()
         }.value
       },
-      hasMiddlePartitions: { host in
+      inspectTrappedTopology: { host in
         await Task.detached(priority: .userInitiated) {
-          AppleSiliconHostInspector().hasPartitionsBetweenMacOSAndRecovery(
+          AppleSiliconHostInspector().trappedTopology(
             physicalStoreIdentifier: host.storage.physicalStoreIdentifier
           )
         }.value
@@ -125,13 +125,23 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
     switch outcome {
     case .activeWork(let helperWorking, let activeResize):
       resetInspectionState()
+      let targetsBoot: Bool
+      if let store = activeResize?.storeIdentifier {
+        targetsBoot = await Task.detached(priority: .userInitiated) {
+          ResizeActivityMonitor.storeTargetsBootContainer(store)
+        }.value
+      } else {
+        targetsBoot = false
+      }
       return HostDisplay(
         chipAndSpace: "",
         supported: false,
         activeWork: ActiveWorkDisplay(
           helperWorking: helperWorking,
+          activeResizePID: activeResize?.pid,
           activeResizeStartTime: activeResize?.startTime,
-          activeResizeStoreIdentifier: activeResize?.storeIdentifier
+          activeResizeStoreIdentifier: activeResize?.storeIdentifier,
+          activeResizeTargetsBootContainer: targetsBoot
         )
       )
 
@@ -143,10 +153,19 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
         workStateUnknown: true
       )
 
-    case .trappedContainer(let host, let middlePartitionsPresent, let notchBytes):
+    case .trappedContainer(let host, let topology, _, let canRecoverViaRemoval):
       resetInspectionState(host: host)
       let chipAndFreeSpace =
         "\(host.identity.chip) · \(PlainLanguage.bytes(host.storage.containerFreeBytes)) free"
+      let displayTopology: TrappedContainerTopology
+      switch topology {
+      case .directToRecovery:
+        displayTopology = .directToRecovery
+      case .middlePartitionsPresent:
+        displayTopology = .middlePartitionsPresent
+      case .unreadable:
+        displayTopology = .unreadable
+      }
       return HostDisplay(
         chipAndSpace: chipAndFreeSpace,
         chipAndFreeSpace: chipAndFreeSpace,
@@ -155,8 +174,9 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
           containerBytes: host.storage.containerCeilingBytes,
           partitionBytes: host.storage.physicalStoreSizeBytes,
           trappedBytes: host.storage.trappedContainerBytes,
-          canRecoverViaRemoval: !middlePartitionsPresent && notchBytes != nil,
-          middlePartitionsPresent: middlePartitionsPresent
+          physicalStoreIdentifier: host.storage.physicalStoreIdentifier,
+          canRecoverViaRemoval: canRecoverViaRemoval,
+          topology: displayTopology
         ),
         powerButtonGuide: MacPowerButtonGuide(
           deviceIdentifier: host.identity.deviceIdentifier, modelIdentifier: host.identity.model)

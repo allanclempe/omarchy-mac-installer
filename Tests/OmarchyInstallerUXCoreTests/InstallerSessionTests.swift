@@ -220,6 +220,48 @@
       }
       XCTAssertFalse(occupiedFailure.remedy?.contains("nothing in macOS will be deleted") == true)
       XCTAssertTrue(occupiedFailure.plainDetail.contains("another partition"))
+
+      // Unreadable partition map MUST NOT falsely claim another partition exists.
+      environment.host = HostDisplay(
+        chipAndSpace: "Apple M1 Pro · 250 GB free",
+        supported: false,
+        trappedContainer: TrappedContainerDisplay(
+          containerBytes: 842_663_104_512,
+          partitionBytes: 994_662_584_320,
+          trappedBytes: 151_999_479_808,
+          physicalStoreIdentifier: "disk1s2",
+          canRecoverViaRemoval: false,
+          topology: .unreadable
+        )
+      )
+      await session.inspect()
+      guard case .unsupported(let unreadableFailure) = session.phase else {
+        return XCTFail("Expected .unsupported for unreadable topology")
+      }
+      XCTAssertFalse(unreadableFailure.plainDetail.contains("another partition"))
+      XCTAssertTrue(unreadableFailure.plainDetail.contains("couldn’t read"))
+
+      // Support fallback names the actual physicalStoreIdentifier instead of hardcoding disk0s2.
+      environment.host = HostDisplay(
+        chipAndSpace: "Apple M1 Pro · 250 GB free",
+        supported: false,
+        trappedContainer: TrappedContainerDisplay(
+          containerBytes: 499_500_000_000,
+          partitionBytes: 500_000_000_000,
+          trappedBytes: 500_000_000,
+          physicalStoreIdentifier: "disk1s2",
+          canRecoverViaRemoval: false,
+          topology: .directToRecovery
+        )
+      )
+      await session.inspect()
+      guard case .unsupported(let smallGapFailure) = session.phase else {
+        return XCTFail("Expected .unsupported for small trapped gap")
+      }
+      XCTAssertTrue(
+        smallGapFailure.remedy?.contains("diskutil apfs resizeContainer disk1s2 limits") == true
+      )
+      XCTAssertFalse(smallGapFailure.remedy?.contains("disk0s2") == true)
     }
 
     func testActiveWorkAndUnknownWorkStatesSurfaceAccurateCopyAndAllowRetry() async {
@@ -919,6 +961,69 @@
       await helperGate.release()
       await task.value
       XCTAssertFalse(session.isExecutionInProgress)
+    }
+
+    func testShouldBlockTerminationUnblocksOnlyAfterExtendedMacOSShrinkWait() async throws {
+      let environment = MockInstallerEnvironment()
+      let helperGate = OperationGate()
+      environment.executeGate = helperGate
+      let session = await ready(environment)
+      XCTAssertFalse(session.shouldBlockTermination())
+
+      session.presentInstallCredentials()
+      let credentials = try authorization()
+      let task = Task { await session.submit(credentials) }
+      await helperGate.waitUntilEntered()
+
+      // Executing before shrink starts -> termination blocked.
+      XCTAssertTrue(session.shouldBlockTermination())
+      let lines = try JournalFixture.lines()
+      for line in lines.prefix(4) {
+        environment.savedJournal?(line)
+      }
+      await waitUntil {
+        if case .installing(let display) = session.phase {
+          return display.isShrinkingMacOS && display.shrinkStartedAt != nil
+        }
+        return false
+      }
+      guard case .installing(let shrinkDisplay) = session.phase,
+        let shrinkStart = shrinkDisplay.shrinkStartedAt
+      else {
+        await helperGate.release()
+        await task.value
+        return XCTFail("Expected .installing with shrinkStartedAt")
+      }
+      // Below 30 min -> still blocked.
+      XCTAssertTrue(
+        session.shouldBlockTermination(
+          now: shrinkStart.addingTimeInterval(PlainLanguage.resizeEscalationThresholdSeconds - 1)
+        )
+      )
+      // At/above 30 min -> unblocked so Apple menu → Restart succeeds.
+      XCTAssertFalse(
+        session.shouldBlockTermination(
+          now: shrinkStart.addingTimeInterval(PlainLanguage.resizeEscalationThresholdSeconds)
+        )
+      )
+
+      // Once apfs-target-prepared completes -> shrink ends and termination blocks again!
+      environment.savedJournal?(lines[4])
+      await waitUntil {
+        if case .installing(let display) = session.phase {
+          return !display.isShrinkingMacOS
+        }
+        return false
+      }
+      XCTAssertTrue(
+        session.shouldBlockTermination(
+          now: shrinkStart.addingTimeInterval(PlainLanguage.resizeEscalationThresholdSeconds + 60)
+        )
+      )
+
+      await helperGate.release()
+      await task.value
+      XCTAssertFalse(session.shouldBlockTermination())
     }
 
     func testQuitDuringPayloadWaitPreventsLateSuccessfulWaitFromSubmitting() async throws {

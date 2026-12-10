@@ -14,7 +14,7 @@
           counts.recordHost()
           return Self.sampleHost()
         },
-        hasMiddlePartitions: { _ in false },
+        inspectTrappedTopology: { _ in .directToRecovery(trailingFreeBytes: 0) },
         inspectEngine: { _ in
           counts.recordEngine()
           return try Self.sampleEngineOutput()
@@ -48,7 +48,7 @@
           counts.recordHost()
           return Self.sampleHost()
         },
-        hasMiddlePartitions: { _ in false },
+        inspectTrappedTopology: { _ in .directToRecovery(trailingFreeBytes: 0) },
         inspectEngine: { _ in
           counts.recordEngine()
           return try Self.sampleEngineOutput()
@@ -76,7 +76,7 @@
           counts.recordHost()
           return host
         },
-        hasMiddlePartitions: { _ in false },
+        inspectTrappedTopology: { _ in .directToRecovery(trailingFreeBytes: 0) },
         inspectEngine: { _ in
           counts.recordEngine()
           return engine
@@ -110,7 +110,7 @@
             counts.recordHost()
             return Self.sampleHost()
           },
-          hasMiddlePartitions: { _ in false },
+          inspectTrappedTopology: { _ in .directToRecovery(trailingFreeBytes: 0) },
           inspectEngine: { _ in
             counts.recordEngine()
             return try Self.sampleEngineOutput()
@@ -136,7 +136,7 @@
           counts.recordHost()
           return Self.sampleHost()
         },
-        hasMiddlePartitions: { _ in false },
+        inspectTrappedTopology: { _ in .directToRecovery(trailingFreeBytes: 0) },
         inspectEngine: { _ in
           counts.recordEngine()
           return try Self.sampleEngineOutput()
@@ -167,7 +167,12 @@
         physicalStoreSize: 994_662_584_320,
         containerCeiling: 842_663_104_512
       )
-      for middlePresent in [false, true] {
+      for topology in [
+        MacOSTrappedTopology.directToRecovery(trailingFreeBytes: 0),
+        .directToRecovery(trailingFreeBytes: 2 << 30),
+        .middlePartitionsPresent,
+        .unreadable,
+      ] {
         let counts = CallCounter()
         let gate = HostInspectionGate(
           observeHelperWork: { .idle },
@@ -176,7 +181,7 @@
             counts.recordHost()
             return trappedHost
           },
-          hasMiddlePartitions: { _ in middlePresent },
+          inspectTrappedTopology: { _ in topology },
           inspectEngine: { _ in
             counts.recordEngine()
             return try Self.sampleEngineOutput()
@@ -188,18 +193,28 @@
           engineIdentityMismatchMessage: "mismatch"
         )
 
-        guard case .trappedContainer(let host, let middle, let notch) = outcome else {
+        guard
+          case .trappedContainer(
+            let host, let observedTopology, let notch, let canRecoverViaRemoval) = outcome
+        else {
           return XCTFail("Expected .trappedContainer, got \(outcome)")
         }
         XCTAssertEqual(host, trappedHost)
-        XCTAssertEqual(middle, middlePresent)
+        XCTAssertEqual(observedTopology, topology)
         XCTAssertEqual(notch, ((994_662_584_320 - (2 << 30)) / (1 << 20)) * (1 << 20))
+        if case .directToRecovery = topology {
+          XCTAssertTrue(canRecoverViaRemoval)
+        } else {
+          XCTAssertFalse(canRecoverViaRemoval)
+        }
         XCTAssertEqual(counts.hostCalls, 1)
         XCTAssertEqual(counts.engineCalls, 0)
       }
     }
 
-    func testSub1GiBTrappedContainerSkipsEngineWithNilNotch() async throws {
+    func testSub1GiBTrappedContainerSkipsEngineWithNilNotchAndPreservesTrailingFreeTopology()
+      async throws
+    {
       let counts = CallCounter()
       let partitionSize: UInt64 = 500_000_000_000
       let ceiling = partitionSize - (500 * 1_048_576)
@@ -210,7 +225,7 @@
           counts.recordHost()
           return Self.sampleHost(physicalStoreSize: partitionSize, containerCeiling: ceiling)
         },
-        hasMiddlePartitions: { _ in false },
+        inspectTrappedTopology: { _ in .directToRecovery(trailingFreeBytes: 2 << 30) },
         inspectEngine: { _ in
           counts.recordEngine()
           return try Self.sampleEngineOutput()
@@ -222,11 +237,13 @@
         engineIdentityMismatchMessage: "mismatch"
       )
 
-      guard case .trappedContainer(_, let middle, let notch) = outcome else {
+      guard case .trappedContainer(_, let topology, let notch, let canRecoverViaRemoval) = outcome
+      else {
         return XCTFail("Expected .trappedContainer, got \(outcome)")
       }
-      XCTAssertFalse(middle)
+      XCTAssertEqual(topology, .directToRecovery(trailingFreeBytes: 2 << 30))
       XCTAssertNil(notch)
+      XCTAssertTrue(canRecoverViaRemoval)
       XCTAssertEqual(counts.engineCalls, 0)
     }
 
@@ -321,13 +338,25 @@
         helperAliveWithoutChild: false
       )
 
-      // Missing RPC reply on a live childless helper MUST fail closed (.unknown).
+      // Missing RPC reply on a live childless current helper MUST fail closed (.unknown).
       let nilReply = StartupHelperWorkProbe(
         processObserver: { aliveWithoutChild },
-        finalizationQuery: { nil }
+        finalizationQuery: { nil },
+        isOutdatedHelper: { false }
       )
       let nilObs = await nilReply.observeWork()
       XCTAssertEqual(nilObs, .unknown)
+
+      // An idle outdated helper (no child process, rejecting the new app or
+      // predating removalFinalization) returns .idle so startup reaches the
+      // authorized helper-replacement flow instead of stranding the user.
+      let outdatedIdle = StartupHelperWorkProbe(
+        processObserver: { aliveWithoutChild },
+        finalizationQuery: { nil },
+        isOutdatedHelper: { true }
+      )
+      let outdatedObs = await outdatedIdle.observeWork()
+      XCTAssertEqual(outdatedObs, .idle)
 
       // Busy RPC reply on a live childless helper reports .working.
       let busyReply = StartupHelperWorkProbe(

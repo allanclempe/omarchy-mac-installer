@@ -142,23 +142,61 @@
       }
     }
 
-    func testMiddlePartitionCheckDistinguishesCleanFrameFromExistingInstallAndErrors() {
-      let clean = makeInspector(
-        target: "J314s",
-        internalDisks: propertyList([
-          "AllDisksAndPartitions": [
-            [
-              "DeviceIdentifier": "disk0",
-              "Partitions": [
-                ["DeviceIdentifier": "disk0s1", "Content": "Apple_APFS_ISC"],
-                ["DeviceIdentifier": "disk0s2", "Content": "Apple_APFS"],
-                ["DeviceIdentifier": "disk0s3", "Content": "Apple_APFS_Recovery"],
-              ],
-            ]
+    func testTrappedTopologyDistinguishesDirectTrailingGapMiddlePartitionsAndUnreadable() {
+      let threePartList = propertyList([
+        "AllDisksAndPartitions": [
+          [
+            "DeviceIdentifier": "disk0",
+            "Partitions": [
+              ["DeviceIdentifier": "disk0s1", "Content": "Apple_APFS_ISC"],
+              ["DeviceIdentifier": "disk0s2", "Content": "Apple_APFS"],
+              ["DeviceIdentifier": "disk0s3", "Content": "Apple_APFS_Recovery"],
+            ],
           ]
-        ])
+        ]
+      ])
+
+      let directNoGap = makeInspector(
+        target: "J314s",
+        internalDisks: threePartList,
+        partitionInfos: [
+          "disk0s2": propertyList([
+            "DeviceIdentifier": "disk0s2",
+            "PartitionMapPartitionOffset": 524_312_576,
+            "Size": 994_662_584_320,
+          ]),
+          "disk0s3": propertyList([
+            "DeviceIdentifier": "disk0s3",
+            "PartitionMapPartitionOffset": 524_312_576 + 994_662_584_320,
+            "Size": 5_368_709_120,
+          ]),
+        ]
       )
-      XCTAssertFalse(clean.hasPartitionsBetweenMacOSAndRecovery(physicalStoreIdentifier: "disk0s2"))
+      XCTAssertEqual(
+        directNoGap.trappedTopology(physicalStoreIdentifier: "disk0s2"),
+        .directToRecovery(trailingFreeBytes: 0)
+      )
+
+      let directWith2GiBGap = makeInspector(
+        target: "J314s",
+        internalDisks: threePartList,
+        partitionInfos: [
+          "disk0s2": propertyList([
+            "DeviceIdentifier": "disk0s2",
+            "PartitionMapPartitionOffset": 524_312_576,
+            "Size": 500_000_000_000,
+          ]),
+          "disk0s3": propertyList([
+            "DeviceIdentifier": "disk0s3",
+            "PartitionMapPartitionOffset": 524_312_576 + 500_000_000_000 + (2 << 30),
+            "Size": 5_368_709_120,
+          ]),
+        ]
+      )
+      XCTAssertEqual(
+        directWith2GiBGap.trappedTopology(physicalStoreIdentifier: "disk0s2"),
+        .directToRecovery(trailingFreeBytes: 2 << 30)
+      )
 
       let withOmarchy = makeInspector(
         target: "J314s",
@@ -177,13 +215,31 @@
           ]
         ])
       )
-      XCTAssertTrue(
-        withOmarchy.hasPartitionsBetweenMacOSAndRecovery(physicalStoreIdentifier: "disk0s2")
+      XCTAssertEqual(
+        withOmarchy.trappedTopology(physicalStoreIdentifier: "disk0s2"),
+        .middlePartitionsPresent
       )
 
       let failedList = makeInspector(target: "J314s", internalDisks: nil)
-      XCTAssertTrue(
-        failedList.hasPartitionsBetweenMacOSAndRecovery(physicalStoreIdentifier: "disk0s2")
+      XCTAssertEqual(
+        failedList.trappedTopology(physicalStoreIdentifier: "disk0s2"),
+        .unreadable
+      )
+
+      let missingRecoveryOffset = makeInspector(
+        target: "J314s",
+        internalDisks: threePartList,
+        partitionInfos: [
+          "disk0s2": propertyList([
+            "DeviceIdentifier": "disk0s2",
+            "PartitionMapPartitionOffset": 524_312_576,
+            "Size": 500_000_000_000,
+          ])
+        ]
+      )
+      XCTAssertEqual(
+        missingRecoveryOffset.trappedTopology(physicalStoreIdentifier: "disk0s2"),
+        .unreadable
       )
     }
 
@@ -314,7 +370,8 @@
       minimumBytes: UInt64 = 600,
       physicalStoreOverride: Data? = nil,
       physicalStoreFails: Bool = false,
-      internalDisks: Data? = nil
+      internalDisks: Data? = nil,
+      partitionInfos: [String: Data] = [:]
     ) -> AppleSiliconHostInspector {
       let ceiling = containerCeiling ?? containerSize
       let storeSize = physicalStoreSize ?? containerSize
@@ -349,6 +406,7 @@
             ]
           ]),
           physicalStore: physicalStoreFails ? nil : storePlist,
+          partitionInfos: partitionInfos,
           internalDisks: internalDisks,
           power: Data("Now drawing from 'AC Power'\n".utf8)
         ),
@@ -552,6 +610,7 @@
     let limits: Data
     let apfsList: Data
     let physicalStore: Data?
+    var partitionInfos: [String: Data] = [:]
     let internalDisks: Data?
     let power: Data
 
@@ -563,8 +622,10 @@
         limits
       case .apfsVolumes:
         apfsList
-      case .physicalStoreInfo:
-        if let physicalStore {
+      case .physicalStoreInfo(let identifier):
+        if let specific = partitionInfos[identifier.rawValue] {
+          specific
+        } else if partitionInfos.isEmpty, let physicalStore {
           physicalStore
         } else {
           throw AppleSiliconHostInspectionError.commandFailed(command.auditName, 1)

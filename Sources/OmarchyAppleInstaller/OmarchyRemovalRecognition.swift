@@ -93,7 +93,8 @@
               message: RemovalText.trappedSpaceTooSmall(
                 trapped: macOS.size - ceiling,
                 partition: macOS.size,
-                ceiling: ceiling
+                ceiling: ceiling,
+                storeIdentifier: macOS.identifier
               )
             )
           }
@@ -737,17 +738,21 @@
     }
 
     static let activeResizeRunning =
-      "A macOS APFS disk resize is still running in the background. Wait for it to finish (or restart your Mac if it stopped responding) before opening Remove Omarchy. Nothing was changed."
+      "A macOS APFS disk resize is still running in the background, or its status couldn’t be verified. Wait for any disk resize to finish (or restart your Mac if it stopped responding) before opening Remove Omarchy. Nothing was changed."
 
     static let restartRequiredBeforeTrappedSpaceRecovery =
-      "Restart your Mac before reclaiming trapped space so macOS’s storage service starts cleanly. Nothing was changed."
+      "Restart your Mac before reclaiming trapped space so macOS’s storage service starts cleanly. This layout has been recorded; reopen Remove Omarchy after restarting. Nothing was changed."
 
     static let rebootStateUnverifiable =
       "The installer couldn’t verify whether this Mac was restarted since the last installation attempt. Restart your Mac and try again. Nothing was changed."
 
-    static func trappedSpaceTooSmall(trapped: UInt64, partition: UInt64, ceiling: UInt64) -> String
-    {
-      "No Omarchy installation was found. Your macOS APFS container (\(size(ceiling))) is \(size(trapped)) smaller than its partition (\(size(partition))), which is too small for automatic notch recovery. Run `diskutil apfs resizeContainer disk0s2 limits` and share the output with support. Nothing was changed."
+    static func trappedSpaceTooSmall(
+      trapped: UInt64,
+      partition: UInt64,
+      ceiling: UInt64,
+      storeIdentifier: String = "disk0s2"
+    ) -> String {
+      "No Omarchy installation was found. Your macOS APFS container (\(size(ceiling))) is \(size(trapped)) smaller than its partition (\(size(partition))), which is too small for automatic notch recovery. Run `diskutil apfs resizeContainer \(storeIdentifier) limits` and share the output with support. Nothing was changed."
     }
 
     /// The plan line's detail: what the Mac starts up from before removal.

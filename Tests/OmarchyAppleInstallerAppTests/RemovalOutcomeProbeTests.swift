@@ -34,14 +34,55 @@
       XCTAssertEqual(script.asked, 1)
     }
 
-    func testResizeActivityMonitorParsesSynthesizedBootContainerDisksAccurately() {
+    func testResizeActivityMonitorParsesDevicesAndTracksWatchedProcessLifecycle() {
       XCTAssertEqual(ResizeActivityMonitor.containerDisk(fromMountDevice: "/dev/disk4s5"), "disk4")
       XCTAssertEqual(
         ResizeActivityMonitor.containerDisk(fromMountDevice: "/dev/disk3s5s1"), "disk3")
       XCTAssertEqual(ResizeActivityMonitor.containerDisk(fromMountDevice: "disk12s1"), "disk12")
       XCTAssertNil(ResizeActivityMonitor.containerDisk(fromMountDevice: "/dev/disk0"))
       XCTAssertNil(ResizeActivityMonitor.containerDisk(fromMountDevice: "notadisk"))
-      XCTAssertNil(ResizeActivityMonitor.blockStorageTotalBytes(bootContainerDisk: nil))
+      XCTAssertEqual(ResizeActivityMonitor.normalizeBSDName("/dev/disk5s2"), "disk5s2")
+      XCTAssertEqual(ResizeActivityMonitor.normalizeBSDName("disk0s2"), "disk0s2")
+      XCTAssertNil(ResizeActivityMonitor.normalizeBSDName("disk0;rm"))
+      XCTAssertNil(ResizeActivityMonitor.blockStorageTotalBytes(forBSDName: nil))
+      XCTAssertFalse(ResizeActivityMonitor.storeTargetsBootContainer(nil))
+      XCTAssertFalse(ResizeActivityMonitor.storeTargetsBootContainer("disk99s2"))
+
+      let running = ActiveAPFSResizeDetectionResult.active([
+        ActiveAPFSResizeProcess(
+          pid: 4242,
+          startTime: Date(timeIntervalSince1970: 1_800_000_000),
+          storeIdentifier: "disk0s2",
+          targetBytes: 842_663_104_512,
+          commandLine: "/usr/sbin/diskutil apfs resizeContainer disk0s2 842663104512"
+        )
+      ])
+      XCTAssertEqual(
+        ResizeActivityMonitor.pollWatchedResizeState(
+          pid: 4242, storeIdentifier: "disk0s2", detect: { running }),
+        .running
+      )
+      // Once PID 4242 exits (or only another PID/store is present), state becomes .finished.
+      XCTAssertEqual(
+        ResizeActivityMonitor.pollWatchedResizeState(
+          pid: 9999, storeIdentifier: "disk0s2", detect: { running }),
+        .finished
+      )
+      XCTAssertEqual(
+        ResizeActivityMonitor.pollWatchedResizeState(
+          pid: 4242, storeIdentifier: "disk5s2", detect: { running }),
+        .finished
+      )
+      XCTAssertEqual(
+        ResizeActivityMonitor.pollWatchedResizeState(
+          pid: 4242, storeIdentifier: "disk0s2", detect: { .none }),
+        .finished
+      )
+      XCTAssertEqual(
+        ResizeActivityMonitor.pollWatchedResizeState(
+          pid: 4242, storeIdentifier: "disk0s2", detect: { .probeFailed }),
+        .unverifiable
+      )
     }
 
     private final class Script: @unchecked Sendable {

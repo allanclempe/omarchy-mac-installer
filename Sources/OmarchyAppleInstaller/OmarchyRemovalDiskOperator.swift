@@ -57,6 +57,10 @@
       try effectiveSafetyProbe.requireRebootBeforeTrappedSpaceRecovery(for: geometry)
     }
 
+    func clearTrappedObservation() throws {
+      try effectiveSafetyProbe.clearTrappedObservation()
+    }
+
     /// Every journal there of an install that stopped before writing asahi/ on
     /// its ESP. Unreadable or unsuitable records prove nothing and are skipped.
     /// The directory and every file are opened without following links, and
@@ -457,15 +461,42 @@
       try mutate(["eraseVolume", "free", "none", partition.identifier])
     }
     func resizeContainer(_ macOS: RemovalPartition, to bytes: UInt64, disk: String) throws {
+      guard !effectiveSafetyProbe.hasActiveResizeProcess() else {
+        throw RemovalFailure(message: RemovalText.activeResizeRunning)
+      }
       try requireIdentity(macOS, disk: disk)
-      guard bytes > 0 else {
-        throw RemovalFailure(message: "Invalid APFS container target size.")
+      let liveCeiling = try liveContainerCeiling(for: macOS)
+      guard liveCeiling > 0, liveCeiling < bytes, bytes < macOS.size else {
+        throw RemovalFailure(message: "macOS storage changed before resizing. Removal stopped.")
       }
       try mutate(["apfs", "resizeContainer", macOS.identifier, String(bytes)])
     }
     func growContainer(_ macOS: RemovalPartition, disk: String) throws {
+      guard !effectiveSafetyProbe.hasActiveResizeProcess() else {
+        throw RemovalFailure(message: RemovalText.activeResizeRunning)
+      }
       try requireIdentity(macOS, disk: disk)
       try mutate(["apfs", "resizeContainer", macOS.identifier, "0"])
+    }
+
+    private func liveContainerCeiling(for macOS: RemovalPartition) throws -> UInt64 {
+      let apfs = try plist(["apfs", "list", "-plist"])
+      guard let rawContainers = apfs["Containers"] as? [[String: Any]] else {
+        throw RemovalFailure(message: "macOS storage state could not be verified. Removal stopped.")
+      }
+      let matching = rawContainers.filter { container in
+        guard let stores = container["PhysicalStores"] as? [[String: Any]],
+          stores.count == 1,
+          let store = stores.first
+        else { return false }
+        let dev = store["DeviceIdentifier"] as? String
+        let storeUUID = (store["DiskUUID"] as? String)?.uppercased()
+        return dev == macOS.identifier && storeUUID == macOS.uuid.uppercased()
+      }
+      guard matching.count == 1, let ceiling = try? number(matching[0], "CapacityCeiling") else {
+        throw RemovalFailure(message: "macOS storage state could not be verified. Removal stopped.")
+      }
+      return ceiling
     }
 
     /// Commands take the BSD identifier from the snapshot just validated, after

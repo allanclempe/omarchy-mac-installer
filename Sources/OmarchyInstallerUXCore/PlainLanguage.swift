@@ -213,6 +213,14 @@
       "If macOS storage resize appears stopped"
     public static let resizeExtendedWaitGuidance =
       "If disk activity has stayed flat and the resize appears stopped, restart macOS cleanly from the Apple menu. After restarting, reopen \(windowTitle) and choose Installation → Remove Omarchy… from the menu bar to check the disk layout and reclaim any trapped space (nothing in macOS will be deleted)."
+    public static let relaunchResizeFinishedGuidance =
+      "The disk resize appears to have finished. Choose Check again to inspect the current disk state."
+    public static let relaunchResizeUnverifiableGuidance =
+      "Couldn’t confirm whether the disk resize is still running. Choose Check again to recheck."
+
+    public static func externalResizeExtendedWaitGuidance(storeIdentifier: String) -> String {
+      "The disk resize on \(storeIdentifier) is still running on a non-boot disk. Wait for it to finish, then choose Check again."
+    }
 
     public static func shouldShowResizeEscalation(elapsed: TimeInterval) -> Bool {
       elapsed >= resizeEscalationThresholdSeconds
@@ -554,7 +562,8 @@
       let container = bytes(trapped.containerBytes)
       let partition = bytes(trapped.partitionBytes)
       let trappedText = bytes(trapped.trappedBytes)
-      if trapped.middlePartitionsPresent {
+      switch trapped.topology {
+      case .middlePartitionsPresent:
         return FailureDisplay(
           headline: "macOS storage has \(trappedText) of unreclaimed resize space",
           plainDetail:
@@ -562,6 +571,16 @@
           remedy:
             "If a disk resize just stopped responding, restart macOS first. Inspect the disk layout in Disk Utility or run `diskutil apfs list` before removing an existing installation or reclaiming space."
         )
+      case .unreadable:
+        return FailureDisplay(
+          headline: "macOS storage has \(trappedText) of unreclaimed resize space",
+          plainDetail:
+            "Your macOS APFS container (\(container)) is smaller than its partition (\(partition)), and the installer couldn’t read the full partition map to confirm whether automatic recovery is available. No disk changes were made during this check.",
+          remedy:
+            "Choose Check again to retry, or run `diskutil list` and `diskutil apfs list` to inspect the disk layout before changing partitions."
+        )
+      case .directToRecovery:
+        break
       }
       if trapped.canRecoverViaRemoval {
         return FailureDisplay(
@@ -577,7 +596,7 @@
         plainDetail:
           "Your macOS APFS container (\(container)) is \(trappedText) smaller than its partition (\(partition)). That gap is too small for automatic notch recovery, and no disk changes were made during this check.",
         remedy:
-          "Restart macOS if a resize was recently interrupted, then run `diskutil apfs resizeContainer disk0s2 limits` and share the output with support before retrying installation."
+          "Restart macOS if a resize was recently interrupted, then run `diskutil apfs resizeContainer \(trapped.physicalStoreIdentifier) limits` and share the output with support before retrying installation."
       )
     }
 

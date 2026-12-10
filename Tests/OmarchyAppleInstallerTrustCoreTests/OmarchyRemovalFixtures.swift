@@ -334,6 +334,9 @@
     func requireRebootBeforeTrappedSpaceRecovery(for geometry: TrappedSpaceGeometry) throws {
       try safetyProbe.requireRebootBeforeTrappedSpaceRecovery(for: geometry)
     }
+    func clearTrappedObservation() throws {
+      try safetyProbe.clearTrappedObservation()
+    }
     func snapshot() throws -> RemovalSnapshot {
       snapshotCalls += 1
       return state
