@@ -1417,6 +1417,7 @@ class AsahiStage1Adapter:
         self.store_receipt = None
         self.preflight_complete = False
         self._prepared_target_preflight = None
+        self._clean_abort = None
 
     def preflight(self, plan):
         if self.preflight_complete:
@@ -1679,33 +1680,48 @@ class AsahiStage1Adapter:
             )
         return tuple(rows)
 
-    def _compute_disk_identity_digest(self, snapshot):
-        for row in snapshot:
-            _, is_free, part_type, _, _, part_uuid, container_uuid, _ = row
+    @staticmethod
+    def _snapshot_has_identities(snapshot):
+        for _, is_free, part_type, _, _, part_uuid, container_uuid, _ in snapshot:
             if not is_free and not part_uuid:
-                raise AsahiAdapterError("partition UUID is unavailable")
+                return False
             if not is_free and part_type == "Apple_APFS" and not container_uuid:
-                raise AsahiAdapterError("approved APFS container UUID is unavailable")
-        payload = {
-            "system_disk": self.installer.sys_disk,
-            "partitions": [list(row) for row in snapshot],
-        }
-        canonical = json.dumps(
-            payload,
-            sort_keys=True,
-            separators=(",", ":"),
-        ).encode("utf-8")
-        return "sha256:" + hashlib.sha256(canonical).hexdigest()
+                return False
+        return True
 
-    def disk_identity_digest(self, plan):
-        """Return a canonical digest of live partition & APFS container identities."""
-        self._require_preflight()
-        cached = self._prepared_target_preflight
-        if cached is not None and cached[0] == plan.plan_digest:
-            return cached[2]
-        self._refresh_parts()
-        self._verify_apfs_containers_consistent()
-        return self._compute_disk_identity_digest(self._partition_snapshot())
+    def _check_cur_os_may_mutate_preboot(self):
+        """Return True when upstream Installer.check_cur_os() might run updatePreboot."""
+        cur_os = getattr(self.installer, "cur_os", None)
+        if cur_os is None:
+            return False
+        admin_users = getattr(cur_os, "admin_users", None)
+        if not admin_users or admin_users == ["_mbsetupuser"]:
+            return True
+        sysinfo = getattr(self.installer, "sysinfo", None)
+        boot_mode = getattr(sysinfo, "boot_mode", None)
+        login_user = getattr(sysinfo, "login_user", None)
+        if boot_mode == "macOS":
+            return login_user not in admin_users
+        return boot_mode is None
+
+    def _prove_unchanged_after_refusal(self, pre_mutation_snapshot):
+        if pre_mutation_snapshot is None or not self._snapshot_has_identities(
+            pre_mutation_snapshot
+        ):
+            return False
+        try:
+            self._refresh_parts()
+            self._verify_apfs_containers_consistent()
+            live = self._partition_snapshot()
+        except Exception:
+            return False
+        return self._snapshot_has_identities(live) and live == pre_mutation_snapshot
+
+    def consume_clean_abort(self, stage_name, plan):
+        """Return True once if `stage_name` aborted cleanly with provably unchanged disk."""
+        matched = self._clean_abort == (stage_name, plan.plan_digest)
+        self._clean_abort = None
+        return matched
 
     def _verify_container_capacity(self, part):
         container = getattr(part, "container", None)
@@ -1762,51 +1778,86 @@ class AsahiStage1Adapter:
         else:
             self._find_free_extent(plan)
         snapshot = self._partition_snapshot()
-        self._prepared_target_preflight = (
-            plan.plan_digest,
-            snapshot,
-            self._compute_disk_identity_digest(snapshot),
-        )
+        self._prepared_target_preflight = (plan.plan_digest, snapshot)
 
     def prepare_target(self, plan):
         self._require_preflight()
+        self._clean_abort = None
         preflight_snapshot = self._prepared_target_preflight
         self._prepared_target_preflight = None
-        self.installer.check_cur_os()
-        # Always re-read live partition geometry and APFS container ceilings
-        # after check_cur_os() and immediately before any disk mutation.
-        self._refresh_parts()
-        if (
-            preflight_snapshot is not None
-            and preflight_snapshot[0] == plan.plan_digest
-            and self._partition_snapshot() != preflight_snapshot[1]
-        ):
-            raise AsahiAdapterError("approved disk layout changed before mutation")
-        self._verify_apfs_containers_consistent()
-        if plan.candidate_kind == "resize":
-            source = self._find_partition(
-                name=plan.source_identifier,
-                free=False,
-            )
-            self._verify_container_capacity(source)
-            if source.offset + source.size - plan.length_bytes != plan.offset_bytes:
-                raise AsahiAdapterError("approved source geometry changed")
-            new_size = source.size - plan.length_bytes
-            if new_size < plan.minimum_container_bytes:
-                raise AsahiAdapterError(
-                    "resize would cross the approved minimum"
-                )
-            self.installer.dutil.resizeContainer(source.name, new_size)
+        preboot_may_mutate = self._check_cur_os_may_mutate_preboot()
+        mutation_attempted = False
+        pre_mutation_snapshot = None
+        try:
+            self.installer.check_cur_os()
+            # Always re-read live partition geometry and APFS container ceilings
+            # after check_cur_os() and immediately before any disk mutation.
             self._refresh_parts()
-        free = self._find_free_extent(plan)
-        self.target_part = self.installer.dutil.addPartition(
-            free.name,
-            "apfs",
-            self.osins.name,
-            self.stub_size,
-        )
-        self.installer.part = self.target_part
-        return self._target_evidence(plan)
+            if (
+                preflight_snapshot is not None
+                and preflight_snapshot[0] == plan.plan_digest
+                and self._partition_snapshot() != preflight_snapshot[1]
+            ):
+                raise AsahiAdapterError("approved disk layout changed before mutation")
+            self._verify_apfs_containers_consistent()
+            pre_mutation_snapshot = self._partition_snapshot()
+            if plan.candidate_kind == "resize":
+                source = self._find_partition(
+                    name=plan.source_identifier,
+                    free=False,
+                )
+                self._verify_container_capacity(source)
+                if source.offset + source.size - plan.length_bytes != plan.offset_bytes:
+                    raise AsahiAdapterError("approved source geometry changed")
+                new_size = source.size - plan.length_bytes
+                if new_size < plan.minimum_container_bytes:
+                    raise AsahiAdapterError(
+                        "resize would cross the approved minimum"
+                    )
+                mutation_attempted = True
+                try:
+                    self.installer.dutil.resizeContainer(source.name, new_size)
+                except subprocess.CalledProcessError as error:
+                    if (
+                        not preboot_may_mutate
+                        and error.returncode > 0
+                        and self._prove_unchanged_after_refusal(pre_mutation_snapshot)
+                    ):
+                        self._clean_abort = ("prepare_target", plan.plan_digest)
+                    raise
+                self._refresh_parts()
+            free = self._find_free_extent(plan)
+            if plan.candidate_kind == "free":
+                mutation_attempted = True
+                try:
+                    self.target_part = self.installer.dutil.addPartition(
+                        free.name,
+                        "apfs",
+                        self.osins.name,
+                        self.stub_size,
+                    )
+                except subprocess.CalledProcessError as error:
+                    if (
+                        not preboot_may_mutate
+                        and error.returncode > 0
+                        and self._prove_unchanged_after_refusal(pre_mutation_snapshot)
+                    ):
+                        self._clean_abort = ("prepare_target", plan.plan_digest)
+                    raise
+            else:
+                mutation_attempted = True
+                self.target_part = self.installer.dutil.addPartition(
+                    free.name,
+                    "apfs",
+                    self.osins.name,
+                    self.stub_size,
+                )
+            self.installer.part = self.target_part
+            return self._target_evidence(plan)
+        except Exception:
+            if not preboot_may_mutate and not mutation_attempted:
+                self._clean_abort = ("prepare_target", plan.plan_digest)
+            raise
 
     def install_stub_and_esp(self, plan):
         self._require_preflight()
