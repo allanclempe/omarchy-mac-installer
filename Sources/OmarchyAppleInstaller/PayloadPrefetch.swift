@@ -436,13 +436,36 @@
     }
   }
 
+  /// Best-effort IOKit `NoIdleSleepAssertion` holder used during downloads and
+  /// privileged disk operations. Acquisition logs failures without aborting
+  /// headless/virtualized environments; release retries once on error and
+  /// attempts final cleanup in `deinit` if an assertion ID is still held.
   public final class IOPMInstallerKeepAwake: InstallerKeepAwakeHolding, @unchecked Sendable {
     private let lock = NSLock()
+    private let reason: String
     private var assertionID = IOPMAssertionID(0)
     private var holdCount = 0
     private var hasAssertion = false
 
-    public init() {}
+    public var isAssertionHeld: Bool {
+      lock.withLock { hasAssertion }
+    }
+
+    public init(reason: String = "Omarchy installer downloading") {
+      self.reason = reason
+    }
+
+    deinit {
+      lock.lock()
+      let stillHeld = hasAssertion
+      let id = assertionID
+      hasAssertion = false
+      assertionID = IOPMAssertionID(0)
+      lock.unlock()
+      if stillHeld {
+        _ = IOPMAssertionRelease(id)
+      }
+    }
 
     public func acquire() {
       lock.lock()
@@ -453,10 +476,13 @@
       let created = IOPMAssertionCreateWithName(
         kIOPMAssertionTypeNoIdleSleep as CFString,
         IOPMAssertionLevel(kIOPMAssertionLevelOn),
-        "Omarchy installer downloading" as CFString,
+        reason as CFString,
         &identifier
       )
-      guard created == kIOReturnSuccess else { return }
+      guard created == kIOReturnSuccess else {
+        fputs("IOPMAssertionCreateWithName failed (\(created)) for reason: \(reason)\n", stderr)
+        return
+      }
       assertionID = identifier
       hasAssertion = true
     }
@@ -467,9 +493,16 @@
       guard holdCount > 0 else { return }
       holdCount -= 1
       guard holdCount == 0, hasAssertion else { return }
-      IOPMAssertionRelease(assertionID)
-      hasAssertion = false
-      assertionID = IOPMAssertionID(0)
+      var released = IOPMAssertionRelease(assertionID)
+      if released != kIOReturnSuccess {
+        released = IOPMAssertionRelease(assertionID)
+      }
+      if released == kIOReturnSuccess {
+        hasAssertion = false
+        assertionID = IOPMAssertionID(0)
+      } else {
+        fputs("IOPMAssertionRelease failed (\(released)) for assertion \(assertionID)\n", stderr)
+      }
     }
   }
 

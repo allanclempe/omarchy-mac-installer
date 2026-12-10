@@ -35,16 +35,60 @@
     public let containerSizeBytes: UInt64
     public let containerFreeBytes: UInt64
     public let minimumPreferredSizeBytes: UInt64
+    public let physicalStoreSizeBytes: UInt64
+    public let containerCeilingBytes: UInt64
+
+    public init(
+      containerIdentifier: String,
+      physicalStoreIdentifier: String,
+      isInternal: Bool,
+      containerSizeBytes: UInt64,
+      containerFreeBytes: UInt64,
+      minimumPreferredSizeBytes: UInt64,
+      physicalStoreSizeBytes: UInt64? = nil,
+      containerCeilingBytes: UInt64? = nil
+    ) {
+      self.containerIdentifier = containerIdentifier
+      self.physicalStoreIdentifier = physicalStoreIdentifier
+      self.isInternal = isInternal
+      self.containerSizeBytes = containerSizeBytes
+      self.containerFreeBytes = containerFreeBytes
+      self.minimumPreferredSizeBytes = minimumPreferredSizeBytes
+      self.physicalStoreSizeBytes = physicalStoreSizeBytes ?? containerSizeBytes
+      self.containerCeilingBytes = containerCeilingBytes ?? containerSizeBytes
+    }
 
     public var shrinkableBytes: UInt64 {
-      containerSizeBytes - minimumPreferredSizeBytes
+      containerSizeBytes > minimumPreferredSizeBytes
+        ? containerSizeBytes - minimumPreferredSizeBytes : 0
     }
+
+    public var trappedContainerBytes: UInt64 {
+      physicalStoreSizeBytes > containerCeilingBytes
+        ? physicalStoreSizeBytes - containerCeilingBytes : 0
+    }
+  }
+
+  /// Partition topology between the macOS APFS physical store and Apple Recovery.
+  public enum MacOSTrappedTopology: Equatable, Sendable {
+    /// Standard `[Apple_APFS_ISC, macOS, Apple_APFS_Recovery]` frame with
+    /// `trailingFreeBytes` unallocated directly after macOS before Apple Recovery.
+    case directToRecovery(trailingFreeBytes: UInt64)
+    /// One or more partitions sit strictly between macOS and Apple Recovery.
+    case middlePartitionsPresent
+    /// The partition list parsed cleanly, but the disk frame does not match
+    /// `[Apple_APFS_ISC, macOS, Apple_APFS_Recovery]` (for example an extra
+    /// partition after Apple Recovery or missing ISC/Recovery frame).
+    case unexpectedLayout
+    /// The partition list or partition offsets could not be read.
+    case unreadable
   }
 
   public enum AppleSiliconHostInspectionError: Error, Equatable, Sendable {
     case hardwarePropertyUnavailable(String)
     case invalidHardwareProperty(String)
     case commandFailed(String, Int32)
+    case commandTimedOut(String, TimeInterval)
     case invalidCommandResponse(String)
     case unsafeContainerIdentifier(String)
     case unsupportedStorage(String)
@@ -95,6 +139,84 @@
         fileVaultEnabled: storage.fileVaultEnabled,
         storage: storage.inspection
       )
+    }
+
+    /// Inspects the partition topology between the macOS physical store and
+    /// Apple Recovery on the internal physical disk, including any unallocated
+    /// trailing gap directly after macOS when the three-partition
+    /// `[Apple_APFS_ISC, macOS, Apple_APFS_Recovery]` frame holds.
+    public func trappedTopology(physicalStoreIdentifier: String) -> MacOSTrappedTopology {
+      guard let data = try? commands.run(.internalPhysicalDisks),
+        let list = try? PropertyListSerialization.propertyList(
+          from: data, options: [], format: nil
+        ) as? [String: Any],
+        let disks = list["AllDisksAndPartitions"] as? [[String: Any]]
+      else {
+        return .unreadable
+      }
+      let matchingDisks = disks.filter { disk in
+        guard let partitions = disk["Partitions"] as? [[String: Any]] else { return false }
+        return partitions.contains {
+          ($0["DeviceIdentifier"] as? String) == physicalStoreIdentifier
+        }
+      }
+      guard matchingDisks.count == 1,
+        let partitions = matchingDisks[0]["Partitions"] as? [[String: Any]]
+      else {
+        return .unreadable
+      }
+      guard
+        let macOSIndex = partitions.firstIndex(where: {
+          ($0["DeviceIdentifier"] as? String) == physicalStoreIdentifier
+            && ($0["Content"] as? String) == "Apple_APFS"
+        }),
+        let recoveryIndex = partitions.lastIndex(where: {
+          ($0["Content"] as? String) == "Apple_APFS_Recovery"
+        })
+      else {
+        return .unexpectedLayout
+      }
+      if recoveryIndex > macOSIndex + 1 {
+        return .middlePartitionsPresent
+      }
+      guard partitions.count == 3,
+        macOSIndex == 1,
+        recoveryIndex == 2,
+        (partitions[0]["Content"] as? String) == "Apple_APFS_ISC"
+      else {
+        return .unexpectedLayout
+      }
+      guard let recoveryIdentifier = partitions[2]["DeviceIdentifier"] as? String,
+        let macOSID = APFSVolumeIdentifier(physicalStoreIdentifier),
+        let recoveryID = APFSVolumeIdentifier(recoveryIdentifier),
+        let macOSInfo = partitionInfo(for: macOSID),
+        let recoveryInfo = partitionInfo(for: recoveryID),
+        let macOSOffset = nonBooleanUInt64(macOSInfo["PartitionMapPartitionOffset"]),
+        let macOSSize = nonBooleanUInt64(macOSInfo["Size"]),
+        let recoveryOffset = nonBooleanUInt64(recoveryInfo["PartitionMapPartitionOffset"]),
+        macOSSize <= UInt64.max - macOSOffset,
+        recoveryOffset >= macOSOffset + macOSSize
+      else {
+        return .unreadable
+      }
+      return .directToRecovery(trailingFreeBytes: recoveryOffset - (macOSOffset + macOSSize))
+    }
+
+    private func partitionInfo(for identifier: APFSVolumeIdentifier) -> [String: Any]? {
+      guard let data = try? commands.run(.physicalStoreInfo(identifier)) else {
+        return nil
+      }
+      return try? PropertyListSerialization.propertyList(
+        from: data, options: [], format: nil
+      ) as? [String: Any]
+    }
+
+    private func nonBooleanUInt64(_ raw: Any?) -> UInt64? {
+      guard let number = raw as? NSNumber,
+        CFGetTypeID(number) != CFBooleanGetTypeID()
+      else { return nil }
+      let signed = number.int64Value
+      return signed >= 0 ? UInt64(signed) : nil
     }
 
     private func inspectIdentity() throws -> AppleMacIdentity {
@@ -249,6 +371,8 @@
 
   enum ReadOnlyMacCommand: Equatable, Sendable {
     case rootDiskInfo
+    case physicalStoreInfo(APFSVolumeIdentifier)
+    case internalPhysicalDisks
     case apfsResizeLimits(APFSContainerIdentifier)
     case apfsVolumes(APFSContainerIdentifier)
     case apfsSnapshots(APFSVolumeIdentifier)
@@ -256,7 +380,8 @@
 
     var executableURL: URL {
       switch self {
-      case .rootDiskInfo, .apfsResizeLimits, .apfsVolumes, .apfsSnapshots:
+      case .rootDiskInfo, .physicalStoreInfo, .internalPhysicalDisks, .apfsResizeLimits,
+        .apfsVolumes, .apfsSnapshots:
         URL(fileURLWithPath: "/usr/sbin/diskutil")
       case .powerSource:
         URL(fileURLWithPath: "/usr/bin/pmset")
@@ -267,6 +392,10 @@
       switch self {
       case .rootDiskInfo:
         ["info", "-plist", "/"]
+      case .physicalStoreInfo(let store):
+        ["info", "-plist", store.rawValue]
+      case .internalPhysicalDisks:
+        ["list", "-plist", "internal", "physical"]
       case .apfsResizeLimits(let container):
         ["apfs", "resizeContainer", container.rawValue, "limits", "-plist"]
       case .apfsVolumes(let container):
@@ -282,6 +411,10 @@
       switch self {
       case .rootDiskInfo:
         "diskutil-info-root"
+      case .physicalStoreInfo:
+        "diskutil-info-physical-store"
+      case .internalPhysicalDisks:
+        "diskutil-list-internal-physical"
       case .apfsResizeLimits:
         "diskutil-apfs-resize-limits"
       case .apfsVolumes:
@@ -336,29 +469,40 @@
   }
 
   struct FoundationReadOnlyMacCommandRunner: ReadOnlyMacCommandRunning {
+    static let defaultTimeout: TimeInterval = 120
+
+    let timeout: TimeInterval
+
+    init(timeout: TimeInterval = defaultTimeout) {
+      self.timeout = timeout
+    }
+
     func run(_ command: ReadOnlyMacCommand) throws -> Data {
-      let process = Process()
-      let output = Pipe()
-      let error = Pipe()
-      process.executableURL = command.executableURL
-      process.arguments = command.arguments
-      process.standardOutput = output
-      process.standardError = error
+      try runExecutable(
+        command.executableURL.path,
+        arguments: command.arguments,
+        auditName: command.auditName
+      )
+    }
 
-      try process.run()
-      let outputData = output.fileHandleForReading.readDataToEndOfFile()
-      _ = error.fileHandleForReading.readDataToEndOfFile()
-      process.waitUntilExit()
-
-      guard process.terminationReason == .exit,
-        process.terminationStatus == 0
-      else {
-        throw AppleSiliconHostInspectionError.commandFailed(
-          command.auditName,
-          process.terminationStatus
+    func runExecutable(
+      _ executablePath: String,
+      arguments: [String],
+      auditName: String
+    ) throws -> Data {
+      do {
+        return try BoundedProcessRunner.run(
+          executable: executablePath,
+          arguments: arguments,
+          timeout: timeout
         )
+      } catch BoundedProcessError.timedOut(let limit) {
+        throw AppleSiliconHostInspectionError.commandTimedOut(auditName, limit)
+      } catch BoundedProcessError.nonZeroExit(let status, _) {
+        throw AppleSiliconHostInspectionError.commandFailed(auditName, status)
+      } catch {
+        throw AppleSiliconHostInspectionError.invalidCommandResponse(auditName)
       }
-      return outputData
     }
   }
 
@@ -383,7 +527,7 @@
       guard let stores = root["APFSPhysicalStores"] as? [[String: Any]],
         stores.count == 1,
         let physicalStore = stores[0]["APFSPhysicalStore"] as? String,
-        APFSVolumeIdentifier(physicalStore) != nil
+        let physicalStoreID = APFSVolumeIdentifier(physicalStore)
       else {
         throw AppleSiliconHostInspectionError.invalidCommandResponse(
           "diskutil-info-root.APFSPhysicalStores"
@@ -394,13 +538,39 @@
         try commands.run(.apfsResizeLimits(container)),
         command: "diskutil-apfs-resize-limits"
       )
+      let apfsList = try propertyList(
+        try commands.run(.apfsVolumes(container)),
+        command: "diskutil-apfs-list"
+      )
+      guard let listedContainers = apfsList["Containers"] as? [[String: Any]],
+        let matchingContainer = listedContainers.first(where: {
+          ($0["ContainerReference"] as? String) == container.rawValue
+        })
+      else {
+        throw AppleSiliconHostInspectionError.invalidCommandResponse(
+          "diskutil-apfs-list.Containers"
+        )
+      }
+      let containerCeiling = try unsignedInteger("CapacityCeiling", in: matchingContainer)
+
+      let physicalStoreInfo = try propertyList(
+        try commands.run(.physicalStoreInfo(physicalStoreID)),
+        command: "diskutil-info-physical-store"
+      )
+      let physicalStoreSize = try unsignedInteger("Size", in: physicalStoreInfo)
+
       let size = try unsignedInteger("APFSContainerSize", in: root)
       let free = try unsignedInteger("APFSContainerFree", in: root)
       let minimum = try unsignedInteger("MinimumSizePreferred", in: limits)
       let isInternal = try boolean("Internal", in: root)
       let fileVault = try boolean("FileVault", in: root)
 
-      guard size > 0, free <= size, minimum <= size else {
+      let isTrapped = physicalStoreSize > containerCeiling
+      let maxAllowedMinimum = isTrapped ? max(size, physicalStoreSize) : size
+      guard size > 0, containerCeiling > 0, physicalStoreSize > 0,
+        physicalStoreSize >= containerCeiling,
+        free <= size, minimum <= maxAllowedMinimum
+      else {
         throw AppleSiliconHostInspectionError.unsupportedStorage(
           "invalid-apfs-size-relationship"
         )
@@ -413,7 +583,9 @@
           isInternal: isInternal,
           containerSizeBytes: size,
           containerFreeBytes: free,
-          minimumPreferredSizeBytes: minimum
+          minimumPreferredSizeBytes: minimum,
+          physicalStoreSizeBytes: physicalStoreSize,
+          containerCeilingBytes: containerCeiling
         ),
         fileVaultEnabled: fileVault,
         isInternal: isInternal
@@ -452,7 +624,10 @@
       _ key: String,
       in values: [String: Any]
     ) throws -> UInt64 {
-      guard let value = values[key] as? NSNumber else {
+      guard let value = values[key] as? NSNumber,
+        CFGetTypeID(value) != CFBooleanGetTypeID(),
+        value.int64Value >= 0
+      else {
         throw AppleSiliconHostInspectionError.invalidCommandResponse(
           "diskutil.\(key)"
         )

@@ -5,11 +5,100 @@
   /// structure; names are only reported. Files on the installation then have
   /// to confirm it (RemovalEvidence) before a plan exists.
   enum RemovalLayout {
-    case freeSpace(macOS: RemovalPartition, target: UInt64)
-    case installation(RemovalInstallation, macOS: RemovalPartition, target: UInt64)
+    case freeSpace(macOS: RemovalPartition, target: UInt64, trappedCeiling: UInt64? = nil)
+    case trappedSpace(
+      macOS: RemovalPartition, containerCeiling: UInt64, notchBytes: UInt64, target: UInt64)
+    case installation(
+      RemovalInstallation, macOS: RemovalPartition, target: UInt64,
+      trappedCeiling: UInt64? = nil)
 
     static let minimumFreeSpace: UInt64 = 1 << 30
+    /// Minimum Step 1 GPT notch delta (2x macOS APFS's empirical 16 MiB
+    /// `-69742` minimum resize quantum).
+    static let minimumTrappedNotchDelta: UInt64 = 32 << 20
+    /// Minimum verified gap before Apple Recovery after a tight-free-space Step 1
+    /// notch so Step 2 (`resizeContainer <store> 0`) stays above `-69742`.
+    static let minimumVerifiedNotchGap: UInt64 = 16 << 20
+    /// Minimum headroom buffer between `P - notch` and `CapacityFree` so
+    /// `storagekitd`'s shrink-delta free-space check (`-69605`) does not trip.
+    static let minimumNotchFreeSpaceMargin: UInt64 = 32 << 20
+    static let notchAlignmentBytes: UInt64 = 1 << 20
+    /// Prefer 2 GiB then 1 GiB when container free space allows (leaving >= 1 GiB
+    /// GPT headroom so an interrupted Step 2 stays discoverable as `.freeSpace`
+    /// and a post-Step-1 retry can still strictly grow). On macOS,
+    /// `diskutil apfs resizeContainer` checks `shrinkDelta = P - target` against
+    /// `CapacityFree` even when `target > CapacityCeiling` (`-69605` when
+    /// `P - target > CapacityFree`), and rejects deltas <= 12 MiB (`-69742`).
+    /// Stepping down to 32 MiB recovers trapped containers even when free space
+    /// inside macOS is tight or `P - C` is between 32 MiB and 1 GiB.
+    static let preferredTrappedNotchDeltas: [UInt64] = [
+      2 << 30, 1 << 30, 512 << 20, 256 << 20, 128 << 20, 64 << 20, 32 << 20,
+    ]
     static let memberGap: UInt64 = 16 << 20
+
+    /// Returns true when `containerFreeBytes` has enough headroom above
+    /// `actualDelta` (`actualDelta + max(actualDelta / 4, 32 MiB)`) to avoid
+    /// macOS `storagekitd`'s `-69605` shrink-delta free-space check.
+    static func hasFreeSpaceMargin(
+      forNotchDelta actualDelta: UInt64,
+      containerFreeBytes: UInt64
+    ) -> Bool {
+      guard actualDelta >= minimumTrappedNotchDelta else { return false }
+      let margin = max(actualDelta / 4, minimumNotchFreeSpaceMargin)
+      let requiredFree = actualDelta.addingReportingOverflow(margin)
+      return !requiredFree.overflow && requiredFree.partialValue <= containerFreeBytes
+    }
+
+    /// Computes a strictly grow-only Step 1 target size (`containerCeiling <
+    /// notch < partitionSize`, aligned down to 1 MiB) for reclaiming trapped APFS
+    /// space. When `containerFreeBytes` is provided, skips any delta whose
+    /// `P - notch` would come too close to `CapacityFree` and trip Apple's
+    /// `-69605` check. Returns `nil` when no safe grow-only notch exists.
+    static func trappedSpaceNotchBytes(
+      partitionSize: UInt64,
+      containerCeiling: UInt64,
+      containerFreeBytes: UInt64? = nil
+    ) -> UInt64? {
+      guard partitionSize > containerCeiling else { return nil }
+      for delta in preferredTrappedNotchDeltas {
+        guard partitionSize > delta else { continue }
+        let aligned = ((partitionSize - delta) / notchAlignmentBytes) * notchAlignmentBytes
+        let actualDelta = partitionSize - aligned
+        guard aligned > containerCeiling,
+          actualDelta >= minimumTrappedNotchDelta
+        else {
+          continue
+        }
+        if let containerFreeBytes,
+          !hasFreeSpaceMargin(forNotchDelta: actualDelta, containerFreeBytes: containerFreeBytes)
+        {
+          continue
+        }
+        return aligned
+      }
+      return nil
+    }
+
+    /// Single source of truth for whether a trapped-space notch is blocked solely
+    /// by low `CapacityFree` (a geometric notch exists, but `containerFreeBytes`
+    /// is too tight to satisfy `hasFreeSpaceMargin`).
+    static func isTrappedNotchBlockedByLowFreeSpace(
+      partitionSize: UInt64,
+      containerCeiling: UInt64,
+      containerFreeBytes: UInt64?
+    ) -> Bool {
+      guard let containerFreeBytes else { return false }
+      return trappedSpaceNotchBytes(
+        partitionSize: partitionSize,
+        containerCeiling: containerCeiling,
+        containerFreeBytes: containerFreeBytes
+      ) == nil
+        && trappedSpaceNotchBytes(
+          partitionSize: partitionSize,
+          containerCeiling: containerCeiling,
+          containerFreeBytes: nil
+        ) != nil
+    }
     // asahi-installer's STUB_SIZE is 2,499,805,184 bytes; a stub on macOS 26
     // firmware (the MacBook Neo) is 5,999,951,872.
     static let stubSizes: [ClosedRange<UInt64>] = [
@@ -17,7 +106,10 @@
     ]
     static let maximumESP: UInt64 = 1 << 30
 
-    static func recognize(_ snapshot: RemovalSnapshot) throws -> RemovalLayout {
+    static func recognize(
+      _ snapshot: RemovalSnapshot,
+      allowsVerifiedTightNotchGap: (RemovalPartition, UInt64) -> Bool = { _, _ in false }
+    ) throws -> RemovalLayout {
       let parts = snapshot.partitions.sorted { $0.offset < $1.offset }
       guard !parts.isEmpty, parts.count <= 32,
         Set(parts.map(\.uuid)).count == parts.count,
@@ -38,14 +130,48 @@
       }
       let macOS = parts[1]
       let recovery = parts[parts.count - 1]
+      if let ceiling = snapshot.macOSContainerCeiling {
+        guard ceiling > 0, ceiling <= macOS.size else {
+          throw RemovalFailure(message: RemovalText.inconsistent(parts, snapshot))
+        }
+      }
       let target = recovery.offset - macOS.offset
       let middle = Array(parts[2..<(parts.count - 1)])
       if middle.isEmpty {
         let gap = recovery.offset - macOS.end
-        guard gap >= minimumFreeSpace else {
-          throw RemovalFailure(message: RemovalText.nothingFound(gap: gap))
+        let trappedCeiling = snapshot.macOSContainerCeiling.flatMap { $0 < macOS.size ? $0 : nil }
+        if gap >= minimumFreeSpace
+          || (trappedCeiling == nil && gap >= minimumVerifiedNotchGap
+            && allowsVerifiedTightNotchGap(macOS, target))
+        {
+          return .freeSpace(macOS: macOS, target: target, trappedCeiling: trappedCeiling)
         }
-        return .freeSpace(macOS: macOS, target: target)
+        if let ceiling = trappedCeiling {
+          guard
+            let notch = trappedSpaceNotchBytes(
+              partitionSize: macOS.size,
+              containerCeiling: ceiling,
+              containerFreeBytes: snapshot.macOSContainerFree
+            )
+          else {
+            throw RemovalFailure(
+              message: RemovalText.trappedSpaceTooSmall(
+                trapped: macOS.size - ceiling,
+                partition: macOS.size,
+                ceiling: ceiling,
+                containerFree: snapshot.macOSContainerFree,
+                storeIdentifier: macOS.identifier
+              )
+            )
+          }
+          return .trappedSpace(
+            macOS: macOS,
+            containerCeiling: ceiling,
+            notchBytes: notch,
+            target: target
+          )
+        }
+        throw RemovalFailure(message: RemovalText.nothingFound(gap: gap))
       }
 
       let stranded = strandedFreeSpace(middle: middle, recovery: recovery)
@@ -70,11 +196,12 @@
       let stub = middle[0]
       let container = snapshot.containers.first { $0.storeUUID == stub.uuid }!
       let system = container.volumes.first { $0.roles == ["System"] }!
+      let trappedCeiling = snapshot.macOSContainerCeiling.flatMap { $0 < macOS.size ? $0 : nil }
       return .installation(
         RemovalInstallation(
           name: system.name, stub: stub, system: system, esp: middle[1],
           linux: Array(middle.dropFirst(2))),
-        macOS: macOS, target: target)
+        macOS: macOS, target: target, trappedCeiling: trappedCeiling)
     }
 
     enum Kind: Equatable { case stub, stubWithUnknownVolumes, esp, linux, otherSystem, foreign }
@@ -674,6 +801,42 @@
 
     static func growthLimited(free: UInt64, limit: UInt64) -> String {
       "\(size(free)) directly after macOS is unallocated, but macOS reports it can only grow to \(size(limit)). Nothing was changed."
+    }
+
+    static let activeResizeRunning =
+      "A macOS APFS disk resize is still running in the background, or its status couldn’t be verified. Wait for any disk resize to finish (or check Activity Monitor / contact support if it appears stuck) before opening Remove Omarchy. Nothing was changed."
+
+    static let activeResizeRunningStopped =
+      "Another macOS APFS disk resize started or couldn’t be verified before this step could run."
+
+    static let restartRequiredBeforeTrappedSpaceRecovery =
+      "Restart your Mac before reclaiming trapped space so macOS’s storage service starts cleanly. This layout has been recorded; reopen Remove Omarchy after restarting. Nothing was changed."
+
+    static let restartObservationExpiredReopenReview =
+      "Your earlier trapped-space review expired or changed before recovery started. Close this window and reopen Remove Omarchy to record the layout before restarting macOS."
+
+    static let rebootStateUnverifiable =
+      "The installer couldn’t verify whether this Mac was restarted since the last installation attempt. Restart your Mac and try again. Nothing was changed."
+
+    static func trappedSpaceTooSmall(
+      trapped: UInt64,
+      partition: UInt64,
+      ceiling: UInt64,
+      containerFree: UInt64? = nil,
+      storeIdentifier: String = "disk0s2"
+    ) -> String {
+      if let containerFree,
+        RemovalLayout.isTrappedNotchBlockedByLowFreeSpace(
+          partitionSize: partition,
+          containerCeiling: ceiling,
+          containerFreeBytes: containerFree
+        )
+      {
+        return
+          "No Omarchy installation was found. Your macOS APFS container (\(size(ceiling))) has \(size(trapped)) of trapped space inside its \(size(partition)) partition, but only \(size(containerFree)) is currently free inside macOS — too low for macOS to start automatic two-step recovery. Free at least 200 MB in macOS and reopen Remove Omarchy, or run `diskutil apfs resizeContainer \(storeIdentifier) limits` and share the output with support. Nothing was changed."
+      }
+      return
+        "No Omarchy installation was found. Your macOS APFS container (\(size(ceiling))) is \(size(trapped)) smaller than its partition (\(size(partition))), which is too small for automatic notch recovery. Run `diskutil apfs resizeContainer \(storeIdentifier) limits` and share the output with support. Nothing was changed."
     }
 
     /// The plan line's detail: what the Mac starts up from before removal.

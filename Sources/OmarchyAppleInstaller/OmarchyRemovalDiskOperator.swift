@@ -40,6 +40,52 @@
     var installJournals: URL?
     var readInterruptedInstalls: @Sendable (URL) -> [RemovalInterruptedInstall] =
       Self.interruptedInstalls(in:)
+    var safetyProbe: (any RemovalHostSafetyProbing)?
+
+    private var effectiveSafetyProbe: any RemovalHostSafetyProbing {
+      safetyProbe
+        ?? SystemRemovalHostSafetyProbe(
+          workingDirectory: installJournals?.deletingLastPathComponent()
+        )
+    }
+
+    func hasActiveResizeProcess() -> Bool {
+      effectiveSafetyProbe.hasActiveResizeProcess()
+    }
+
+    func requireRebootBeforeTrappedSpaceRecovery(
+      for geometry: TrappedSpaceGeometry,
+      allowRecordingObservation: Bool
+    ) throws {
+      try effectiveSafetyProbe.requireRebootBeforeTrappedSpaceRecovery(
+        for: geometry,
+        allowRecordingObservation: allowRecordingObservation
+      )
+    }
+
+    func clearTrappedObservation() throws {
+      try effectiveSafetyProbe.clearTrappedObservation()
+    }
+
+    func recordInterruptedTightNotch(_ checkpoint: InterruptedTightNotchCheckpoint) throws {
+      try effectiveSafetyProbe.recordInterruptedTightNotch(checkpoint)
+    }
+
+    func clearInterruptedTightNotch() throws {
+      try effectiveSafetyProbe.clearInterruptedTightNotch()
+    }
+
+    func interruptedTightNotchState(
+      macOS: RemovalPartition,
+      target: UInt64,
+      in snapshot: RemovalSnapshot
+    ) -> InterruptedTightNotchMatchState {
+      effectiveSafetyProbe.interruptedTightNotchState(
+        macOS: macOS,
+        target: target,
+        in: snapshot
+      )
+    }
 
     /// Every journal there of an install that stopped before writing asahi/ on
     /// its ESP. Unreadable or unsuitable records prove nothing and are skipped.
@@ -152,6 +198,8 @@
       guard let rawContainers = apfs["Containers"] as? [[String: Any]] else { throw invalid() }
       var containers = [RemovalContainer]()
       var rootUUID: String?
+      var macOSContainerCeiling: UInt64?
+      var macOSContainerFree: UInt64?
       for raw in rawContainers {
         guard let physicalStores = raw["PhysicalStores"] as? [[String: Any]] else {
           throw invalid()
@@ -171,7 +219,14 @@
             group: groups[volumeUUID], identifier: try string(item, "DeviceIdentifier"))
         }.sorted { $0.uuid < $1.uuid }
         let containerUUID = try uuid(raw, "APFSContainerUUID")
-        if raw["ContainerReference"] as? String == rootReference { rootUUID = containerUUID }
+        if raw["ContainerReference"] as? String == rootReference {
+          rootUUID = containerUUID
+          let ceiling = try number(raw, "CapacityCeiling")
+          let free = try number(raw, "CapacityFree")
+          guard ceiling > 0, free <= ceiling else { throw invalid() }
+          macOSContainerCeiling = ceiling
+          macOSContainerFree = free
+        }
         containers.append(
           RemovalContainer(uuid: containerUUID, storeUUID: matching[0].uuid, volumes: parsed))
       }
@@ -180,7 +235,9 @@
         disk: disk, devicePath: try string(diskInfo, "DeviceTreePath"),
         diskSize: try number(diskInfo, "Size"), macOSStoreUUID: try uuid(physical, "DiskUUID"),
         macOSContainerUUID: rootUUID, partitions: parts,
-        containers: containers.sorted { $0.uuid < $1.uuid })
+        containers: containers.sorted { $0.uuid < $1.uuid },
+        macOSContainerCeiling: macOSContainerCeiling,
+        macOSContainerFree: macOSContainerFree)
     }
 
     /// Volume UUID → volume-group UUID. A volume listed in two groups is invalid.
@@ -369,7 +426,11 @@
     func setMacOSStartup(
       _ snapshot: RemovalSnapshot, nextOnly: Bool, authorization: MachineOwnerAuthorization
     ) throws {
-      _ = try bootedGroup(snapshot)
+      try preCommand {
+        try requireNoActiveResize()
+        _ = try bootedGroup(snapshot)
+        try requireNoActiveResize()
+      }
       let arguments =
         ["--mount", "/", "--setBoot"] + (nextOnly ? ["--nextonly"] : [])
         + ["--user", authorization.username, "--stdinpass"]
@@ -420,22 +481,134 @@
     }
 
     func growLimit(_ macOS: RemovalPartition, disk: String) throws -> UInt64 {
+      try requireNoActiveResize()
       try requireIdentity(macOS, disk: disk)
+      try requireNoActiveResize()
       let limits = try plist(["apfs", "resizeContainer", macOS.identifier, "limits", "-plist"])
       return try number(limits, "MaximumSize")
     }
 
     func deleteContainer(_ stub: RemovalPartition, disk: String) throws {
-      try requireIdentity(stub, disk: disk)
+      try preCommand {
+        try requireNoActiveResize()
+        try requireIdentity(stub, disk: disk)
+        try requireNoActiveResize()
+      }
       try mutate(["apfs", "deleteContainer", stub.identifier])
     }
     func erasePartition(_ partition: RemovalPartition, disk: String) throws {
-      try requireIdentity(partition, disk: disk)
+      try preCommand {
+        try requireNoActiveResize()
+        try requireIdentity(partition, disk: disk)
+        try requireNoActiveResize()
+      }
       try mutate(["eraseVolume", "free", "none", partition.identifier])
     }
-    func growContainer(_ macOS: RemovalPartition, disk: String) throws {
-      try requireIdentity(macOS, disk: disk)
+    func resizeContainer(
+      _ macOS: RemovalPartition,
+      expectedContainerUUID: String,
+      expectedCeiling: UInt64,
+      to bytes: UInt64,
+      disk: String
+    ) throws {
+      try preCommand {
+        try requireNoActiveResize()
+        try requireIdentity(macOS, disk: disk)
+        try requireNoActiveResize()
+        let live = try liveContainerState(for: macOS)
+        guard !expectedContainerUUID.isEmpty,
+          live.uuid.uppercased() == expectedContainerUUID.uppercased(),
+          live.ceiling == expectedCeiling,
+          live.ceiling > 0,
+          live.ceiling < bytes,
+          bytes < macOS.size
+        else {
+          throw RemovalFailure(message: "macOS storage changed before resizing. Removal stopped.")
+        }
+        let actualDelta = macOS.size - bytes
+        guard
+          RemovalLayout.hasFreeSpaceMargin(
+            forNotchDelta: actualDelta,
+            containerFreeBytes: live.free
+          )
+        else {
+          throw RemovalFailure(
+            message:
+              "macOS free space dropped below the required safety margin before resizing. Close this window and review removal again."
+          )
+        }
+        try requireNoActiveResize()
+      }
+      try mutate(["apfs", "resizeContainer", macOS.identifier, String(bytes)])
+    }
+    func growContainer(
+      _ macOS: RemovalPartition,
+      expectedContainerUUID: String,
+      expectedCeiling: UInt64?,
+      disk: String
+    ) throws {
+      try preCommand {
+        try requireNoActiveResize()
+        try requireIdentity(macOS, disk: disk)
+        try requireNoActiveResize()
+        let live = try liveContainerState(for: macOS)
+        guard !expectedContainerUUID.isEmpty,
+          live.uuid.uppercased() == expectedContainerUUID.uppercased()
+        else {
+          throw RemovalFailure(message: "macOS storage changed before resizing. Removal stopped.")
+        }
+        if let expectedCeiling, live.ceiling != expectedCeiling {
+          throw RemovalFailure(message: "macOS storage changed before resizing. Removal stopped.")
+        }
+        try requireNoActiveResize()
+      }
       try mutate(["apfs", "resizeContainer", macOS.identifier, "0"])
+    }
+
+    private func requireNoActiveResize() throws {
+      guard !effectiveSafetyProbe.hasActiveResizeProcess() else {
+        throw RemovalFailure(message: RemovalText.activeResizeRunning)
+      }
+    }
+
+    /// Wraps read-only mutation-boundary checks that run strictly before
+    /// spawning `diskutil`, tagging any refusal with `refusedBeforeCommand`.
+    private func preCommand<T>(_ work: () throws -> T) throws -> T {
+      do {
+        return try work()
+      } catch var failure as RemovalFailure {
+        failure.refusedBeforeCommand = true
+        throw failure
+      } catch {
+        throw RemovalFailure(message: error.localizedDescription, refusedBeforeCommand: true)
+      }
+    }
+
+    private func liveContainerState(
+      for macOS: RemovalPartition
+    ) throws -> (uuid: String, ceiling: UInt64, free: UInt64) {
+      let apfs = try plist(["apfs", "list", "-plist"])
+      guard let rawContainers = apfs["Containers"] as? [[String: Any]] else {
+        throw RemovalFailure(message: "macOS storage state could not be verified. Removal stopped.")
+      }
+      let matching = rawContainers.filter { container in
+        guard let stores = container["PhysicalStores"] as? [[String: Any]],
+          stores.count == 1,
+          let store = stores.first
+        else { return false }
+        let dev = store["DeviceIdentifier"] as? String
+        let storeUUID = (store["DiskUUID"] as? String)?.uppercased()
+        return dev == macOS.identifier && storeUUID == macOS.uuid.uppercased()
+      }
+      guard matching.count == 1,
+        let containerUUID = try? uuid(matching[0], "APFSContainerUUID"),
+        let ceiling = try? number(matching[0], "CapacityCeiling"),
+        let free = try? number(matching[0], "CapacityFree"),
+        free <= ceiling
+      else {
+        throw RemovalFailure(message: "macOS storage state could not be verified. Removal stopped.")
+      }
+      return (containerUUID, ceiling, free)
     }
 
     /// Commands take the BSD identifier from the snapshot just validated, after
@@ -480,54 +653,24 @@
     static func systemRun(_ executable: String, _ arguments: [String], timeout: Int? = nil)
       throws -> Data
     {
-      let limit = 8 * 1_024 * 1_024
-      let process = Process()
-      process.executableURL = URL(fileURLWithPath: executable)
-      process.arguments = arguments
-      process.environment = ["PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "LC_ALL": "C"]
-      let outputPipe = Pipe()
-      let errorPipe = Pipe()
-      process.standardOutput = outputPipe
-      process.standardError = errorPipe
-      process.standardInput = FileHandle.nullDevice
-      let output = BoundedStandardErrorCollector(limit: limit)
-      let errors = BoundedStandardErrorCollector(limit: 16_384)
       do {
-        try output.start(reading: outputPipe.fileHandleForReading)
-        try errors.start(reading: errorPipe.fileHandleForReading)
-      } catch {
+        return try BoundedProcessRunner.run(
+          executable: executable,
+          arguments: arguments,
+          timeout: timeout.map(TimeInterval.init)
+        )
+      } catch BoundedProcessError.setupFailed {
         throw RemovalFailure(message: "macOS could not start the disk operation.")
-      }
-      defer {
-        output.cancel()
-        errors.cancel()
-      }
-      let exited = DispatchSemaphore(value: 0)
-      process.terminationHandler = { _ in exited.signal() }
-      try process.run()
-      if let timeout {
-        if exited.wait(timeout: .now() + .seconds(timeout)) == .timedOut {
-          process.terminate()
-          _ = exited.wait(timeout: .now() + 5)
-          throw RemovalFailure(
-            message: "macOS didn’t finish the disk operation within \(timeout) seconds.")
-        }
-      } else {
-        exited.wait()
-      }
-      let result = output.finish()
-      guard process.terminationReason == .exit, process.terminationStatus == 0 else {
-        let said = String(decoding: errors.finish().data, as: UTF8.self)
-          .split(whereSeparator: \.isNewline)
-          .map { $0.trimmingCharacters(in: .whitespaces) }.last { !$0.isEmpty }
+      } catch BoundedProcessError.timedOut {
         throw RemovalFailure(
-          message: "macOS could not complete the disk operation (code \(process.terminationStatus))"
+          message: "macOS didn’t finish the disk operation within \(timeout ?? 0) seconds.")
+      } catch BoundedProcessError.nonZeroExit(let status, let said) {
+        throw RemovalFailure(
+          message: "macOS could not complete the disk operation (code \(status))"
             + (said.map { ": \($0.prefix(300))" } ?? "."))
-      }
-      guard !result.truncated else {
+      } catch BoundedProcessError.outputTruncated {
         throw RemovalFailure(message: "The disk response was too large.")
       }
-      return result.data
     }
     static func privateMountPoint() throws -> URL {
       var template = Array(
@@ -548,7 +691,10 @@
       return result.uuidString
     }
     private func number(_ value: [String: Any], _ key: String) throws -> UInt64 {
-      guard let result = value[key] as? NSNumber, result.int64Value >= 0 else { throw invalid() }
+      guard let result = value[key] as? NSNumber,
+        CFGetTypeID(result as CFTypeRef) != CFBooleanGetTypeID(),
+        result.int64Value >= 0
+      else { throw invalid() }
       return result.uint64Value
     }
     private func invalid() -> RemovalFailure {

@@ -32,6 +32,12 @@
 
     func cancelReplacement(token: String, reply: @escaping @Sendable () -> Void)
 
+    /// Returns an anonymous listener endpoint hosted by this live helper
+    /// process, or nil if the helper is retiring. Unlike a Mach service name,
+    /// an anonymous endpoint cannot reconnect to a replacement process if the
+    /// verified peer exits.
+    func removalEndpoint(reply: @escaping @Sendable (NSXPCListenerEndpoint?) -> Void)
+
     func removal(
       ticket: String, confirmation: String, machineOwner: String, password: Data,
       reply: @escaping @Sendable (Data?, NSError?) -> Void
@@ -77,6 +83,10 @@
     /// nothing in it may decide trust, and the summary is untrusted text.
     case engineFailed(EngineFailureNotice)
     case emptyResponse
+    /// The live XPC peer failed the client's code-signing requirement
+    /// (`NSXPCConnectionCodeSigningRequirementFailure`, Cocoa error 4102)
+    /// before the request was handed over. Nothing started.
+    case peerCodeSigningMismatch
     /// The request was never handed to the helper: it didn't answer before
     /// sending, or no connection could be made. Nothing started.
     case notSubmitted
@@ -88,11 +98,30 @@
     private let machServiceName: String
     private let helperCodeSigningRequirement: String
     private let journalProgress: (@Sendable (Data) -> Void)?
+    private let requireDirectRemovalEndpoint: Bool
+    private let connectionFactory: (@Sendable () -> NSXPCConnection)?
 
     public init(
       machServiceName: String,
       helperCodeSigningRequirement: String,
-      journalProgress: (@Sendable (Data) -> Void)? = nil
+      journalProgress: (@Sendable (Data) -> Void)? = nil,
+      requireDirectRemovalEndpoint: Bool = false
+    ) throws {
+      try self.init(
+        machServiceName: machServiceName,
+        helperCodeSigningRequirement: helperCodeSigningRequirement,
+        journalProgress: journalProgress,
+        requireDirectRemovalEndpoint: requireDirectRemovalEndpoint,
+        connectionFactory: nil
+      )
+    }
+
+    init(
+      machServiceName: String,
+      helperCodeSigningRequirement: String,
+      journalProgress: (@Sendable (Data) -> Void)? = nil,
+      requireDirectRemovalEndpoint: Bool = false,
+      connectionFactory: (@Sendable () -> NSXPCConnection)?
     ) throws {
       guard Self.isMachServiceName(machServiceName) else {
         throw EngineXPCSubmissionError.invalidMachServiceName
@@ -107,20 +136,39 @@
       self.machServiceName = machServiceName
       self.helperCodeSigningRequirement = helperCodeSigningRequirement
       self.journalProgress = journalProgress
+      self.requireDirectRemovalEndpoint = requireDirectRemovalEndpoint
+      self.connectionFactory = connectionFactory
     }
 
     /// A privileged connection to the helper, pinned to its code-signing
     /// requirement; each call gets its own so a dead one never lingers.
     private func makeConnection() -> NSXPCConnection {
-      let connection = NSXPCConnection(
-        machServiceName: machServiceName,
-        options: .privileged
-      )
+      let connection =
+        connectionFactory?()
+        ?? NSXPCConnection(
+          machServiceName: machServiceName,
+          options: .privileged
+        )
       connection.remoteObjectInterface = NSXPCInterface(
         with: ClosedEngineXPCService.self
       )
       connection.setCodeSigningRequirement(helperCodeSigningRequirement)
       return connection
+    }
+
+    private func makeEndpointConnection(_ endpoint: NSXPCListenerEndpoint) -> NSXPCConnection {
+      let connection = NSXPCConnection(listenerEndpoint: endpoint)
+      connection.remoteObjectInterface = NSXPCInterface(
+        with: ClosedEngineXPCService.self
+      )
+      connection.setCodeSigningRequirement(helperCodeSigningRequirement)
+      return connection
+    }
+
+    private static func isCodeSigningFailure(_ error: any Error) -> Bool {
+      let nsError = error as NSError
+      return nsError.domain == NSCocoaErrorDomain
+        && nsError.code == NSXPCConnectionCodeSigningRequirementFailure
     }
 
     /// Confirms the helper answers before any credentials or package are
@@ -342,31 +390,164 @@
       ticket: OmarchyRemovalTicket? = nil, confirmation: String = "",
       authorization: MachineOwnerAuthorization? = nil
     ) async throws -> OmarchyRemovalReply {
-      // Failures before the request is handed over mean nothing started, and
-      // are told apart from a reply lost after sending.
-      do {
-        try await ping()
-      } catch {
-        throw EngineXPCSubmissionError.notSubmitted
+      // Authenticate the live peer BEFORE sending credentials, then send
+      // `removal` on a connection bound to that verified peer. When
+      // `requireDirectRemovalEndpoint` is enabled, acquire the peer's anonymous
+      // listener endpoint first: unlike a Mach service name, an anonymous
+      // endpoint dies permanently in the kernel if that peer exits and can
+      // never reconnect to a replacement daemon.
+      let connection: NSXPCConnection
+      if requireDirectRemovalEndpoint {
+        let directEndpoint = try await requestRemovalEndpoint()
+        connection = makeEndpointConnection(directEndpoint)
+      } else {
+        connection = makeConnection()
       }
+      return try await performRemoval(
+        on: connection,
+        ticket: ticket,
+        confirmation: confirmation,
+        authorization: authorization
+      )
+    }
+
+    private func requestRemovalEndpoint(
+      timeout: Duration = .seconds(8)
+    ) async throws -> NSXPCListenerEndpoint {
       let connection = makeConnection()
       let handle = SendableXPCConnection(connection)
-      let data: Data = try await withCheckedThrowingContinuation { continuation in
-        let gate = EngineXPCReplyGate(continuation: continuation)
+      defer { handle.invalidate() }
+      let gate = EngineXPCEndpointGate()
+      let timer = Task {
+        try await Task.sleep(for: timeout)
+        gate.resume(throwing: EngineXPCSubmissionError.notSubmitted)
+        handle.invalidate()
+      }
+      defer { timer.cancel() }
+      return try await withCheckedThrowingContinuation { continuation in
+        guard gate.begin(continuation: continuation) else {
+          continuation.resume(throwing: EngineXPCSubmissionError.notSubmitted)
+          return
+        }
         connection.interruptionHandler = {
-          gate.resume(throwing: EngineXPCSubmissionError.connectionFailed)
+          handle.invalidate()
         }
         connection.invalidationHandler = {
-          gate.resume(throwing: EngineXPCSubmissionError.connectionFailed)
+          // Wait for `remoteObjectProxyWithErrorHandler` to report the exact
+          // NSError (including Cocoa error 4102 for code-signing failure)
+          // before falling back; the timer remains the backstop.
         }
         connection.activate()
         guard
-          let proxy = connection.remoteObjectProxyWithErrorHandler({ _ in
-            gate.resume(throwing: EngineXPCSubmissionError.connectionFailed)
+          let proxy = connection.remoteObjectProxyWithErrorHandler({ error in
+            if Self.isCodeSigningFailure(error) {
+              gate.resume(throwing: EngineXPCSubmissionError.peerCodeSigningMismatch)
+            } else {
+              gate.resume(throwing: EngineXPCSubmissionError.notSubmitted)
+            }
             handle.invalidate()
           }) as? ClosedEngineXPCService
         else {
           gate.resume(throwing: EngineXPCSubmissionError.notSubmitted)
+          handle.invalidate()
+          return
+        }
+        proxy.removalEndpoint { endpoint in
+          if let endpoint {
+            gate.resume(returning: endpoint)
+          } else {
+            gate.resume(throwing: EngineXPCSubmissionError.notSubmitted)
+          }
+          handle.invalidate()
+        }
+      }
+    }
+
+    private func performRemoval(
+      on connection: NSXPCConnection,
+      ticket: OmarchyRemovalTicket?,
+      confirmation: String,
+      authorization: MachineOwnerAuthorization?,
+      pingTimeout: Duration = .seconds(8)
+    ) async throws -> OmarchyRemovalReply {
+      let handle = SendableXPCConnection(connection)
+      defer { handle.invalidate() }
+      let session = RemovalConnectionSession()
+      // Invalidate immediately on interruption so libxpc can never reconnect a
+      // Mach-service fallback connection to a replacement daemon.
+      connection.interruptionHandler = {
+        session.markDisconnected()
+        handle.invalidate()
+      }
+      connection.invalidationHandler = {
+        session.markDisconnected()
+      }
+      connection.activate()
+
+      let pingTimer = Task {
+        try await Task.sleep(for: pingTimeout)
+        session.finishPing(throwing: EngineXPCSubmissionError.notSubmitted)
+        handle.invalidate()
+      }
+      let pingAnswered: Bool
+      do {
+        pingAnswered = try await withCheckedThrowingContinuation { continuation in
+          guard session.beginPing(continuation: continuation) else {
+            continuation.resume(throwing: EngineXPCSubmissionError.notSubmitted)
+            return
+          }
+          guard
+            let proxy = connection.remoteObjectProxyWithErrorHandler({ error in
+              if Self.isCodeSigningFailure(error) {
+                session.finishPing(throwing: EngineXPCSubmissionError.peerCodeSigningMismatch)
+              } else {
+                session.finishPing(throwing: EngineXPCSubmissionError.notSubmitted)
+              }
+              handle.invalidate()
+            }) as? ClosedEngineXPCService
+          else {
+            session.finishPing(throwing: EngineXPCSubmissionError.notSubmitted)
+            handle.invalidate()
+            return
+          }
+          proxy.ping { answer in
+            session.finishPing(returning: answer)
+          }
+        }
+      } catch {
+        pingTimer.cancel()
+        if let submissionError = error as? EngineXPCSubmissionError,
+          submissionError == .peerCodeSigningMismatch
+        {
+          throw submissionError
+        }
+        throw EngineXPCSubmissionError.notSubmitted
+      }
+      pingTimer.cancel()
+      guard pingAnswered else {
+        throw EngineXPCSubmissionError.notSubmitted
+      }
+
+      // Reuse this same verified connection so credentials are sent only to
+      // the peer that supplied the authenticated `ping` reply.
+      let verifiedPID = connection.processIdentifier
+      guard verifiedPID > 0 else {
+        throw EngineXPCSubmissionError.notSubmitted
+      }
+      guard
+        let proxy = connection.remoteObjectProxyWithErrorHandler({ _ in
+          session.finishRemoval(throwing: EngineXPCSubmissionError.connectionFailed)
+          handle.invalidate()
+        }) as? ClosedEngineXPCService
+      else {
+        throw EngineXPCSubmissionError.notSubmitted
+      }
+      let data: Data = try await withCheckedThrowingContinuation { continuation in
+        guard
+          connection.processIdentifier == verifiedPID,
+          session.beginRemoval(continuation: continuation)
+        else {
+          continuation.resume(throwing: EngineXPCSubmissionError.notSubmitted)
           handle.invalidate()
           return
         }
@@ -376,11 +557,11 @@
         ) { response, error in
           defer { handle.invalidate() }
           if let error {
-            gate.resume(throwing: error)
+            session.finishRemoval(throwing: error)
           } else if let response {
-            gate.resume(returning: response)
+            session.finishRemoval(returning: response)
           } else {
-            gate.resume(throwing: EngineXPCSubmissionError.emptyResponse)
+            session.finishRemoval(throwing: EngineXPCSubmissionError.emptyResponse)
           }
         }
       }
@@ -883,6 +1064,108 @@
       let candidate = continuation
       continuation = nil
       return candidate
+    }
+  }
+
+  private final class EngineXPCEndpointGate: @unchecked Sendable {
+    private let lock = NSLock()
+    private var completed = false
+    private var continuation: CheckedContinuation<NSXPCListenerEndpoint, any Error>?
+
+    func begin(continuation: CheckedContinuation<NSXPCListenerEndpoint, any Error>) -> Bool {
+      lock.withLock {
+        guard !completed else { return false }
+        self.continuation = continuation
+        return true
+      }
+    }
+
+    func resume(returning endpoint: NSXPCListenerEndpoint) {
+      takeContinuation()?.resume(returning: endpoint)
+    }
+
+    func resume(throwing error: any Error) {
+      takeContinuation()?.resume(throwing: error)
+    }
+
+    private func takeContinuation() -> CheckedContinuation<NSXPCListenerEndpoint, any Error>? {
+      lock.withLock {
+        completed = true
+        let candidate = continuation
+        continuation = nil
+        return candidate
+      }
+    }
+  }
+
+  /// Coordinates one-shot `ping` -> `removal` state on a single XPC connection,
+  /// preventing credentials from being sent if the verified peer disconnected.
+  private final class RemovalConnectionSession: @unchecked Sendable {
+    private let lock = NSLock()
+    private var disconnected = false
+    private var pingContinuation: CheckedContinuation<Bool, any Error>?
+    private var removalContinuation: CheckedContinuation<Data, any Error>?
+
+    func markDisconnected() {
+      let pendingRemoval = lock.withLock { () -> CheckedContinuation<Data, any Error>? in
+        disconnected = true
+        let candidate = removalContinuation
+        removalContinuation = nil
+        return candidate
+      }
+      pendingRemoval?.resume(throwing: EngineXPCSubmissionError.connectionFailed)
+    }
+
+    func beginPing(continuation: CheckedContinuation<Bool, any Error>) -> Bool {
+      lock.withLock {
+        guard !disconnected else { return false }
+        pingContinuation = continuation
+        return true
+      }
+    }
+
+    func finishPing(returning value: Bool) {
+      let continuation = lock.withLock { () -> CheckedContinuation<Bool, any Error>? in
+        let candidate = pingContinuation
+        pingContinuation = nil
+        return candidate
+      }
+      continuation?.resume(returning: value)
+    }
+
+    func finishPing(throwing error: any Error) {
+      let continuation = lock.withLock { () -> CheckedContinuation<Bool, any Error>? in
+        let candidate = pingContinuation
+        pingContinuation = nil
+        return candidate
+      }
+      continuation?.resume(throwing: error)
+    }
+
+    func beginRemoval(continuation: CheckedContinuation<Data, any Error>) -> Bool {
+      lock.withLock {
+        guard !disconnected else { return false }
+        removalContinuation = continuation
+        return true
+      }
+    }
+
+    func finishRemoval(returning data: Data) {
+      let continuation = lock.withLock { () -> CheckedContinuation<Data, any Error>? in
+        let candidate = removalContinuation
+        removalContinuation = nil
+        return candidate
+      }
+      continuation?.resume(returning: data)
+    }
+
+    func finishRemoval(throwing error: any Error) {
+      let continuation = lock.withLock { () -> CheckedContinuation<Data, any Error>? in
+        let candidate = removalContinuation
+        removalContinuation = nil
+        return candidate
+      }
+      continuation?.resume(throwing: error)
     }
   }
 

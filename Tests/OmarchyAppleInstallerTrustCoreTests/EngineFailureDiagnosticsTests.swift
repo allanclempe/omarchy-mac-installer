@@ -297,6 +297,39 @@
       XCTAssertTrue(body.contains("/var/db/\(InstallerProductIdentity.appIdentifier)/diagnostics"))
     }
 
+    func testPlanningErrorInconsistentMacOSResizeMetricsClassifiesAsReason7WithoutBroadMatch() {
+      XCTAssertEqual(EngineFailureReason.inconsistentMacOSResizeMetrics.rawValue, 7)
+      XCTAssertEqual(EngineFailureReason.approvedSpaceChanged.rawValue, 1)
+      XCTAssertEqual(EngineFailureReason.diskLayoutChanged.rawValue, 2)
+      XCTAssertEqual(EngineFailureReason.deviceUnsupported.rawValue, 3)
+      XCTAssertEqual(EngineFailureReason.planIntegrity.rawValue, 4)
+      XCTAssertEqual(EngineFailureReason.preparedResumeMismatch.rawValue, 5)
+      XCTAssertEqual(EngineFailureReason.macOSUpdateRequired.rawValue, 6)
+
+      let matched = EngineStandardErrorRedactor.finalException(
+        in: "Traceback\nomarchy_planner.PlanningError: inconsistent macOS resize metrics\n"
+      )
+      XCTAssertEqual(matched?.exception, "PlanningError")
+      XCTAssertEqual(
+        EngineFailureReason.classify(
+          exception: matched?.exception ?? "",
+          message: matched?.message ?? ""
+        ),
+        .inconsistentMacOSResizeMetrics
+      )
+
+      let unrelated = EngineStandardErrorRedactor.finalException(
+        in: "Traceback\nomarchy_planner.PlanningError: insufficient free space\n"
+      )
+      XCTAssertEqual(
+        EngineFailureReason.classify(
+          exception: unrelated?.exception ?? "",
+          message: unrelated?.message ?? ""
+        ),
+        .unclassified
+      )
+    }
+
     private func temporaryDirectory() throws -> URL {
       let url = FileManager.default.temporaryDirectory.appendingPathComponent(
         "omarchy-engine-diagnostics-\(UUID().uuidString.lowercased())", isDirectory: true)

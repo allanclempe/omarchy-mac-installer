@@ -7,6 +7,7 @@
     case unsupportedDevice(String)
     case inventoryUnavailable
     case engineVersionUnavailable
+    case trappedMacOSContainer(partitionSizeBytes: UInt64, containerCeilingBytes: UInt64)
   }
 
   public protocol InstallerPlanExecuting: Sendable {
