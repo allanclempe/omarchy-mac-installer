@@ -598,13 +598,14 @@
         )
 
         // setMacOSStartup (both persistent and `--nextonly`): flips during
-        // `info -plist /` (`bootedGroup`) -> zero `bless` dispatch.
+        // `bootedGroup`'s final validation read (`info -plist disk0s2`, after
+        // `info -plist /`) -> zero `bless` dispatch.
         let auth = try MachineOwnerAuthorization(username: "owner", password: Data("pw".utf8))
         for nextOnly in [false, true] {
           let blessFake = FakeDiskutil(model)
           let blessProbe = MutableRemovalHostSafetyProbe()
           blessFake.afterCommand = { args in
-            if args == ["info", "-plist", "/"] { blessProbe.activeResize = true }
+            if args == ["info", "-plist", "disk0s2"] { blessProbe.activeResize = true }
           }
           var blessDisk = blessFake.makeOperator()
           blessDisk.safetyProbe = blessProbe
@@ -615,6 +616,8 @@
             XCTAssertEqual(failure?.message, RemovalText.activeResizeRunning)
             XCTAssertEqual(failure?.refusedBeforeCommand, true)
           }
+          XCTAssertTrue(blessFake.log.contains(["info", "-plist", "/"]))
+          XCTAssertTrue(blessFake.log.contains(["info", "-plist", "disk0s2"]))
           assertZeroMutations(blessFake)
         }
       }

@@ -318,6 +318,7 @@
     var driftOffsetAfterStep1 = false
     var preCommandRefusalOnGrow: RemovalFailure?
     var preCommandRefusalFlipsActiveResize = false
+    var growLimitFailure: RemovalFailure?
     var activeResizeAfterOperations: Int?
     var flipActiveResizeAfterFirstStartupWrite = false
     var flipActiveResizeAfterSecondStartupWrite = false
@@ -390,6 +391,7 @@
     }
     func growLimit(_ macOS: RemovalPartition, disk: String) throws -> UInt64 {
       growLimitCalls += 1
+      if let growLimitFailure { throw growLimitFailure }
       if let limitOverride { return limitOverride }
       let next = state.partitions.filter { $0.offset > macOS.offset }.map(\.offset).min()!
       return next - macOS.offset

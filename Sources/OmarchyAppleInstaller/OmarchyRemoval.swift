@@ -919,7 +919,12 @@
             : RemovalText.activeResizeRunningStopped
         )
       }
-      let limit = try disks.growLimit(macOS, disk: current.disk)
+      let limit: UInt64
+      do {
+        limit = try disks.growLimit(macOS, disk: current.disk)
+      } catch {
+        throw plan.members.isEmpty ? error : rewritePostMutationActiveResize(error)
+      }
       guard limit.addingReportingOverflow(1_048_576).partialValue >= plan.targetMacOSBytes else {
         throw RemovalFailure(
           message:

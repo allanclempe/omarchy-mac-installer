@@ -2702,6 +2702,29 @@
         XCTAssertFalse(FileManager.default.fileExists(atPath: recordURL.path))
       }
 
+      // Post-deletion `growLimit` refusal from the operator's internal active-resize
+      // guard MUST translate `activeResizeRunning` ("Nothing was changed.") into
+      // `activeResizeRunningStopped`, keep `requiresReview == true`, and retain
+      // the removal journal.
+      do {
+        let root = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let disk = FakeRemovalDisk(F.converged(), install: F.convergedInstall)
+        let service = server(root: root, disk: disk)
+        let review = try await service.removal(ticketID: nil, confirmation: "", authorization: nil)
+        let ticket = try XCTUnwrap(review.ticket)
+        disk.growLimitFailure = RemovalFailure(message: RemovalText.activeResizeRunning)
+        let reply = try await service.removal(
+          ticketID: ticket.id, confirmation: ticket.confirmation, authorization: authorization()
+        )
+        XCTAssertFalse(reply.completed)
+        XCTAssertTrue(reply.requiresReview)
+        XCTAssertTrue(reply.message.contains(RemovalText.activeResizeRunningStopped))
+        XCTAssertFalse(reply.message.contains("Nothing was changed."))
+        let recordURL = root.appendingPathComponent("removal-\(ticket.id.uuidString).json")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: recordURL.path))
+      }
+
       // Active resize becoming visible as the pre-grow snapshot returns stops
       // immediately BEFORE `growLimit` (`diskutil apfs resizeContainer ... limits`).
       do {
