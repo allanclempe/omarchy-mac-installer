@@ -1680,15 +1680,6 @@ class AsahiStage1Adapter:
             )
         return tuple(rows)
 
-    @staticmethod
-    def _snapshot_has_identities(snapshot):
-        for _, is_free, part_type, _, _, part_uuid, container_uuid, _ in snapshot:
-            if not is_free and not part_uuid:
-                return False
-            if not is_free and part_type == "Apple_APFS" and not container_uuid:
-                return False
-        return True
-
     def _check_cur_os_may_mutate_preboot(self):
         """Return True when upstream Installer.check_cur_os() might run updatePreboot."""
         cur_os = getattr(self.installer, "cur_os", None)
@@ -1704,21 +1695,8 @@ class AsahiStage1Adapter:
             return login_user not in admin_users
         return boot_mode is None
 
-    def _prove_unchanged_after_refusal(self, pre_mutation_snapshot):
-        if pre_mutation_snapshot is None or not self._snapshot_has_identities(
-            pre_mutation_snapshot
-        ):
-            return False
-        try:
-            self._refresh_parts()
-            self._verify_apfs_containers_consistent()
-            live = self._partition_snapshot()
-        except Exception:
-            return False
-        return self._snapshot_has_identities(live) and live == pre_mutation_snapshot
-
     def consume_clean_abort(self, stage_name, plan):
-        """Return True once if `stage_name` aborted cleanly with provably unchanged disk."""
+        """Return True once if `stage_name` aborted before any mutating diskutil call."""
         matched = self._clean_abort == (stage_name, plan.plan_digest)
         self._clean_abort = None
         return matched
@@ -1748,6 +1726,43 @@ class AsahiStage1Adapter:
             if not part.free and part.type == "Apple_APFS":
                 self._verify_container_capacity(part)
 
+    def _verify_live_resize_limits(self, source, new_size):
+        """Check read-only APFS resize limits before invoking resizeContainer."""
+        get_limits = getattr(self.installer.dutil, "get_resize_limits", None)
+        if not callable(get_limits):
+            return
+        limits = get_limits(source.name)
+        if not isinstance(limits, dict):
+            raise AsahiAdapterError("approved APFS resize limits are unavailable")
+        current_size = limits.get("CurrentSize")
+        if current_size is not None and (
+            type(current_size) is not int or current_size != source.size
+        ):
+            raise AsahiAdapterError("approved APFS container size changed")
+        container_current = limits.get("ContainerCurrentSize")
+        if container_current is not None and (
+            type(container_current) is not int or container_current != source.size
+        ):
+            raise AsahiAdapterError(
+                "approved APFS container capacity does not match partition size"
+            )
+        min_preferred = limits.get("MinimumSizePreferred")
+        if type(min_preferred) is not int or min_preferred < 0:
+            raise AsahiAdapterError("approved APFS resize limits are unavailable")
+        required_min = min_preferred
+        min_no_guard = limits.get("MinimumSizeNoGuard")
+        if min_no_guard is not None:
+            if type(min_no_guard) is not int or min_no_guard < 0:
+                raise AsahiAdapterError(
+                    "approved APFS resize limits are unavailable"
+                )
+            if min_no_guard > required_min:
+                required_min = min_no_guard
+        if new_size < required_min:
+            raise AsahiAdapterError(
+                "resize would cross the approved minimum"
+            )
+
     def preflight_stage(self, stage_name, plan):
         """Run strictly read-only stage validation before the journal records intent."""
         if stage_name != "prepare_target":
@@ -1775,6 +1790,7 @@ class AsahiStage1Adapter:
                 raise AsahiAdapterError(
                     "resize would cross the approved minimum"
                 )
+            self._verify_live_resize_limits(source, new_size)
         else:
             self._find_free_extent(plan)
         snapshot = self._partition_snapshot()
@@ -1787,7 +1803,6 @@ class AsahiStage1Adapter:
         self._prepared_target_preflight = None
         preboot_may_mutate = self._check_cur_os_may_mutate_preboot()
         mutation_attempted = False
-        pre_mutation_snapshot = None
         try:
             self.installer.check_cur_os()
             # Always re-read live partition geometry and APFS container ceilings
@@ -1800,7 +1815,6 @@ class AsahiStage1Adapter:
             ):
                 raise AsahiAdapterError("approved disk layout changed before mutation")
             self._verify_apfs_containers_consistent()
-            pre_mutation_snapshot = self._partition_snapshot()
             if plan.candidate_kind == "resize":
                 source = self._find_partition(
                     name=plan.source_identifier,
@@ -1814,48 +1828,29 @@ class AsahiStage1Adapter:
                     raise AsahiAdapterError(
                         "resize would cross the approved minimum"
                     )
+                self._verify_live_resize_limits(source, new_size)
+                # Once resizeContainer starts, diskutil can exit non-zero after
+                # mutating APFS internals even when partition geometry still
+                # looks unchanged, so every post-start failure must fail closed.
                 mutation_attempted = True
-                try:
-                    self.installer.dutil.resizeContainer(source.name, new_size)
-                except subprocess.CalledProcessError as error:
-                    if (
-                        not preboot_may_mutate
-                        and error.returncode > 0
-                        and self._prove_unchanged_after_refusal(pre_mutation_snapshot)
-                    ):
-                        self._clean_abort = ("prepare_target", plan.plan_digest)
-                    raise
+                self.installer.dutil.resizeContainer(source.name, new_size)
                 self._refresh_parts()
             free = self._find_free_extent(plan)
-            if plan.candidate_kind == "free":
-                mutation_attempted = True
-                try:
-                    self.target_part = self.installer.dutil.addPartition(
-                        free.name,
-                        "apfs",
-                        self.osins.name,
-                        self.stub_size,
-                    )
-                except subprocess.CalledProcessError as error:
-                    if (
-                        not preboot_may_mutate
-                        and error.returncode > 0
-                        and self._prove_unchanged_after_refusal(pre_mutation_snapshot)
-                    ):
-                        self._clean_abort = ("prepare_target", plan.plan_digest)
-                    raise
-            else:
-                mutation_attempted = True
-                self.target_part = self.installer.dutil.addPartition(
-                    free.name,
-                    "apfs",
-                    self.osins.name,
-                    self.stub_size,
-                )
+            mutation_attempted = True
+            self.target_part = self.installer.dutil.addPartition(
+                free.name,
+                "apfs",
+                self.osins.name,
+                self.stub_size,
+            )
             self.installer.part = self.target_part
             return self._target_evidence(plan)
         except Exception:
-            if not preboot_may_mutate and not mutation_attempted:
+            if (
+                plan.candidate_kind != "replace"
+                and not preboot_may_mutate
+                and not mutation_attempted
+            ):
                 self._clean_abort = ("prepare_target", plan.plan_digest)
             raise
 

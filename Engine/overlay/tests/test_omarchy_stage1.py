@@ -452,6 +452,123 @@ class Stage1CoordinatorTests(unittest.TestCase):
         self.assertEqual(len(unsafe_journal.records), 4)
         self.assertIn("apfs_preparation_started", unsafe_journal.events)
 
+    def test_rollback_preserves_raw_bytes_and_handles_boundary_faults(self):
+        import json
+        from unittest.mock import patch
+        from omarchy_stage1 import _rollback_uncommitted_event
+
+        # 1. Non-canonical JSON formatting on lines 1-3 is preserved byte-for-byte.
+        raw_path = self.path.parent / "noncanonical.jsonl"
+        seed = Journal(str(raw_path))
+        seed.inspection("apple,j314s", "supported")
+        layout = seed.inventory(
+            "disk0",
+            [
+                {
+                    "kind": "free",
+                    "source_identifier": "disk0s3",
+                    "offset_bytes": 447_750_000_000,
+                    "length_bytes": 100 * 1024**3,
+                    "minimum_install_bytes": 64 * 1024**3,
+                    "minimum_container_bytes": 0,
+                }
+            ],
+        )
+        seed.plan(
+            device_identifier="apple,j314s",
+            layout_digest=layout,
+            candidate_kind="free",
+            source_identifier="disk0s3",
+            requested_length_bytes=80 * 1024**3,
+            engine_version="v0.9.0-omarchy.2",
+            engine_digest="sha256:" + "d" * 64,
+            metadata_digest="sha256:" + "e" * 64,
+            payload_digest="sha256:" + "f" * 64,
+            required_human_steps=[
+                "enterOneTrueRecovery",
+                "authenticateMachineOwner",
+            ],
+        )
+        noncanonical_prefix = b"".join(
+            json.dumps(rec, separators=(", ", " : "), sort_keys=False).encode("utf-8")
+            + b"\n"
+            for rec in seed.records
+        )
+        raw_path.write_bytes(noncanonical_prefix)
+        os.chmod(raw_path, 0o600)
+        reloaded = Journal(str(raw_path))
+        reloaded.event("apfs_preparation_started")
+        self.assertEqual(
+            _rollback_uncommitted_event(reloaded, "apfs_preparation_started"),
+            "rolled_back",
+        )
+        self.assertEqual(raw_path.read_bytes(), noncanonical_prefix)
+        self.assertEqual(len(reloaded.records), 3)
+        self.assertEqual(reloaded.events, set())
+
+        # 2. Failed O_EXCL temp creation (EEXIST) MUST NOT unlink the colliding path.
+        eexist_journal = Journal(str(raw_path))
+        eexist_journal.event("apfs_preparation_started")
+        real_open = os.open
+        unlink_calls = []
+
+        def fail_excl_open(path, flags, mode=0o777, *args, **kwargs):
+            if flags & os.O_EXCL:
+                raise FileExistsError(17, "File exists", path)
+            return real_open(path, flags, mode, *args, **kwargs)
+
+        def record_unlink(path, *args, **kwargs):
+            unlink_calls.append(path)
+            raise AssertionError(f"unexpected unlink of {path}")
+
+        with patch("omarchy_stage1.os.open", side_effect=fail_excl_open), patch(
+            "omarchy_stage1.os.unlink", side_effect=record_unlink
+        ):
+            result = _rollback_uncommitted_event(
+                eexist_journal, "apfs_preparation_started"
+            )
+        self.assertEqual(result, "not_rolled_back")
+        self.assertEqual(unlink_calls, [])
+        self.assertEqual(len(eexist_journal.records), 4)
+        self.assertIn("apfs_preparation_started", eexist_journal.events)
+
+        # 3. Pre-rename failure (os.replace raises OSError) cleans up the temp file
+        #    and leaves both disk and memory at 4 records.
+        with patch("omarchy_stage1.os.replace", side_effect=OSError("rename failed")):
+            result = _rollback_uncommitted_event(
+                eexist_journal, "apfs_preparation_started"
+            )
+        self.assertEqual(result, "not_rolled_back")
+        self.assertEqual(len(eexist_journal.records), 4)
+        self.assertIn("apfs_preparation_started", eexist_journal.events)
+        self.assertEqual(len(Journal(str(raw_path)).records), 4)
+        self.assertEqual(
+            [p.name for p in raw_path.parent.iterdir() if ".rollback." in p.name],
+            [],
+        )
+
+        # 4. Post-rename directory fsync failure STILL updates in-memory state so
+        #    memory and published disk stay synchronized and returns distinct status.
+        real_fsync = os.fsync
+        fsync_count = 0
+
+        def fail_second_fsync(fd):
+            nonlocal fsync_count
+            fsync_count += 1
+            if fsync_count == 2:
+                raise OSError("dir fsync failed")
+            return real_fsync(fd)
+
+        with patch("omarchy_stage1.os.fsync", side_effect=fail_second_fsync):
+            result = _rollback_uncommitted_event(
+                eexist_journal, "apfs_preparation_started"
+            )
+        self.assertEqual(result, "rolled_back_unflushed_dir")
+        self.assertEqual(len(eexist_journal.records), 3)
+        self.assertEqual(eexist_journal.events, set())
+        self.assertEqual(len(Journal(str(raw_path)).records), 3)
+        self.assertEqual(raw_path.read_bytes(), noncanonical_prefix)
+
     def _planned_journal(self):
         journal = Journal(str(self.path))
         journal.inspection("apple,j314s", "supported")

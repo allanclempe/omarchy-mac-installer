@@ -1,11 +1,11 @@
-import json
-import os
-import secrets
-import stat
 # SPDX-License-Identifier: MIT
 """Resumable sequencing for Asahi-owned stage-1 mutations."""
 
 from dataclasses import dataclass
+import json
+import os
+import secrets
+import stat
 from omarchy_image import timing
 
 
@@ -68,21 +68,34 @@ def stages_for(plan):
     return STAGES
 
 
+_MAX_ROLLBACK_JOURNAL_BYTES = 16 * 1024 * 1024
+
+
 def _rollback_uncommitted_event(journal, event_name):
     """Atomically roll back a single uncommitted apfs_preparation_started event.
 
-    Rewrites the journal back to its exact 3 read-only lines (inspection,
-    inventory, plan) with 0o600 permissions so Swift's `journalProvesNoMutation`
-    reports an unchanged disk and same-size retries preserve the exact 8-line
-    recovery-retry and 10-line completion transcript invariants. Any failure
-    leaves the 4-line journal untouched (fail closed).
+    Preserves the exact original first 3 read-only lines (inspection,
+    inventory, plan) byte-for-byte with 0o600 permissions so Swift's
+    `journalProvesNoMutation` reports an unchanged disk and same-size retries
+    preserve the exact 8-line recovery-retry and 10-line completion transcript
+    invariants.
+
+    Returns:
+      - "not_rolled_back": preconditions failed or an I/O error occurred before
+        `os.replace`, leaving both the 4-line file on disk and in-memory
+        `journal` untouched (fail closed).
+      - "rolled_back": `os.replace` published the 3-line file, in-memory
+        `journal` was updated immediately, and parent directory `fsync` succeeded.
+      - "rolled_back_unflushed_dir": `os.replace` published the 3-line file and
+        in-memory `journal` was updated to match, while the post-rename parent
+        directory `open`/`fsync` raised `OSError`.
     """
     if (
         getattr(journal, "completion_outcome", None) is not None
         or getattr(journal, "checkpoints", None)
         or getattr(journal, "events", None) != {event_name}
     ):
-        return False
+        return "not_rolled_back"
     records = getattr(journal, "records", None)
     if (
         not isinstance(records, list)
@@ -91,19 +104,13 @@ def _rollback_uncommitted_event(journal, event_name):
         != ["inspection", "inventory", "plan", "event"]
         or records[3].get("payload", {}).get("name") != event_name
     ):
-        return False
+        return "not_rolled_back"
     journal_path = getattr(journal, "path", None)
     if not isinstance(journal_path, str) or not journal_path:
-        return False
+        return "not_rolled_back"
 
-    kept_records = records[:3]
-    encoded = b"".join(
-        json.dumps(record, separators=(",", ":"), sort_keys=True).encode("utf-8")
-        + b"\n"
-        for record in kept_records
-    )
     parent = os.path.dirname(journal_path) or "."
-    tmp_path = None
+    created_tmp_path = None
     try:
         open_flags = (
             os.O_RDONLY
@@ -117,10 +124,34 @@ def _rollback_uncommitted_event(journal, event_name):
                 not stat.S_ISREG(dest_stat.st_mode)
                 or dest_stat.st_uid != os.geteuid()
                 or dest_stat.st_mode & 0o077
+                or dest_stat.st_size > _MAX_ROLLBACK_JOURNAL_BYTES
             ):
-                return False
+                return "not_rolled_back"
+            chunks = []
+            total = 0
+            while True:
+                chunk = os.read(dest_fd, 65536)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > _MAX_ROLLBACK_JOURNAL_BYTES:
+                    return "not_rolled_back"
+                chunks.append(chunk)
         finally:
             os.close(dest_fd)
+
+        raw_bytes = b"".join(chunks)
+        if not raw_bytes.endswith(b"\n"):
+            return "not_rolled_back"
+        raw_parts = raw_bytes[:-1].split(b"\n")
+        if len(raw_parts) != 4:
+            return "not_rolled_back"
+        parsed_disk_records = [
+            json.loads(line.decode("utf-8")) for line in raw_parts
+        ]
+        if parsed_disk_records != records:
+            return "not_rolled_back"
+        kept_bytes = b"\n".join(raw_parts[:3]) + b"\n"
 
         tmp_flags = (
             os.O_WRONLY
@@ -129,14 +160,15 @@ def _rollback_uncommitted_event(journal, event_name):
             | getattr(os, "O_NOFOLLOW", 0)
             | getattr(os, "O_CLOEXEC", 0)
         )
-        tmp_path = os.path.join(
+        candidate_tmp_path = os.path.join(
             parent,
             f".{os.path.basename(journal_path)}.rollback.{os.getpid()}.{secrets.token_hex(6)}",
         )
-        fd = os.open(tmp_path, tmp_flags, 0o600)
+        fd = os.open(candidate_tmp_path, tmp_flags, 0o600)
+        created_tmp_path = candidate_tmp_path
         try:
             os.fchmod(fd, 0o600)
-            view = memoryview(encoded)
+            view = memoryview(kept_bytes)
             written = 0
             while written < len(view):
                 chunk = os.write(fd, view[written:])
@@ -146,8 +178,22 @@ def _rollback_uncommitted_event(journal, event_name):
             os.fsync(fd)
         finally:
             os.close(fd)
-        os.replace(tmp_path, journal_path)
-        tmp_path = None
+        os.replace(created_tmp_path, journal_path)
+        created_tmp_path = None
+    except (OSError, UnicodeDecodeError, ValueError):
+        if created_tmp_path is not None:
+            try:
+                os.unlink(created_tmp_path)
+            except OSError:
+                pass
+        return "not_rolled_back"
+
+    # Rename is the publication boundary: keep in-memory state aligned with the
+    # published 3-line journal even if the subsequent directory fsync fails.
+    records.pop()
+    journal.events.discard(event_name)
+
+    try:
         dir_flags = (
             os.O_RDONLY
             | getattr(os, "O_DIRECTORY", 0)
@@ -160,16 +206,9 @@ def _rollback_uncommitted_event(journal, event_name):
         finally:
             os.close(dir_fd)
     except OSError:
-        if tmp_path is not None:
-            try:
-                os.unlink(tmp_path)
-            except OSError:
-                pass
-        return False
+        return "rolled_back_unflushed_dir"
 
-    records.pop()
-    journal.events.discard(event_name)
-    return True
+    return "rolled_back"
 
 
 def run_stage1(plan, journal, adapter):

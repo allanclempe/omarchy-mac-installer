@@ -1084,7 +1084,7 @@ class AsahiStage1AdapterTests(unittest.TestCase):
             adapter_free_changed.prepare_target(self.plan)
         self.assertEqual(dutil_free_changed.add_calls, [])
 
-    def test_prepare_target_clean_abort_proves_unchanged_and_fails_closed(self):
+    def test_prepare_target_clean_abort_and_live_limits_preflight(self):
         source = FakePart(
             "disk0s2",
             offset=1 * GIB,
@@ -1116,8 +1116,90 @@ class AsahiStage1AdapterTests(unittest.TestCase):
             )
             return installer
 
-        # 1. Clean diskutil refusal (returncode > 0) with identical post-refusal
-        #    snapshot proves clean abort once.
+        # 1. Read-only preflight_stage queries live APFS resize limits and
+        #    rejects snapshot/minimum-size or size mismatches BEFORE intent.
+        class LimitsDiskUtil(FakeDiskUtil):
+            def __init__(self, rounds, limits_rounds):
+                super().__init__(rounds)
+                self._limits_rounds = list(limits_rounds)
+                self.limits_calls = []
+
+            def get_resize_limits(self, name):
+                self.limits_calls.append(name)
+                index = min(len(self.limits_calls) - 1, len(self._limits_rounds) - 1)
+                value = self._limits_rounds[index]
+                if isinstance(value, BaseException):
+                    raise value
+                return value
+
+        dutil_min_pref = LimitsDiskUtil(
+            [[source]],
+            [
+                {
+                    "CurrentSize": 500 * GIB,
+                    "ContainerCurrentSize": 500 * GIB,
+                    "MinimumSizeNoGuard": 350 * GIB,
+                    "MinimumSizePreferred": 430 * GIB,
+                }
+            ],
+        )
+        adapter_min_pref = self._adapter(make_mac_installer(dutil_min_pref))
+        adapter_min_pref.preflight(resize_plan)
+        with self.assertRaisesRegex(
+            AsahiAdapterError,
+            "resize would cross the approved minimum",
+        ):
+            adapter_min_pref.preflight_stage("prepare_target", resize_plan)
+        self.assertEqual(dutil_min_pref.limits_calls, ["disk0s2"])
+        self.assertEqual(dutil_min_pref.resize_calls, [])
+
+        dutil_limits_err = LimitsDiskUtil(
+            [[source]],
+            [subprocess.CalledProcessError(1, ["diskutil"])],
+        )
+        adapter_limits_err = self._adapter(make_mac_installer(dutil_limits_err))
+        adapter_limits_err.preflight(resize_plan)
+        with self.assertRaises(subprocess.CalledProcessError):
+            adapter_limits_err.preflight_stage("prepare_target", resize_plan)
+        self.assertEqual(dutil_limits_err.resize_calls, [])
+
+        # Snapshot/minimum drift occurring between preflight_stage and
+        # resizeContainer is caught before mutation_attempted -> clean abort!
+        dutil_limits_drift = LimitsDiskUtil(
+            [[source], [source]],
+            [
+                {
+                    "CurrentSize": 500 * GIB,
+                    "ContainerCurrentSize": 500 * GIB,
+                    "MinimumSizeNoGuard": 300 * GIB,
+                    "MinimumSizePreferred": 320 * GIB,
+                },
+                {
+                    "CurrentSize": 500 * GIB,
+                    "ContainerCurrentSize": 500 * GIB,
+                    "MinimumSizeNoGuard": 425 * GIB,
+                    "MinimumSizePreferred": 420 * GIB,
+                },
+            ],
+        )
+        adapter_limits_drift = self._adapter(make_mac_installer(dutil_limits_drift))
+        adapter_limits_drift.preflight(resize_plan)
+        adapter_limits_drift.preflight_stage("prepare_target", resize_plan)
+        with self.assertRaisesRegex(
+            AsahiAdapterError,
+            "resize would cross the approved minimum",
+        ):
+            adapter_limits_drift.prepare_target(resize_plan)
+        self.assertEqual(dutil_limits_drift.resize_calls, [])
+        self.assertTrue(
+            adapter_limits_drift.consume_clean_abort("prepare_target", resize_plan)
+        )
+        self.assertFalse(
+            adapter_limits_drift.consume_clean_abort("prepare_target", resize_plan)
+        )
+
+        # 2. ANY failure once resizeContainer starts — even returncode == 1 with
+        #    identical partition geometry — MUST fail closed (never clean abort).
         class FailingResizeDiskUtil(FakeDiskUtil):
             def __init__(self, rounds, error):
                 super().__init__(rounds)
@@ -1127,71 +1209,27 @@ class AsahiStage1AdapterTests(unittest.TestCase):
                 self.resize_calls.append((name, size))
                 raise self._error
 
-        dutil_clean = FailingResizeDiskUtil(
-            [[source], [source], [source]],
-            subprocess.CalledProcessError(1, ["diskutil"]),
-        )
-        adapter_clean = self._adapter(make_mac_installer(dutil_clean))
-        adapter_clean.preflight(resize_plan)
-        adapter_clean.preflight_stage("prepare_target", resize_plan)
-        with self.assertRaises(subprocess.CalledProcessError):
-            adapter_clean.prepare_target(resize_plan)
-        self.assertTrue(adapter_clean.consume_clean_abort("prepare_target", resize_plan))
-        self.assertFalse(adapter_clean.consume_clean_abort("prepare_target", resize_plan))
+        for returncode in (1, -9):
+            dutil_fail = FailingResizeDiskUtil(
+                [[source], [source], [source]],
+                subprocess.CalledProcessError(returncode, ["diskutil"]),
+            )
+            adapter_fail = self._adapter(make_mac_installer(dutil_fail))
+            adapter_fail.preflight(resize_plan)
+            adapter_fail.preflight_stage("prepare_target", resize_plan)
+            with self.assertRaises(subprocess.CalledProcessError):
+                adapter_fail.prepare_target(resize_plan)
+            self.assertFalse(
+                adapter_fail.consume_clean_abort("prepare_target", resize_plan)
+            )
 
-        # 2. Signal-killed diskutil (returncode < 0) fails closed.
-        dutil_sig = FailingResizeDiskUtil(
-            [[source], [source], [source]],
-            subprocess.CalledProcessError(-9, ["diskutil"]),
-        )
-        adapter_sig = self._adapter(make_mac_installer(dutil_sig))
-        adapter_sig.preflight(resize_plan)
-        adapter_sig.preflight_stage("prepare_target", resize_plan)
-        with self.assertRaises(subprocess.CalledProcessError):
-            adapter_sig.prepare_target(resize_plan)
-        self.assertFalse(adapter_sig.consume_clean_abort("prepare_target", resize_plan))
+        # 3. ANY failure once addPartition starts (free, resize, or replace)
+        #    MUST fail closed.
+        class FailingAddDiskUtil(FakeDiskUtil):
+            def addPartition(self, name, fs_type, label, size):
+                self.add_calls.append((name, fs_type, label, size))
+                raise subprocess.CalledProcessError(1, ["diskutil"])
 
-        # 3. Partial APFS mutation (trapped CapacityCeiling) before non-zero exit
-        #    fails closed.
-        trapped_after = FakePart(
-            "disk0s2",
-            offset=1 * GIB,
-            size=500 * GIB,
-            free=False,
-            uuid="11111111-1111-4111-8111-111111111111",
-            container={
-                "APFSContainerUUID": "22222222-2222-4222-8222-222222222222",
-                "CapacityCeiling": 420 * GIB,
-            },
-        )
-        dutil_trapped = FailingResizeDiskUtil(
-            [[source], [source], [trapped_after]],
-            subprocess.CalledProcessError(1, ["diskutil"]),
-        )
-        adapter_trapped = self._adapter(make_mac_installer(dutil_trapped))
-        adapter_trapped.preflight(resize_plan)
-        adapter_trapped.preflight_stage("prepare_target", resize_plan)
-        with self.assertRaises(subprocess.CalledProcessError):
-            adapter_trapped.prepare_target(resize_plan)
-        self.assertFalse(adapter_trapped.consume_clean_abort("prepare_target", resize_plan))
-
-        # 4. If check_cur_os() might mutate Preboot (login user not in admin_users),
-        #    clean abort is disallowed even on clean diskutil refusal.
-        dutil_preboot = FailingResizeDiskUtil(
-            [[source], [source], [source]],
-            subprocess.CalledProcessError(1, ["diskutil"]),
-        )
-        adapter_preboot = self._adapter(
-            make_mac_installer(dutil_preboot, admin_users=("alice",), login_user="bob")
-        )
-        adapter_preboot.preflight(resize_plan)
-        adapter_preboot.preflight_stage("prepare_target", resize_plan)
-        with self.assertRaises(subprocess.CalledProcessError):
-            adapter_preboot.prepare_target(resize_plan)
-        self.assertFalse(adapter_preboot.consume_clean_abort("prepare_target", resize_plan))
-
-        # 5. Resize succeeds then addPartition fails cleanly -> disk WAS shrunk,
-        #    so clean abort MUST be False.
         resized_free = FakePart(
             "disk0s3",
             offset=421 * GIB,
@@ -1199,40 +1237,35 @@ class AsahiStage1AdapterTests(unittest.TestCase):
             free=True,
             part_type="Free space",
         )
-
-        class FailingAddDiskUtil(FakeDiskUtil):
-            def addPartition(self, name, fs_type, label, size):
-                self.add_calls.append((name, fs_type, label, size))
-                raise subprocess.CalledProcessError(1, ["diskutil"])
-
-        dutil_add_after_resize = FailingAddDiskUtil([[source], [source], [resized_free]])
-        adapter_after_resize = self._adapter(make_mac_installer(dutil_add_after_resize))
+        dutil_add_after_resize = FailingAddDiskUtil(
+            [[source], [source], [resized_free]]
+        )
+        adapter_after_resize = self._adapter(
+            make_mac_installer(dutil_add_after_resize)
+        )
         adapter_after_resize.preflight(resize_plan)
         adapter_after_resize.preflight_stage("prepare_target", resize_plan)
         with self.assertRaises(subprocess.CalledProcessError):
             adapter_after_resize.prepare_target(resize_plan)
-        self.assertFalse(adapter_after_resize.consume_clean_abort("prepare_target", resize_plan))
+        self.assertFalse(
+            adapter_after_resize.consume_clean_abort("prepare_target", resize_plan)
+        )
 
-        # 6. Free-space plan where addPartition refuses cleanly with unchanged disk
-        #    proves clean abort; replace plan never proves clean abort.
-        dutil_free_fail = FailingAddDiskUtil([[source, self.free], [source, self.free], [source, self.free]])
+        dutil_free_fail = FailingAddDiskUtil(
+            [[source, self.free], [source, self.free], [source, self.free]]
+        )
         adapter_free_fail = self._adapter(make_mac_installer(dutil_free_fail))
         adapter_free_fail.preflight(self.plan)
         adapter_free_fail.preflight_stage("prepare_target", self.plan)
         with self.assertRaises(subprocess.CalledProcessError):
             adapter_free_fail.prepare_target(self.plan)
-        self.assertTrue(adapter_free_fail.consume_clean_abort("prepare_target", self.plan))
+        self.assertFalse(
+            adapter_free_fail.consume_clean_abort("prepare_target", self.plan)
+        )
 
-        replace_plan = SimpleNamespace(**{**self.plan.__dict__, "candidate_kind": "replace"})
-        dutil_replace_fail = FailingAddDiskUtil([[source, self.free], [source, self.free]])
-        adapter_replace_fail = self._adapter(make_mac_installer(dutil_replace_fail))
-        adapter_replace_fail.preflight(replace_plan)
-        with self.assertRaises(subprocess.CalledProcessError):
-            adapter_replace_fail.prepare_target(replace_plan)
-        self.assertFalse(adapter_replace_fail.consume_clean_abort("prepare_target", replace_plan))
-
-        # 7. Pre-mutation layout drift inside prepare_target (with non-mutating
-        #    check_cur_os) proves clean abort before diskutil runs.
+        # 4. Pre-mutation layout drift inside prepare_target (with non-mutating
+        #    check_cur_os) proves clean abort before any mutating diskutil runs,
+        #    while preboot_may_mutate OR replace plans ALWAYS fail closed.
         moved = FakePart(
             "disk0s2",
             offset=1 * GIB,
@@ -1249,7 +1282,48 @@ class AsahiStage1AdapterTests(unittest.TestCase):
             "approved disk layout changed before mutation",
         ):
             adapter_drift.prepare_target(resize_plan)
-        self.assertTrue(adapter_drift.consume_clean_abort("prepare_target", resize_plan))
+        self.assertEqual(dutil_drift.resize_calls, [])
+        self.assertTrue(
+            adapter_drift.consume_clean_abort("prepare_target", resize_plan)
+        )
+
+        dutil_preboot = FakeDiskUtil([[source], [moved]])
+        adapter_preboot = self._adapter(
+            make_mac_installer(dutil_preboot, admin_users=("alice",), login_user="bob")
+        )
+        adapter_preboot.preflight(resize_plan)
+        adapter_preboot.preflight_stage("prepare_target", resize_plan)
+        with self.assertRaisesRegex(
+            AsahiAdapterError,
+            "approved disk layout changed before mutation",
+        ):
+            adapter_preboot.prepare_target(resize_plan)
+        self.assertFalse(
+            adapter_preboot.consume_clean_abort("prepare_target", resize_plan)
+        )
+
+        replace_plan = SimpleNamespace(
+            **{**self.plan.__dict__, "candidate_kind": "replace"}
+        )
+        moved_free = FakePart(
+            "disk0s3",
+            offset=self.free.offset + GIB,
+            size=self.free.size,
+            free=True,
+            part_type="Free space",
+        )
+        dutil_replace_drift = FakeDiskUtil([[source, self.free], [source, moved_free]])
+        adapter_replace_drift = self._adapter(make_mac_installer(dutil_replace_drift))
+        adapter_replace_drift.preflight(replace_plan)
+        adapter_replace_drift.preflight_stage("prepare_target", replace_plan)
+        with self.assertRaisesRegex(
+            AsahiAdapterError,
+            "approved disk layout changed before mutation",
+        ):
+            adapter_replace_drift.prepare_target(replace_plan)
+        self.assertFalse(
+            adapter_replace_drift.consume_clean_abort("prepare_target", replace_plan)
+        )
 
     def test_changed_free_extent_is_rejected_before_partition_creation(self):
         changed = FakePart(
