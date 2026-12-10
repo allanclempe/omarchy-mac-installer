@@ -755,6 +755,264 @@
       XCTAssertNotEqual(SecStaticCodeCheckValidity(lsCode!, [], parsedReq), errSecSuccess)
     }
 
+    func testRemovalXPCDeliveryBoundaryDirectEndpointAndCodeSigningMismatch() async throws {
+      let selfHash = try Self.currentProcessCodeHash()
+      let flippedFirst = selfHash.first == "0" ? "1" : "0"
+      let wrongHash = flippedFirst + selfHash.dropFirst()
+      let matchingRequirement = "cdhash H\"\(selfHash)\""
+      let mismatchedRequirement = "cdhash H\"\(wrongHash)\""
+      let authorization = try MachineOwnerAuthorization(
+        username: "admin", password: Data("test-secret".utf8)
+      )
+      let sampleTicket = OmarchyRemovalTicket(
+        id: UUID(),
+        kind: .freeSpace,
+        reclaimBytes: 152_000_000_000,
+        macOSBytesAfter: 994_000_000_000
+      )
+
+      // 1. Verified peer with direct anonymous endpoint: bootstrap only hands out
+      // the anonymous endpoint, and ping + credentialed removal run on that direct
+      // peer connection.
+      do {
+        let directService = FakeRemovalXPCService(replyMessage: "verified-direct")
+        let directHost = TestXPCListenerHost(service: directService)
+        defer { directHost.invalidate() }
+        let bootstrapService = FakeRemovalXPCService(
+          replyMessage: "bootstrap-must-not-run-removal",
+          directEndpoint: directHost.endpoint
+        )
+        let bootstrapHost = TestXPCListenerHost(service: bootstrapService)
+        defer { bootstrapHost.invalidate() }
+
+        let factoryCalls = LockedInt()
+        let submitter = try AuthenticatedEngineXPCSubmitter(
+          machServiceName: InstallerProductIdentity.helperIdentifier,
+          helperCodeSigningRequirement: matchingRequirement,
+          requireDirectRemovalEndpoint: true,
+          connectionFactory: {
+            factoryCalls.increment()
+            return NSXPCConnection(listenerEndpoint: bootstrapHost.endpoint)
+          }
+        )
+        let reply = try await submitter.removal(
+          ticket: sampleTicket,
+          confirmation: sampleTicket.confirmation,
+          authorization: authorization
+        )
+        XCTAssertEqual(reply.message, "verified-direct")
+        XCTAssertEqual(factoryCalls.value, 1)
+        XCTAssertEqual(bootstrapService.removalEndpointCalls, 1)
+        XCTAssertEqual(bootstrapService.removalCalls, 0)
+        XCTAssertEqual(directService.pingCalls, 1)
+        XCTAssertEqual(directService.removalCalls, 1)
+        XCTAssertEqual(directService.lastUsername, "admin")
+      }
+
+      // 2. Mismatched peer CDHash: macOS XPC rejects the removalEndpoint reply
+      // with Cocoa error 4102 -> exact `.peerCodeSigningMismatch` and ZERO
+      // removal RPC / credential delivery.
+      do {
+        let directService = FakeRemovalXPCService(replyMessage: "unreachable")
+        let directHost = TestXPCListenerHost(service: directService)
+        defer { directHost.invalidate() }
+        let bootstrapService = FakeRemovalXPCService(
+          replyMessage: "unreachable",
+          directEndpoint: directHost.endpoint
+        )
+        let bootstrapHost = TestXPCListenerHost(service: bootstrapService)
+        defer { bootstrapHost.invalidate() }
+
+        let submitter = try AuthenticatedEngineXPCSubmitter(
+          machServiceName: InstallerProductIdentity.helperIdentifier,
+          helperCodeSigningRequirement: mismatchedRequirement,
+          requireDirectRemovalEndpoint: true,
+          connectionFactory: {
+            NSXPCConnection(listenerEndpoint: bootstrapHost.endpoint)
+          }
+        )
+        do {
+          _ = try await submitter.removal(
+            ticket: sampleTicket,
+            confirmation: sampleTicket.confirmation,
+            authorization: authorization
+          )
+          XCTFail("Expected .peerCodeSigningMismatch")
+        } catch let error as EngineXPCSubmissionError {
+          XCTAssertEqual(error, .peerCodeSigningMismatch)
+        }
+        XCTAssertEqual(bootstrapService.removalCalls, 0)
+        XCTAssertEqual(directService.removalCalls, 0)
+        XCTAssertNil(directService.lastUsername)
+      }
+
+      // 3. Verified peer exits / is replaced immediately after handing out its
+      // anonymous endpoint: the direct endpoint dies permanently in the kernel,
+      // throws `.notSubmitted` (never `.peerCodeSigningMismatch`), and NEVER
+      // sends credentials to the replacement listener.
+      do {
+        let deadDirectService = FakeRemovalXPCService(replyMessage: "dead-peer")
+        let deadDirectHost = TestXPCListenerHost(service: deadDirectService)
+        let replacementService = FakeRemovalXPCService(replyMessage: "replacement-peer")
+        let replacementHost = TestXPCListenerHost(service: replacementService)
+        defer { replacementHost.invalidate() }
+        let bootstrapService = FakeRemovalXPCService(
+          replyMessage: "bootstrap",
+          directEndpoint: deadDirectHost.endpoint,
+          onRemovalEndpoint: {
+            deadDirectHost.invalidate()
+          }
+        )
+        let bootstrapHost = TestXPCListenerHost(service: bootstrapService)
+        defer { bootstrapHost.invalidate() }
+
+        let factoryCalls = LockedInt()
+        let submitter = try AuthenticatedEngineXPCSubmitter(
+          machServiceName: InstallerProductIdentity.helperIdentifier,
+          helperCodeSigningRequirement: matchingRequirement,
+          requireDirectRemovalEndpoint: true,
+          connectionFactory: {
+            let count = factoryCalls.incrementAndGet()
+            let target = count == 1 ? bootstrapHost.endpoint : replacementHost.endpoint
+            return NSXPCConnection(listenerEndpoint: target)
+          }
+        )
+        do {
+          _ = try await submitter.removal(
+            ticket: sampleTicket,
+            confirmation: sampleTicket.confirmation,
+            authorization: authorization
+          )
+          XCTFail("Expected .notSubmitted when direct endpoint dies")
+        } catch let error as EngineXPCSubmissionError {
+          XCTAssertEqual(error, .notSubmitted)
+        }
+        XCTAssertEqual(factoryCalls.value, 1)
+        XCTAssertEqual(deadDirectService.removalCalls, 0)
+        XCTAssertEqual(replacementService.removalCalls, 0)
+        XCTAssertNil(replacementService.lastUsername)
+      }
+
+      // 4. Fallback (`requireDirectRemovalEndpoint: false`): reuses ONE single
+      // connection for `ping` + `removal` (factory called once), and still
+      // maps code-signing failure on `ping` to `.peerCodeSigningMismatch`.
+      do {
+        let fallbackService = FakeRemovalXPCService(replyMessage: "single-conn-ok")
+        let fallbackHost = TestXPCListenerHost(service: fallbackService)
+        defer { fallbackHost.invalidate() }
+
+        let factoryCalls = LockedInt()
+        let matchingSubmitter = try AuthenticatedEngineXPCSubmitter(
+          machServiceName: InstallerProductIdentity.helperIdentifier,
+          helperCodeSigningRequirement: matchingRequirement,
+          requireDirectRemovalEndpoint: false,
+          connectionFactory: {
+            factoryCalls.increment()
+            return NSXPCConnection(listenerEndpoint: fallbackHost.endpoint)
+          }
+        )
+        let reply = try await matchingSubmitter.removal(
+          ticket: sampleTicket,
+          confirmation: sampleTicket.confirmation,
+          authorization: authorization
+        )
+        XCTAssertEqual(reply.message, "single-conn-ok")
+        XCTAssertEqual(factoryCalls.value, 1)
+        XCTAssertEqual(fallbackService.pingCalls, 1)
+        XCTAssertEqual(fallbackService.removalCalls, 1)
+
+        let mismatchedSubmitter = try AuthenticatedEngineXPCSubmitter(
+          machServiceName: InstallerProductIdentity.helperIdentifier,
+          helperCodeSigningRequirement: mismatchedRequirement,
+          requireDirectRemovalEndpoint: false,
+          connectionFactory: {
+            NSXPCConnection(listenerEndpoint: fallbackHost.endpoint)
+          }
+        )
+        do {
+          _ = try await mismatchedSubmitter.removal(
+            ticket: sampleTicket,
+            confirmation: sampleTicket.confirmation,
+            authorization: authorization
+          )
+          XCTFail("Expected .peerCodeSigningMismatch on fallback ping")
+        } catch let error as EngineXPCSubmissionError {
+          XCTAssertEqual(error, .peerCodeSigningMismatch)
+        }
+        XCTAssertEqual(fallbackService.removalCalls, 1)
+      }
+
+      // 5. Real `AuthenticatedEngineXPCListenerDelegate` end-to-end: exercises
+      // its process-scoped anonymous `directListener` (with server-side client
+      // code-signing requirement) + `AuthenticatedEngineXPCSubmitter` (with
+      // client-side peer CDHash requirement) for both review and confirmation.
+      do {
+        let root = FileManager.default.temporaryDirectory
+          .appendingPathComponent(
+            "omarchy-real-xpc-delegate-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let disk = FakeRemovalDisk(
+          RemovalFixtures.converged(), install: RemovalFixtures.convergedInstall)
+        let server = ClosedEngineHelperServer(
+          workingDirectory: root,
+          executor: UnusedXPCTestExecutor(),
+          credentialValidator: AcceptingXPCTestCredentials(),
+          removalDisks: disk,
+          removalAdminValidator: { _ in }
+        )
+        let delegate = try AuthenticatedEngineXPCListenerDelegate(
+          clientCodeSigningRequirement: matchingRequirement,
+          server: server,
+          helperVersion: "99"
+        )
+        let bootstrapListener = NSXPCListener.anonymous()
+        bootstrapListener.setConnectionCodeSigningRequirement(matchingRequirement)
+        bootstrapListener.delegate = delegate
+        bootstrapListener.activate()
+        defer { bootstrapListener.invalidate() }
+
+        let bootstrapEndpoint = bootstrapListener.endpoint
+        let submitter = try AuthenticatedEngineXPCSubmitter(
+          machServiceName: InstallerProductIdentity.helperIdentifier,
+          helperCodeSigningRequirement: matchingRequirement,
+          requireDirectRemovalEndpoint: true,
+          connectionFactory: {
+            NSXPCConnection(listenerEndpoint: bootstrapEndpoint)
+          }
+        )
+        let review = try await submitter.removal()
+        let issuedTicket = try XCTUnwrap(review.ticket)
+        let confirmed = try await submitter.removal(
+          ticket: issuedTicket,
+          confirmation: issuedTicket.confirmation,
+          authorization: authorization
+        )
+        XCTAssertTrue(confirmed.completed)
+        XCTAssertFalse(confirmed.requiresReview)
+      }
+    }
+
+    private static func currentProcessCodeHash() throws -> String {
+      var selfCode: SecCode?
+      XCTAssertEqual(SecCodeCopySelf([], &selfCode), errSecSuccess)
+      let code = try XCTUnwrap(selfCode)
+      var staticCode: SecStaticCode?
+      XCTAssertEqual(SecCodeCopyStaticCode(code, [], &staticCode), errSecSuccess)
+      let resolvedStatic = try XCTUnwrap(staticCode)
+      var info: CFDictionary?
+      XCTAssertEqual(
+        SecCodeCopySigningInformation(
+          resolvedStatic, SecCSFlags(rawValue: kSecCSSigningInformation), &info
+        ),
+        errSecSuccess
+      )
+      let dict = try XCTUnwrap(info as? [String: Any])
+      let digest = try XCTUnwrap(dict[kSecCodeInfoUnique as String] as? Data)
+      XCTAssertFalse(digest.isEmpty)
+      return digest.map { String(format: "%02x", $0) }.joined()
+    }
+
     private static func sampleHost(
       physicalStoreSize: UInt64 = 994_662_584_320,
       containerCeiling: UInt64 = 994_662_584_320
@@ -810,6 +1068,160 @@
     var current: InstallerHelperWorkObservation {
       get { lock.withLock { state } }
       set { lock.withLock { state = newValue } }
+    }
+  }
+
+  private final class LockedInt: @unchecked Sendable {
+    private let lock = NSLock()
+    private var raw = 0
+    var value: Int { lock.withLock { raw } }
+    func increment() { lock.withLock { raw += 1 } }
+    func incrementAndGet() -> Int {
+      lock.withLock {
+        raw += 1
+        return raw
+      }
+    }
+  }
+
+  private struct AcceptingXPCTestCredentials: MachineOwnerCredentialValidating {
+    func validate(_ authorization: MachineOwnerAuthorization) throws {}
+  }
+
+  private struct UnusedXPCTestExecutor: ImportedEngineHandoffExecuting {
+    func execute(
+      _ package: ImportedEngineHandoffPackage,
+      authorization: MachineOwnerAuthorization,
+      operation: EngineHandoffOperation
+    ) async throws -> Data {
+      XCTFail("Unexpected install execution in removal XPC test")
+      return Data()
+    }
+  }
+
+  private final class TestXPCListenerHost: NSObject, NSXPCListenerDelegate, @unchecked Sendable {
+    private let listener: NSXPCListener
+    private let service: FakeRemovalXPCService
+    var endpoint: NSXPCListenerEndpoint { listener.endpoint }
+
+    init(service: FakeRemovalXPCService) {
+      self.listener = NSXPCListener.anonymous()
+      self.service = service
+      super.init()
+      listener.delegate = self
+      listener.activate()
+    }
+
+    func invalidate() {
+      listener.invalidate()
+    }
+
+    func listener(
+      _ listener: NSXPCListener,
+      shouldAcceptNewConnection newConnection: NSXPCConnection
+    ) -> Bool {
+      newConnection.exportedInterface = NSXPCInterface(with: ClosedEngineXPCService.self)
+      newConnection.exportedObject = service
+      newConnection.activate()
+      return true
+    }
+  }
+
+  private final class FakeRemovalXPCService: NSObject, ClosedEngineXPCService, @unchecked Sendable {
+    private let lock = NSLock()
+    private let replyMessage: String
+    private let directEndpoint: NSXPCListenerEndpoint?
+    private let onRemovalEndpoint: (@Sendable () -> Void)?
+    private var _pingCalls = 0
+    private var _removalEndpointCalls = 0
+    private var _removalCalls = 0
+    private var _lastUsername: String?
+
+    var pingCalls: Int { lock.withLock { _pingCalls } }
+    var removalEndpointCalls: Int { lock.withLock { _removalEndpointCalls } }
+    var removalCalls: Int { lock.withLock { _removalCalls } }
+    var lastUsername: String? { lock.withLock { _lastUsername } }
+
+    init(
+      replyMessage: String,
+      directEndpoint: NSXPCListenerEndpoint? = nil,
+      onRemovalEndpoint: (@Sendable () -> Void)? = nil
+    ) {
+      self.replyMessage = replyMessage
+      self.directEndpoint = directEndpoint
+      self.onRemovalEndpoint = onRemovalEndpoint
+    }
+
+    func ping(reply: @escaping @Sendable (Bool) -> Void) {
+      lock.withLock { _pingCalls += 1 }
+      reply(true)
+    }
+
+    func helperVersion(reply: @escaping @Sendable (String) -> Void) {
+      reply("1")
+    }
+
+    func recoveryAccount(
+      action: String, ticket: String, username: String, password: Data,
+      reply: @escaping @Sendable (Data?, NSError?) -> Void
+    ) {
+      reply(nil, nil)
+    }
+
+    func retirePackageInstalledApps(reply: @escaping @Sendable (String) -> Void) {
+      reply("")
+    }
+
+    func prepareForReplacement(token: String, reply: @escaping @Sendable (Bool) -> Void) {
+      reply(true)
+    }
+
+    func cancelReplacement(token: String, reply: @escaping @Sendable () -> Void) {
+      reply()
+    }
+
+    func removalEndpoint(reply: @escaping @Sendable (NSXPCListenerEndpoint?) -> Void) {
+      lock.withLock { _removalEndpointCalls += 1 }
+      onRemovalEndpoint?()
+      reply(directEndpoint)
+    }
+
+    func removal(
+      ticket: String, confirmation: String, machineOwner: String, password: Data,
+      reply: @escaping @Sendable (Data?, NSError?) -> Void
+    ) {
+      lock.withLock {
+        _removalCalls += 1
+        _lastUsername = machineOwner
+      }
+      let data = try? JSONEncoder().encode(OmarchyRemovalReply(message: replyMessage))
+      reply(data, nil)
+    }
+
+    func removalFinalization(ticket: String, reply: @escaping @Sendable (String) -> Void) {
+      reply(RemovalFinalization.unknown.rawValue)
+    }
+
+    func submit(
+      packageDirectory: FileHandle,
+      operation: String,
+      machineOwner: String,
+      password: Data,
+      reply: @escaping @Sendable (Data?, NSError?) -> Void
+    ) {
+      reply(nil, nil)
+    }
+
+    func writeInstallConf(
+      document: Data,
+      storeIdentifier: String,
+      offsetBytes: UInt64,
+      lengthBytes: UInt64,
+      machineOwner: String,
+      password: Data,
+      reply: @escaping @Sendable (Data?, NSError?) -> Void
+    ) {
+      reply(nil, nil)
     }
   }
 #endif

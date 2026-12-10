@@ -183,18 +183,22 @@ struct OnePageInstallerView: View {
         !session.isSimulation && failure.device?.activeWork?.activeResizeStoreIdentifier != nil
         ? failure.device?.activeWork : nil
       let displayedHeadline: String = {
-        guard relaunchWork != nil else { return failure.headline }
+        guard let store = relaunchWork?.activeResizeStoreIdentifier else { return failure.headline }
         switch relaunchResizeState {
-        case .finished: return PlainLanguage.relaunchResizeFinishedHeadline
-        case .unverifiable: return PlainLanguage.relaunchResizeUnverifiableHeadline
+        case .finished: return PlainLanguage.relaunchResizeFinishedHeadline(storeIdentifier: store)
+        case .unverifiable:
+          return PlainLanguage.relaunchResizeUnverifiableHeadline(storeIdentifier: store)
         default: return failure.headline
         }
       }()
       let displayedDetail: String = {
-        guard relaunchWork != nil else { return failure.plainDetail }
+        guard let store = relaunchWork?.activeResizeStoreIdentifier else {
+          return failure.plainDetail
+        }
         switch relaunchResizeState {
-        case .finished: return PlainLanguage.relaunchResizeFinishedGuidance
-        case .unverifiable: return PlainLanguage.relaunchResizeUnverifiableGuidance
+        case .finished: return PlainLanguage.relaunchResizeFinishedGuidance(storeIdentifier: store)
+        case .unverifiable:
+          return PlainLanguage.relaunchResizeUnverifiableGuidance(storeIdentifier: store)
         default: return failure.plainDetail
         }
       }()
@@ -1105,13 +1109,17 @@ private struct RelaunchResizeMonitorPanel: View {
       Group {
         switch monitor.watchedResizeState {
         case .finished:
-          Text(PlainLanguage.relaunchResizeFinishedGuidance)
-            .font(OmarchyTheme.detail)
-            .foregroundStyle(OmarchyTheme.secondaryText)
+          if let store = activeWork.activeResizeStoreIdentifier {
+            Text(PlainLanguage.relaunchResizeFinishedGuidance(storeIdentifier: store))
+              .font(OmarchyTheme.detail)
+              .foregroundStyle(OmarchyTheme.secondaryText)
+          }
         case .unverifiable:
-          Text(PlainLanguage.relaunchResizeUnverifiableGuidance)
-            .font(OmarchyTheme.detail)
-            .foregroundStyle(OmarchyTheme.secondaryText)
+          if let store = activeWork.activeResizeStoreIdentifier {
+            Text(PlainLanguage.relaunchResizeUnverifiableGuidance(storeIdentifier: store))
+              .font(OmarchyTheme.detail)
+              .foregroundStyle(OmarchyTheme.secondaryText)
+          }
         case .notWatched, .checking, .running:
           TimelineView(.periodic(from: origin, by: 1)) { context in
             let elapsed = max(0, context.date.timeIntervalSince(origin))
@@ -1137,10 +1145,12 @@ private struct RelaunchResizeMonitorPanel: View {
                       storeIdentifier: store
                     )
                   )
-                case .nonBootDisk:
-                  Text(PlainLanguage.externalResizeExtendedWaitGuidance(storeIdentifier: store))
-                    .font(OmarchyTheme.detail)
-                    .foregroundStyle(OmarchyTheme.secondaryText)
+                case .otherContainer:
+                  Text(
+                    PlainLanguage.otherContainerResizeExtendedWaitGuidance(storeIdentifier: store)
+                  )
+                  .font(OmarchyTheme.detail)
+                  .foregroundStyle(OmarchyTheme.secondaryText)
                 case .unknown:
                   Text(
                     PlainLanguage.unknownTargetResizeExtendedWaitGuidance(storeIdentifier: store)

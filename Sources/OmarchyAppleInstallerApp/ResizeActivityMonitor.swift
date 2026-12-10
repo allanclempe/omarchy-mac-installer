@@ -158,9 +158,9 @@ final class ResizeActivityMonitor {
   /// Classifies whether `storeIdentifier` (for example `disk0s2` or `disk3`)
   /// resolves in IOKit to the boot macOS APFS container or its underlying
   /// physical store partition (stopping before `IOGUIDPartitionScheme` so
-  /// sibling partitions on `disk0` and external drives classify as `.nonBootDisk`),
-  /// returning `.unknown` whenever `statfs` fails or either IOKit walk is
-  /// empty/incomplete rather than misclaiming a non-boot disk. Uses zero `diskutil` calls.
+  /// sibling containers on `disk0` and external drives classify as
+  /// `.otherContainer`), returning `.unknown` whenever `statfs` fails or either
+  /// IOKit walk is empty/incomplete. Uses zero `diskutil` calls.
   nonisolated static func classifyTarget(
     _ storeIdentifier: String?,
     bootDiskResolver: () -> String? = bootDataContainerDisk,
@@ -182,7 +182,7 @@ final class ResizeActivityMonitor {
     else {
       return .unknown
     }
-    return .nonBootDisk
+    return .otherContainer
   }
 
   private nonisolated static func preGPTRegistryChain(forBSDName bsdName: String) -> PreGPTChain {

@@ -2656,7 +2656,8 @@
       }
 
       // Active resize starting during evidence recheck before the first deletion
-      // refuses before modifying the startup disk, writing a journal, or deleting.
+      // refuses immediately BEFORE reading startup state (`diskutil info`),
+      // modifying the startup disk, writing a journal, or deleting.
       do {
         let root = try temporaryDirectory()
         defer { try? FileManager.default.removeItem(at: root) }
@@ -2666,12 +2667,14 @@
         let service = server(root: root, disk: disk)
         let review = try await service.removal(ticketID: nil, confirmation: "", authorization: nil)
         let ticket = try XCTUnwrap(review.ticket)
+        let readsAfterReview = disk.startupReads
         disk.afterPlanning = { $0.safetyProbe = StubRemovalHostSafetyProbe(activeResize: true) }
         let reply = try await service.removal(
           ticketID: ticket.id, confirmation: ticket.confirmation, authorization: authorization()
         )
         XCTAssertFalse(reply.completed)
         XCTAssertFalse(reply.requiresReview)
+        XCTAssertEqual(disk.startupReads, readsAfterReview)
         XCTAssertTrue(disk.startupWrites.isEmpty)
         XCTAssertTrue(disk.operations.isEmpty)
         let recordURL = root.appendingPathComponent("removal-\(ticket.id.uuidString).json")
@@ -2679,9 +2682,10 @@
         XCTAssertFalse(RemovalText.activeResizeRunning.lowercased().contains("restart"))
       }
 
-      // Active resize starting between the first persistent bless write and a
-      // second --nextonly write stops before the second write, deletes nothing,
-      // and reports the persistent startup disk change already made.
+      // Active resize starting right after the first persistent bless write
+      // stops BEFORE reading post-write startup state (`diskutil info`) or
+      // performing a second `--nextonly` write, deletes nothing, and reports
+      // the persistent startup disk change already made.
       do {
         let root = try temporaryDirectory()
         defer { try? FileManager.default.removeItem(at: root) }
@@ -2692,16 +2696,43 @@
         let service = server(root: root, disk: disk)
         let review = try await service.removal(ticketID: nil, confirmation: "", authorization: nil)
         let ticket = try XCTUnwrap(review.ticket)
+        let readsAfterReview = disk.startupReads
         let reply = try await service.removal(
           ticketID: ticket.id, confirmation: ticket.confirmation, authorization: authorization()
         )
         XCTAssertFalse(reply.completed)
         XCTAssertFalse(reply.requiresReview)
+        XCTAssertEqual(disk.startupReads, readsAfterReview + 1)
         XCTAssertEqual(disk.startupWrites.count, 1)
         XCTAssertTrue(disk.operations.isEmpty)
         XCTAssertTrue(reply.message.contains("startup disk"))
         XCTAssertTrue(reply.message.contains("Nothing was deleted."))
         XCTAssertFalse(reply.message.contains("No disk changes were made."))
+      }
+
+      // Active resize starting right after the second `--nextonly` bless write
+      // stops BEFORE reading confirmation startup state (`diskutil info`) and
+      // deletes nothing.
+      do {
+        let root = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let disk = FakeRemovalDisk(F.converged(), install: F.convergedInstall)
+        disk.startupState = .other("Omarchy")
+        disk.startupAfterSet = [.success(.nextStartupOverride), .success(.macOS)]
+        disk.flipActiveResizeAfterSecondStartupWrite = true
+        let service = server(root: root, disk: disk)
+        let review = try await service.removal(ticketID: nil, confirmation: "", authorization: nil)
+        let ticket = try XCTUnwrap(review.ticket)
+        let readsAfterReview = disk.startupReads
+        let reply = try await service.removal(
+          ticketID: ticket.id, confirmation: ticket.confirmation, authorization: authorization()
+        )
+        XCTAssertFalse(reply.completed)
+        XCTAssertFalse(reply.requiresReview)
+        XCTAssertEqual(disk.startupReads, readsAfterReview + 2)
+        XCTAssertEqual(disk.startupWrites.count, 2)
+        XCTAssertTrue(disk.operations.isEmpty)
+        XCTAssertTrue(reply.message.contains("Nothing was deleted."))
       }
     }
   }

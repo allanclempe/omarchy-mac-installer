@@ -100,9 +100,10 @@
     /// Confirmed to resolve to the running boot macOS APFS container or its
     /// physical store partition.
     case bootContainer
-    /// Confirmed to resolve cleanly in IOKit to a disk/partition disjoint from
-    /// the boot macOS container.
-    case nonBootDisk
+    /// Confirmed to resolve cleanly in IOKit to another container/partition
+    /// disjoint from the boot macOS container (for example a sibling container
+    /// on the internal SSD or an external disk).
+    case otherContainer
     /// Could not verify whether the target belongs to the boot container.
     case unknown
   }

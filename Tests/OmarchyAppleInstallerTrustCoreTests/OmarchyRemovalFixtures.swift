@@ -318,6 +318,8 @@
     var preCommandRefusalFlipsActiveResize = false
     var activeResizeAfterOperations: Int?
     var flipActiveResizeAfterFirstStartupWrite = false
+    var flipActiveResizeAfterSecondStartupWrite = false
+    var startupReads = 0
     let failAt: Int?
     let skipGrowth: Bool
 
@@ -362,7 +364,10 @@
       }
       return RemovalEvidence(files: files)
     }
-    func startup(_ snapshot: RemovalSnapshot) throws -> RemovalStartup { startupState }
+    func startup(_ snapshot: RemovalSnapshot) throws -> RemovalStartup {
+      startupReads += 1
+      return startupState
+    }
     func setMacOSStartup(
       _ snapshot: RemovalSnapshot, nextOnly: Bool, authorization: MachineOwnerAuthorization
     ) throws {
@@ -371,6 +376,9 @@
       guard !startupAfterSet.isEmpty else { throw RemovalStartupRefusal(reason: "unexpected") }
       startupState = try startupAfterSet.removeFirst().get()
       if flipActiveResizeAfterFirstStartupWrite && startupWrites.count == 1 {
+        safetyProbe = StubRemovalHostSafetyProbe(activeResize: true)
+      }
+      if flipActiveResizeAfterSecondStartupWrite && startupWrites.count == 2 {
         safetyProbe = StubRemovalHostSafetyProbe(activeResize: true)
       }
     }

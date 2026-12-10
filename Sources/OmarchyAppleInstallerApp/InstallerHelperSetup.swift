@@ -68,7 +68,8 @@ enum InstallerHelperSetup {
     }
     return try AuthenticatedEngineXPCSubmitter(
       machServiceName: configuration.helperMachServiceName,
-      helperCodeSigningRequirement: requirement
+      helperCodeSigningRequirement: requirement,
+      requireDirectRemovalEndpoint: canInstall
     )
   }
 

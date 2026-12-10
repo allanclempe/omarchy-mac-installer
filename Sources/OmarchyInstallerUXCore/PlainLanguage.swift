@@ -213,21 +213,28 @@
       "macOS storage resize is taking longer than usual"
     public static let resizeExtendedWaitGuidance =
       "Large macOS volumes can take 30–60+ minutes to prepare while macOS moves files and checks storage. Keep this Mac open and plugged in, and do not start another installation. If disk activity stays flat for a long time and the installer never finishes, check the running disk operation in Activity Monitor or contact support before taking recovery steps. After any interrupted resize and a clean restart, Installation → Remove Omarchy… can inspect the disk layout and reclaim trapped space without deleting macOS files."
-    public static let relaunchResizeFinishedHeadline =
-      "The background disk resize appears to have finished"
-    public static let relaunchResizeFinishedGuidance =
-      "The disk resize appears to have finished. Choose Check again to inspect the current disk state."
-    public static let relaunchResizeUnverifiableHeadline =
-      "Couldn’t confirm whether the disk resize is still running"
-    public static let relaunchResizeUnverifiableGuidance =
-      "Couldn’t confirm whether the disk resize is still running. Choose Check again to recheck."
+    public static func relaunchResizeFinishedHeadline(storeIdentifier: String) -> String {
+      "The disk resize on \(storeIdentifier) appears to have finished"
+    }
+
+    public static func relaunchResizeFinishedGuidance(storeIdentifier: String) -> String {
+      "The watched disk resize on \(storeIdentifier) appears to have finished. Choose Check again to inspect the current disk state and confirm no other disk operations are running."
+    }
+
+    public static func relaunchResizeUnverifiableHeadline(storeIdentifier: String) -> String {
+      "Couldn’t confirm whether the disk resize on \(storeIdentifier) is still running"
+    }
+
+    public static func relaunchResizeUnverifiableGuidance(storeIdentifier: String) -> String {
+      "Couldn’t confirm whether the disk resize on \(storeIdentifier) is still running. Choose Check again to recheck."
+    }
 
     public static func bootContainerResizeExtendedWaitGuidance(storeIdentifier: String) -> String {
       "The disk resize on \(storeIdentifier) is still running on macOS’s startup disk. Resizing a large macOS container can take 30–60+ minutes. Wait for it to finish, or verify in Activity Monitor whether it is still making progress before taking any recovery steps, then choose Check again."
     }
 
-    public static func externalResizeExtendedWaitGuidance(storeIdentifier: String) -> String {
-      "The disk resize on \(storeIdentifier) is still running on a non-boot disk. Wait for it to finish, then choose Check again."
+    public static func otherContainerResizeExtendedWaitGuidance(storeIdentifier: String) -> String {
+      "The disk resize on \(storeIdentifier) is still running on another storage container (not macOS’s startup container). Wait for it to finish, then choose Check again."
     }
 
     public static func unknownTargetResizeExtendedWaitGuidance(storeIdentifier: String) -> String {

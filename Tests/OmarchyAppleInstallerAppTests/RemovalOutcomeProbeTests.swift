@@ -127,7 +127,7 @@
         ),
         .bootContainer
       )
-      // Two COMPLETE, disjoint, non-empty IOKit pre-GPT chains -> confirmed .nonBootDisk.
+      // Two COMPLETE, disjoint, non-empty IOKit pre-GPT chains -> confirmed .otherContainer.
       XCTAssertEqual(
         ResizeActivityMonitor.classifyTarget(
           "disk5s2",
@@ -137,10 +137,10 @@
               ? .init(ids: [10, 20], complete: true) : .init(ids: [99], complete: true)
           }
         ),
-        .nonBootDisk
+        .otherContainer
       )
       // Partial / truncated walk on EITHER side with disjoint IDs MUST return
-      // .unknown rather than falsely claiming .nonBootDisk.
+      // .unknown rather than falsely claiming .otherContainer.
       XCTAssertEqual(
         ResizeActivityMonitor.classifyTarget(
           "disk0s2",

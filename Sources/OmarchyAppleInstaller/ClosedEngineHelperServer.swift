@@ -609,6 +609,7 @@
     private let retirement: PackageInstalledAppRetirement
     private let mayRetirePackageApps: Bool
     private let clientRequirement: String?
+    private let directEndpoint: NSXPCListenerEndpoint?
 
     /// - Parameter version: the helper's build version, or empty when it
     ///   carries none.
@@ -618,17 +619,22 @@
     ///   running from PrivilegedHelperTools, removes the package's app. An
     ///   ad hoc build's helper runs from inside that app and accepts any
     ///   client with the app's identifier, so it leaves it alone.
+    /// - Parameter directEndpoint: process-scoped anonymous listener endpoint
+    ///   for peer-bound removal connections that cannot reconnect to another
+    ///   process if this helper exits.
     public init(
       server: ClosedEngineHelperServer, version: String = "",
       retirement: PackageInstalledAppRetirement = PackageInstalledAppRetirement(),
       mayRetirePackageApps: Bool = ClosedEngineXPCServiceEndpoint.runsFromPrivilegedHelperTools(),
-      clientRequirement: String? = nil
+      clientRequirement: String? = nil,
+      directEndpoint: NSXPCListenerEndpoint? = nil
     ) {
       self.server = server
       self.clientRequirement = clientRequirement
       self.version = version
       self.retirement = retirement
       self.mayRetirePackageApps = mayRetirePackageApps
+      self.directEndpoint = directEndpoint
     }
 
     public static func runsFromPrivilegedHelperTools() -> Bool {
@@ -701,6 +707,10 @@
         }
         reply(PackageInstalledAppRetirement.summary(retirement.run()))
       }
+    }
+
+    public func removalEndpoint(reply: @escaping @Sendable (NSXPCListenerEndpoint?) -> Void) {
+      reply(server.isRetiring ? nil : directEndpoint)
     }
 
     public func removal(
@@ -1002,6 +1012,7 @@
     NSObject, NSXPCListenerDelegate
   {
     private let clientCodeSigningRequirement: String
+    private let directListener: NSXPCListener
     private let endpoint: ClosedEngineXPCServiceEndpoint
 
     /// - Parameter helperVersion: the build version the helper reports; by
@@ -1019,9 +1030,20 @@
         throw ClosedEngineHelperError.invalidClientRequirement
       }
       self.clientCodeSigningRequirement = clientCodeSigningRequirement
+      let directListener = NSXPCListener.anonymous()
+      directListener.setConnectionCodeSigningRequirement(clientCodeSigningRequirement)
+      self.directListener = directListener
       endpoint = ClosedEngineXPCServiceEndpoint(
         server: server, version: helperVersion,
-        clientRequirement: clientCodeSigningRequirement)
+        clientRequirement: clientCodeSigningRequirement,
+        directEndpoint: directListener.endpoint)
+      super.init()
+      directListener.delegate = self
+      directListener.activate()
+    }
+
+    deinit {
+      directListener.invalidate()
     }
 
     public func listener(

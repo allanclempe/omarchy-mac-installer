@@ -359,11 +359,8 @@ struct OmarchyRemovalSheet: View {
       message = reply.message
     } catch EngineXPCSubmissionError.invalidCodeSigningRequirement {
       message = PlainLanguage.removalServiceMismatch
-    } catch EngineXPCSubmissionError.notSubmitted {
-      let fallback =
-        InstallerHelperSetup.canInstall
-        ? PlainLanguage.removalServiceNotResponding : PlainLanguage.removalServiceMissing
-      message = await unstartedRemovalMessage(fallback: fallback)
+    } catch EngineXPCSubmissionError.peerCodeSigningMismatch {
+      message = PlainLanguage.removalRunningServiceMismatch
     } catch {
       message =
         InstallerHelperSetup.canInstall
@@ -492,10 +489,14 @@ struct OmarchyRemovalSheet: View {
       completed = reply.completed
       if reply.requiresReview { onRequiresReview() }
       message = reply.message
+    } catch EngineXPCSubmissionError.peerCodeSigningMismatch {
+      // Rejected by XPC code-signing requirement before removal started.
+      submitted = false
+      message = PlainLanguage.removalRunningServiceMismatch
     } catch EngineXPCSubmissionError.notSubmitted {
       // Never sent, so nothing started and nothing needs review.
       submitted = false
-      message = await unstartedRemovalMessage(fallback: PlainLanguage.removalNotStarted)
+      message = PlainLanguage.removalNotStarted
     } catch {
       let helperRetired = await RemovalOutcomeProbe.helperRetired()
       let helperStays = RemovalOutcomeProbe.helperStaysAfterRemoval(
@@ -529,16 +530,6 @@ struct OmarchyRemovalSheet: View {
         connectionLost()
       }
     }
-  }
-
-  private func unstartedRemovalMessage(fallback: String) async -> String {
-    if InstallerHelperSetup.canInstall,
-      let unpinned = try? InstallerHelperSetup.submitter(),
-      await unpinned.pingResult(timeout: .seconds(2)) == .answered
-    {
-      return PlainLanguage.removalRunningServiceMismatch
-    }
-    return fallback
   }
 
   private func connectionLost() {

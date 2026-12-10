@@ -707,6 +707,9 @@
               "The installation changed since you reviewed it. Close this window and review removal again."
           )
         }
+        guard !disks.hasActiveResizeProcess() else {
+          throw RemovalFailure(message: RemovalText.activeResizeRunning)
+        }
         let startup = try disks.startup(first)
         if startup != .macOS {
           guard let reviewed = plan.startup, startup == reviewed else {
@@ -969,6 +972,13 @@
         throw RemovalFailure(
           message: RemovalText.startupRefused(name, reason: refusal.reason), complete: true)
       }
+      guard !disks.hasActiveResizeProcess() else {
+        throw RemovalFailure(
+          message:
+            "\(RemovalText.activeResizeRunningStopped) macOS accepted the startup disk change for “\(name)”, but the installer couldn’t verify startup state safely while a disk resize is running. Nothing was deleted.",
+          complete: true
+        )
+      }
       var now = try disks.startup(snapshot)
       if now == .nextStartupOverride {
         guard !disks.hasActiveResizeProcess() else {
@@ -984,6 +994,13 @@
           let reason = (error as? RemovalStartupRefusal)?.reason ?? error.localizedDescription
           throw RemovalFailure(
             message: RemovalText.startupUnconfirmed(name, now, reason: reason), complete: true)
+        }
+        guard !disks.hasActiveResizeProcess() else {
+          throw RemovalFailure(
+            message:
+              "\(RemovalText.activeResizeRunningStopped) macOS accepted the startup disk change for “\(name)”, but the installer couldn’t confirm the updated startup state safely while a disk resize is running. Nothing was deleted.",
+            complete: true
+          )
         }
         now = try disks.startup(snapshot)
       }

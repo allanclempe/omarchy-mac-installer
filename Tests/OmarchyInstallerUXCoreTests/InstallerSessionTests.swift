@@ -344,8 +344,32 @@
       XCTAssertFalse(bootGuidance.contains("expanding"))
       XCTAssertFalse(bootGuidance.contains("shrink"))
       XCTAssertTrue(
+        PlainLanguage.otherContainerResizeExtendedWaitGuidance(storeIdentifier: "disk0s5")
+          .contains("another storage container")
+      )
+      XCTAssertFalse(
+        PlainLanguage.otherContainerResizeExtendedWaitGuidance(storeIdentifier: "disk0s5")
+          .contains("non-boot disk")
+      )
+      XCTAssertTrue(
         PlainLanguage.unknownTargetResizeExtendedWaitGuidance(storeIdentifier: "disk0s2")
           .contains("couldn’t confirm which disk")
+      )
+      XCTAssertTrue(
+        PlainLanguage.relaunchResizeFinishedHeadline(storeIdentifier: "disk0s2")
+          .contains("disk0s2")
+      )
+      XCTAssertTrue(
+        PlainLanguage.relaunchResizeFinishedGuidance(storeIdentifier: "disk0s2")
+          .contains("disk0s2")
+      )
+      XCTAssertTrue(
+        PlainLanguage.relaunchResizeUnverifiableHeadline(storeIdentifier: "disk0s2")
+          .contains("disk0s2")
+      )
+      XCTAssertTrue(
+        PlainLanguage.relaunchResizeUnverifiableGuidance(storeIdentifier: "disk0s2")
+          .contains("disk0s2")
       )
 
       // Persistent on-disk removal service mismatch never suggests an ineffective
