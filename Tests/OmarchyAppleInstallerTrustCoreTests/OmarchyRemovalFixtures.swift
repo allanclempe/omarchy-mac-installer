@@ -43,7 +43,8 @@
     /// Lays partitions out from the ISC's usual offset, numbering disk0s1….
     static func snapshot(
       macOSSize: UInt64, _ rows: [Row], extraContainers: [RemovalContainer] = [],
-      installs: [Install] = []
+      installs: [Install] = [],
+      macOSContainerCeiling: UInt64? = nil
     ) -> RemovalSnapshot {
       var offset: UInt64 = 24_576
       var parts = [RemovalPartition]()
@@ -83,7 +84,8 @@
       return RemovalSnapshot(
         disk: "disk0", devicePath: "IODeviceTree:/arm-io/ans", diskSize: offset + 20_480,
         macOSStoreUUID: mac, macOSContainerUUID: macContainer, partitions: parts,
-        containers: ([macOS] + stubs + extraContainers).sorted { $0.uuid < $1.uuid })
+        containers: ([macOS] + stubs + extraContainers).sorted { $0.uuid < $1.uuid },
+        macOSContainerCeiling: macOSContainerCeiling ?? macOSSize)
     }
 
     static func stubContainer(
@@ -190,6 +192,20 @@
       snapshot(macOSSize: 461_584_287_744, [.free(32_800_505_856)])
     }
 
+    /// Issue #196 trapped APFS state: GPT partition stays at `partitionSize` while
+    /// APFS `CapacityCeiling` committed at `containerCeiling`.
+    static func trappedSpace(
+      partitionSize: UInt64 = 994_662_584_320,
+      containerCeiling: UInt64 = 842_663_104_512,
+      trailingFree: UInt64 = 0
+    ) -> RemovalSnapshot {
+      snapshot(
+        macOSSize: partitionSize,
+        trailingFree > 0 ? [.free(trailingFree)] : [],
+        macOSContainerCeiling: containerCeiling
+      )
+    }
+
     // MARK: Refusals
 
     static func foreignAPFS() -> RemovalSnapshot {
@@ -284,11 +300,20 @@
     var startupWrites = [(nextOnly: Bool, afterDeletion: Bool)]()
     var startupPasswords = [Data]()
     var operations = [String]()
+    var snapshotCalls = 0
     var evidenceReads = 0
     var limitOverride: UInt64?
     var afterPlanning: ((FakeRemovalDisk) -> Void)?
+    var safetyProbe: any RemovalHostSafetyProbing = StubRemovalHostSafetyProbe()
     /// A failing container delete first drops the container's last volume.
     var deleteChangesBeforeFailing = false
+    /// Fault injection for trapped-space Step 1 / Step 2 failure scenarios.
+    var skipCeilingGrowth = false
+    var skipStep1Resize = false
+    var overrideStep1Size: UInt64?
+    var step1MutatesBeforeFailing = false
+    var driftUUIDAfterStep1 = false
+    var driftOffsetAfterStep1 = false
     let failAt: Int?
     let skipGrowth: Bool
 
@@ -303,7 +328,16 @@
       self.skipGrowth = skipGrowth
     }
 
-    func snapshot() throws -> RemovalSnapshot { state }
+    func hasActiveResizeProcess() -> Bool {
+      safetyProbe.hasActiveResizeProcess()
+    }
+    func requireRebootBeforeTrappedSpaceRecovery(for geometry: TrappedSpaceGeometry) throws {
+      try safetyProbe.requireRebootBeforeTrappedSpaceRecovery(for: geometry)
+    }
+    func snapshot() throws -> RemovalSnapshot {
+      snapshotCalls += 1
+      return state
+    }
     func evidence(for installation: RemovalInstallation, disk: String) throws -> RemovalEvidence {
       evidenceReads += 1
       if evidenceReads == 2 { afterPlanning?(self) }
@@ -343,11 +377,37 @@
       try record("erase:\(partition.uuid)")
       state.partitions.removeAll { $0.uuid == partition.uuid }
     }
+    func resizeContainer(_ macOS: RemovalPartition, to bytes: UInt64, disk: String) throws {
+      if step1MutatesBeforeFailing, operations.count + 1 == failAt {
+        state.macOSContainerCeiling = bytes
+      }
+      try record("resize:\(macOS.uuid):\(bytes)")
+      guard !skipStep1Resize,
+        let index = state.partitions.firstIndex(where: { $0.uuid == macOS.uuid })
+      else { return }
+      let original = state.partitions[index]
+      let updatedUUID = driftUUIDAfterStep1 ? RemovalFixtures.id(777) : original.uuid
+      let updatedOffset = driftOffsetAfterStep1 ? original.offset + 4_096 : original.offset
+      let resultingSize = overrideStep1Size ?? bytes
+      state.partitions[index] = RemovalPartition(
+        identifier: original.identifier,
+        uuid: updatedUUID,
+        type: original.type,
+        offset: updatedOffset,
+        size: resultingSize,
+        name: original.name
+      )
+      state.macOSContainerCeiling = resultingSize
+    }
     func growContainer(_ macOS: RemovalPartition, disk: String) throws {
       try record("grow:\(macOS.uuid)")
       if !skipGrowth, let index = state.partitions.firstIndex(where: { $0.uuid == macOS.uuid }) {
         let next = state.partitions.filter { $0.offset > macOS.offset }.map(\.offset).min()!
-        state.partitions[index].size = next - macOS.offset
+        let grownSize = next - macOS.offset
+        state.partitions[index].size = grownSize
+        if !skipCeilingGrowth {
+          state.macOSContainerCeiling = grownSize
+        }
       }
     }
     private func record(_ operation: String) throws {

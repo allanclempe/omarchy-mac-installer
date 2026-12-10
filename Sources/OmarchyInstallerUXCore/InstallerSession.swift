@@ -252,7 +252,14 @@
       do {
         let host = try await environment.inspect()
         recoveryAccount = nil
-        if !host.existingInstalls.isEmpty {
+        if let activeWork = host.activeWork {
+          phase = .unsupported(PlainLanguage.activeWork(activeWork).on(host))
+        } else if host.workStateUnknown {
+          phase = .unsupported(PlainLanguage.workStateUnknown.on(host))
+        } else if let trapped = host.trappedContainer {
+          lastHost = host
+          phase = .unsupported(PlainLanguage.trappedContainer(trapped).on(host))
+        } else if !host.existingInstalls.isEmpty {
           // Refuse before anything is fetched: no catalog, no download.
           lastHost = host
           phase = .existingInstallRefused(host: host)

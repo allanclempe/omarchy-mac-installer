@@ -131,7 +131,7 @@
       let fake = FakeDiskutil(model)
       fake.espFiles = F.files(for: F.alarmInstall, in: model)
       let disk = fake.makeOperator()
-      guard case .installation(let found, _, _) = try RemovalLayout.recognize(model) else {
+      guard case .installation(let found, _, _, _) = try RemovalLayout.recognize(model) else {
         return XCTFail("installation expected")
       }
       let esp = found.esp
@@ -284,6 +284,7 @@
       ]
       let changes = [
         ["apfs", "deleteContainer", "disk0s3"], ["eraseVolume", "free", "none", "disk0s4"],
+        ["apfs", "resizeContainer", "disk0s2", "992514932736"],
         ["apfs", "resizeContainer", "disk0s2", "0"],
       ]
       for argv in queries { XCTAssertTrue(MacRemovalDiskOperator.isQuery(argv), "\(argv)") }
@@ -339,6 +340,25 @@
       XCTAssertEqual(
         try fake.makeOperator().growLimit(model.partitions[1], disk: "disk0"), 494_384_793_600)
       XCTAssertEqual(fake.log.last, ["apfs", "resizeContainer", "disk0s2", "limits", "-plist"])
+    }
+
+    func testSnapshotParsesCapacityCeilingAndResizeContainerPassesExactDecimalBytes() throws {
+      let model = F.trappedSpace()
+      let fake = FakeDiskutil(model)
+      let disk = fake.makeOperator()
+      let snapshot = try disk.snapshot()
+      XCTAssertEqual(snapshot.macOSContainerCeiling, 842_663_104_512)
+
+      let notch: UInt64 = 992_514_932_736
+      try disk.resizeContainer(model.partitions[1], to: notch, disk: "disk0")
+      try disk.growContainer(model.partitions[1], disk: "disk0")
+      XCTAssertEqual(
+        fake.log.filter { $0.first == "apfs" && $0[1] == "resizeContainer" },
+        [
+          ["apfs", "resizeContainer", "disk0s2", "992514932736"],
+          ["apfs", "resizeContainer", "disk0s2", "0"],
+        ]
+      )
     }
 
     func testNativeParserAcceptsAppleSSDReportedAsUnknownWhenListedPhysical() throws {
@@ -523,7 +543,8 @@
             image.setFAT(first, first)
           }
           return try OmarchyRemovalFATVolumeTests.volume(image.data)
-        })
+        },
+        safetyProbe: StubRemovalHostSafetyProbe())
     }
 
     func run(_ arguments: [String]) throws -> Data {
@@ -593,8 +614,12 @@
         return [
           "Containers": model.containers.map { container -> [String: Any] in
             let store = model.partitions.first { $0.uuid == container.storeUUID }!
+            let ceiling =
+              container.uuid == model.macOSContainerUUID
+              ? (model.macOSContainerCeiling ?? store.size) : store.size
             return [
               "ContainerReference": reference(container), "APFSContainerUUID": container.uuid,
+              "CapacityCeiling": ceiling,
               "PhysicalStores": [["DeviceIdentifier": store.identifier]],
               "Volumes": container.volumes.map {
                 [

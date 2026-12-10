@@ -419,9 +419,13 @@ struct OmarchyRemovalSheet: View {
         : await RemovalOutcomeProbe.finalization {
           await client.removalFinalization(ticket: ticket.id)
         }
+      // Skip diskutil when the helper explicitly reports .busy — a stalled
+      // storage daemon can block diskutil and would confirm nothing anyway.
+      let macOSBytes: UInt64? =
+        keptHelper == .busy ? nil : await RemovalOutcomeProbe.macOSContainerBytes()
       let outcome = RemovalConnectionLoss(
         helperRetired: helperRetired, helperStays: helperStays, keptHelper: keptHelper,
-        macOSContainerBytes: RemovalOutcomeProbe.macOSContainerBytes(),
+        macOSContainerBytes: macOSBytes,
         macOSBytesAfter: ticket.macOSBytesAfter, reclaimBytes: ticket.reclaimBytes)
       switch outcome {
       case .completed:
@@ -543,6 +547,7 @@ private struct RemovalSheetHeightCapReader: NSViewRepresentable {
     case startupDisk = "Starts up from Omarchy"
     case startupFailed = "Startup disk not changed"
     case freeSpace = "Free space only"
+    case trappedSpace = "Trapped resize space"
     case none = "No installation"
     case ambiguous = "Unfamiliar or partial layout"
     case helperUnavailable = "Helper unavailable"
@@ -589,6 +594,16 @@ private struct RemovalSheetHeightCapReader: NSViewRepresentable {
               "macOS takes all the unallocated space directly after it, whatever put it there."
             ]),
           "No installation was found, but 32.8 GB directly after macOS is unallocated. macOS can take it back. Nothing will be deleted."
+        )
+      case .trappedSpace:
+        return (
+          ticket(
+            kind: .freeSpace, macOS: 842_663_104_512, deletions: [], free: 151_999_479_808,
+            recovery: "disk0s3",
+            notes: [
+              "macOS reclaims the trapped space inside its partition in two resize steps without deleting any files."
+            ]),
+          "No installation was found, but 152.0 GB inside your macOS partition is trapped from an interrupted resize (container 842.7 GB inside a 994.7 GB partition). macOS can reclaim it in two steps. Nothing will be deleted."
         )
       case .asahi:
         return (
@@ -638,6 +653,7 @@ private struct RemovalSheetHeightCapReader: NSViewRepresentable {
       case .asahi:
         "“Arch Linux ARM” and its data have been removed. The freed space is now part of macOS."
       case .freeSpace: "The free space is now part of macOS."
+      case .trappedSpace: "The trapped space has been returned to macOS."
       case .startupDisk:
         "“Omarchy” and its data have been removed. The freed space is now part of macOS."
       case .startupFailed:

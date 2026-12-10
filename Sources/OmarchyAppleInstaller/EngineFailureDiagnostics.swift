@@ -26,6 +26,9 @@
     /// This Mac's system firmware is older than every OS firmware the release
     /// allows (`omarchy_firmware.require_available`): macOS must be updated.
     case macOSUpdateRequired = 6
+    /// APFS container `CapacityCeiling` does not match its physical store GPT
+    /// partition `Size` (`PlanningError: inconsistent macOS resize metrics`).
+    case inconsistentMacOSResizeMetrics = 7
 
     static let firmwareTooOldPrefix = "system firmware is older than macOS "
 
@@ -41,6 +44,10 @@
       if exception == "FirmwareRequirementError" {
         return requiredMacOSVersion(inMessage: message) != nil
           ? .macOSUpdateRequired : .unclassified
+      }
+      if exception == "PlanningError" {
+        return message == "inconsistent macOS resize metrics"
+          ? .inconsistentMacOSResizeMetrics : .unclassified
       }
       switch message {
       case "approved extent changed", "approved extent is too small",
@@ -64,7 +71,7 @@
 
     private static let knownExceptionTypes: Set<String> = [
       "ExecutionAdmissionError", "EngineRuntimeError", "AsahiAdapterError",
-      "ContractError", "FirmwareRequirementError",
+      "ContractError", "FirmwareRequirementError", "PlanningError",
     ]
 
     /// The macOS version a firmware-too-old message names, e.g. "26.6.2".
@@ -395,6 +402,7 @@
     func finish(timeout: DispatchTime = .now() + 5) -> (data: Data, truncated: Bool) {
       if let source = lock.withLock({ self.source }) {
         if drained.wait(timeout: timeout) == .timedOut {
+          lock.withLock { truncated = true }
           source.cancel()
           drained.wait()
         }

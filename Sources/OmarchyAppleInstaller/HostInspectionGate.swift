@@ -1,0 +1,246 @@
+#if os(macOS)
+  import Foundation
+
+  /// Strict startup-only helper work probe used by `HostInspectionGate` before
+  /// invoking `diskutil`. Checks for another open installer, `launchctl` job
+  /// state, helper child processes, and — when the helper is alive with no
+  /// child — queries `removalFinalization` over XPC so an in-process busy
+  /// helper (credential validation or handoff import) never slips through.
+  /// Any missing or failed RPC reply fails closed as `.unknown`.
+  public struct StartupHelperWorkProbe: Sendable {
+    struct ProcessSnapshot: Sendable, Equatable {
+      let observation: InstallerHelperWorkObservation
+      let helperAliveWithoutChild: Bool
+    }
+
+    private let processObserver: @Sendable () async -> ProcessSnapshot
+    private let finalizationQuery: @Sendable () async -> RemovalFinalization?
+
+    public init(
+      submitter: @escaping @Sendable () throws -> AuthenticatedEngineXPCSubmitter
+    ) {
+      self.processObserver = Self.liveProcessSnapshot
+      self.finalizationQuery = {
+        guard let client = try? submitter() else { return nil }
+        return await client.removalFinalization(ticket: UUID())
+      }
+    }
+
+    init(
+      processObserver: @escaping @Sendable () async -> ProcessSnapshot,
+      finalizationQuery: @escaping @Sendable () async -> RemovalFinalization?
+    ) {
+      self.processObserver = processObserver
+      self.finalizationQuery = finalizationQuery
+    }
+
+    public func observeWork() async -> InstallerHelperWorkObservation {
+      let snapshot = await processObserver()
+      guard snapshot.helperAliveWithoutChild else {
+        return snapshot.observation
+      }
+      guard let reply = await finalizationQuery() else {
+        return .unknown
+      }
+      return reply == .busy ? .working : .idle
+    }
+
+    private static func liveProcessSnapshot() async -> ProcessSnapshot {
+      let label = InstallerProductIdentity.helperIdentifier
+      return await Task.detached {
+        switch SystemInstallerHelperProbe.anotherInstallerIsOpen() {
+        case true?:
+          return ProcessSnapshot(observation: .working, helperAliveWithoutChild: false)
+        case nil:
+          return ProcessSnapshot(observation: .unknown, helperAliveWithoutChild: false)
+        case false?:
+          break
+        }
+        let launchd = Self.runWithStatus("/bin/launchctl", ["print", "system/\(label)"])
+        switch launchd.status {
+        case 0:
+          break
+        case 113:
+          return ProcessSnapshot(observation: .idle, helperAliveWithoutChild: false)
+        default:
+          return ProcessSnapshot(observation: .unknown, helperAliveWithoutChild: false)
+        }
+        let pidLines = launchd.output.split(separator: "\n").filter {
+          $0.trimmingCharacters(in: .whitespaces).hasPrefix("pid = ")
+        }
+        guard let line = pidLines.first else {
+          let state: InstallerHelperWorkObservation =
+            launchd.output.contains("state = not running") ? .idle : .unknown
+          return ProcessSnapshot(observation: state, helperAliveWithoutChild: false)
+        }
+        let pidText = line.split(separator: "=").last?.trimmingCharacters(in: .whitespaces)
+        guard let pid = Int(pidText ?? ""), pid > 0 else {
+          return ProcessSnapshot(observation: .unknown, helperAliveWithoutChild: false)
+        }
+        let table = Self.runWithStatus("/bin/ps", ["-axo", "ppid="])
+        guard table.status == 0 else {
+          return ProcessSnapshot(observation: .unknown, helperAliveWithoutChild: false)
+        }
+        let hasChild = table.output.split(separator: "\n").contains {
+          Int($0.trimmingCharacters(in: .whitespaces)) == pid
+        }
+        return ProcessSnapshot(
+          observation: hasChild ? .working : .idle,
+          helperAliveWithoutChild: !hasChild
+        )
+      }.value
+    }
+
+    private static func runWithStatus(
+      _ path: String, _ arguments: [String]
+    ) -> (status: Int32, output: String) {
+      do {
+        let data = try BoundedProcessRunner.run(
+          executable: path,
+          arguments: arguments,
+          timeout: 15
+        )
+        return (0, String(decoding: data, as: UTF8.self))
+      } catch BoundedProcessError.nonZeroExit(let status, _) {
+        return (status, "")
+      } catch {
+        return (-1, "")
+      }
+    }
+  }
+
+  /// Outcome of running the startup inspection gate before touching `diskutil`
+  /// or invoking the bundled validation engine.
+  public enum HostInspectionGateOutcome: Equatable, Sendable {
+    /// Another installer window or privileged job (or a reparented `diskutil
+    /// apfs resizeContainer`) is active. Zero `diskutil` calls were made.
+    case activeWork(helperWorking: Bool, activeResize: ActiveAPFSResizeProcess?)
+    /// Could not verify whether background work is running; retryable.
+    case helperWorkUnknown
+    /// Host inspection found `CapacityCeiling < PhysicalStore.Size` (trapped APFS
+    /// space). The engine inspection runner was skipped to avoid crashing into a
+    /// generic compatibility error.
+    case trappedContainer(
+      host: AppleSiliconHostInspection,
+      middlePartitionsPresent: Bool,
+      notchBytes: UInt64?
+    )
+    /// Normal host + engine inspection path completed.
+    case inspected(
+      host: AppleSiliconHostInspection,
+      engine: ValidatedEngineTranscript?,
+      engineTranscript: Data?,
+      engineFailure: String?
+    )
+  }
+
+  /// Coordinates pre-inspection work checks, host inspection, trapped-space
+  /// short-circuiting, and bundled engine inspection with injectable seams so
+  /// the entire decision flow is unit-testable without XPC or live `diskutil`.
+  public struct HostInspectionGate: Sendable {
+    public struct EngineInspectionOutput: Sendable {
+      public let validated: ValidatedEngineTranscript
+      public let transcript: Data
+
+      public init(validated: ValidatedEngineTranscript, transcript: Data) {
+        self.validated = validated
+        self.transcript = transcript
+      }
+    }
+
+    private let observeHelperWork: @Sendable () async -> InstallerHelperWorkObservation
+    private let detectActiveResize: @Sendable () async -> ActiveAPFSResizeDetectionResult
+    private let inspectHost: @Sendable () async throws -> AppleSiliconHostInspection
+    private let hasMiddlePartitions: @Sendable (AppleSiliconHostInspection) async -> Bool
+    private let inspectEngine:
+      @Sendable (AppleSiliconHostInspection) async throws -> EngineInspectionOutput
+
+    public init(
+      observeHelperWork: @escaping @Sendable () async -> InstallerHelperWorkObservation,
+      detectActiveResize: @escaping @Sendable () async -> ActiveAPFSResizeDetectionResult,
+      inspectHost: @escaping @Sendable () async throws -> AppleSiliconHostInspection,
+      hasMiddlePartitions: @escaping @Sendable (AppleSiliconHostInspection) async -> Bool,
+      inspectEngine:
+        @escaping @Sendable (AppleSiliconHostInspection) async throws -> EngineInspectionOutput
+    ) {
+      self.observeHelperWork = observeHelperWork
+      self.detectActiveResize = detectActiveResize
+      self.inspectHost = inspectHost
+      self.hasMiddlePartitions = hasMiddlePartitions
+      self.inspectEngine = inspectEngine
+    }
+
+    public func run(
+      engineUnavailableMessage: String,
+      engineIdentityMismatchMessage: String
+    ) async throws -> HostInspectionGateOutcome {
+      let workState = await observeHelperWork()
+      let resizeState = await detectActiveResize()
+
+      switch workState {
+      case .working:
+        return .activeWork(
+          helperWorking: true,
+          activeResize: resizeState.firstActiveProcess
+        )
+      case .unknown:
+        if let active = resizeState.firstActiveProcess {
+          return .activeWork(helperWorking: false, activeResize: active)
+        }
+        return .helperWorkUnknown
+      case .idle:
+        switch resizeState {
+        case .active(let processes):
+          return .activeWork(helperWorking: false, activeResize: processes.first)
+        case .probeFailed:
+          return .helperWorkUnknown
+        case .none:
+          break
+        }
+      }
+
+      let host = try await inspectHost()
+      if host.storage.trappedContainerBytes > 0 {
+        let middlePresent = await hasMiddlePartitions(host)
+        let notchBytes = RemovalLayout.trappedSpaceNotchBytes(
+          partitionSize: host.storage.physicalStoreSizeBytes,
+          containerCeiling: host.storage.containerCeilingBytes
+        )
+        return .trappedContainer(
+          host: host,
+          middlePartitionsPresent: middlePresent,
+          notchBytes: notchBytes
+        )
+      }
+
+      var engine: ValidatedEngineTranscript?
+      var transcript: Data?
+      var engineFailure: String?
+      do {
+        let inspection = try await inspectEngine(host)
+        guard inspection.validated.deviceIdentifier == host.identity.deviceIdentifier else {
+          return .inspected(
+            host: host,
+            engine: nil,
+            engineTranscript: nil,
+            engineFailure: engineIdentityMismatchMessage
+          )
+        }
+        engine = inspection.validated
+        transcript = inspection.transcript
+      } catch ValidationEngineArtifactError.unavailable {
+        engineFailure = engineUnavailableMessage
+      } catch {
+        engineFailure =
+          "The disk compatibility check failed. Installation is unavailable. Details: \(String(describing: error))"
+      }
+
+      return .inspected(
+        host: host,
+        engine: engine,
+        engineTranscript: transcript,
+        engineFailure: engineFailure
+      )
+    }
+  }
+#endif

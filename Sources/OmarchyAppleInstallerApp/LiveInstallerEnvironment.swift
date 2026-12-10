@@ -87,57 +87,140 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
   // MARK: Inspection
 
   func inspect() async throws -> HostDisplay {
-    let host = try await Task.detached(priority: .userInitiated) {
-      try AppleSiliconHostInspector().inspect()
-    }.value
-
-    var engine: ValidatedEngineTranscript?
-    var transcript: Data?
-    var engineFailure: String?
-    do {
-      let inspection = try await EngineInspectionRunner().inspect()
-      guard
-        inspection.validated.deviceIdentifier == host.identity.deviceIdentifier
-      else {
-        engineFailure = PlainLanguage.engineIdentityMismatch
-        throw InstallerAppError.hostChanged
+    let gate = HostInspectionGate(
+      observeHelperWork: {
+        await StartupHelperWorkProbe(submitter: InstallerHelperSetup.submitter).observeWork()
+      },
+      detectActiveResize: {
+        await Task.detached(priority: .userInitiated) {
+          ActiveAPFSResizeDetector().detect()
+        }.value
+      },
+      inspectHost: {
+        try await Task.detached(priority: .userInitiated) {
+          try AppleSiliconHostInspector().inspect()
+        }.value
+      },
+      hasMiddlePartitions: { host in
+        await Task.detached(priority: .userInitiated) {
+          AppleSiliconHostInspector().hasPartitionsBetweenMacOSAndRecovery(
+            physicalStoreIdentifier: host.storage.physicalStoreIdentifier
+          )
+        }.value
+      },
+      inspectEngine: { _ in
+        let inspection = try await EngineInspectionRunner().inspect()
+        return HostInspectionGate.EngineInspectionOutput(
+          validated: inspection.validated,
+          transcript: inspection.transcript
+        )
       }
-      engine = inspection.validated
-      transcript = inspection.transcript
-    } catch ValidationEngineArtifactError.unavailable {
-      engineFailure = PlainLanguage.engineUnavailable
-    } catch InstallerAppError.hostChanged {
-      // engineFailure already set above.
-    } catch {
-      engineFailure =
-        "The disk compatibility check failed. Installation is unavailable. Details: \(String(describing: error))"
-    }
+    )
 
-    lock.withLock {
-      hostInspection = host
-      engineInspection = engine
-      engineInspectionTranscript = transcript
-      engineInspectionFailure = engineFailure
-      planReview = nil
-      preparedPlan = nil
-      planApproval = nil
-      releaseConfiguration = nil
-    }
-    cancelPayloadPrefetch()
+    let outcome = try await gate.run(
+      engineUnavailableMessage: PlainLanguage.engineUnavailable,
+      engineIdentityMismatchMessage: PlainLanguage.engineIdentityMismatch
+    )
 
-    var unsupportedModel: UnsupportedModelDisplay?
-    let modelRefused = engine?.support == .unsupported
-    if modelRefused {
-      unsupportedModel = UnsupportedModelDisplay(
-        deviceIdentifier: host.identity.deviceIdentifier,
-        modelIdentifier: host.identity.model,
-        supportedDeviceIdentifiers: await supportedDeviceIdentifiers()
+    switch outcome {
+    case .activeWork(let helperWorking, let activeResize):
+      lock.withLock {
+        hostInspection = nil
+        engineInspection = nil
+        engineInspectionTranscript = nil
+        engineInspectionFailure = nil
+        planReview = nil
+        preparedPlan = nil
+        planApproval = nil
+        releaseConfiguration = nil
+      }
+      cancelPayloadPrefetch()
+      return HostDisplay(
+        chipAndSpace: "",
+        supported: false,
+        activeWork: ActiveWorkDisplay(
+          helperWorking: helperWorking,
+          activeResizePID: activeResize?.pid,
+          activeResizeStartTime: activeResize?.startTime,
+          activeResizeStoreIdentifier: activeResize?.storeIdentifier,
+          activeResizeTargetBytes: activeResize?.targetBytes
+        )
       )
-    }
 
-    return display(
-      host: host, engine: engine, engineFailure: engineFailure,
-      unsupportedModel: unsupportedModel)
+    case .helperWorkUnknown:
+      lock.withLock {
+        hostInspection = nil
+        engineInspection = nil
+        engineInspectionTranscript = nil
+        engineInspectionFailure = nil
+        planReview = nil
+        preparedPlan = nil
+        planApproval = nil
+        releaseConfiguration = nil
+      }
+      cancelPayloadPrefetch()
+      return HostDisplay(
+        chipAndSpace: "",
+        supported: false,
+        workStateUnknown: true
+      )
+
+    case .trappedContainer(let host, let middlePartitionsPresent, let notchBytes):
+      lock.withLock {
+        hostInspection = host
+        engineInspection = nil
+        engineInspectionTranscript = nil
+        engineInspectionFailure = nil
+        planReview = nil
+        preparedPlan = nil
+        planApproval = nil
+        releaseConfiguration = nil
+      }
+      cancelPayloadPrefetch()
+      let chipAndFreeSpace =
+        "\(host.identity.chip) · \(PlainLanguage.bytes(host.storage.containerFreeBytes)) free"
+      return HostDisplay(
+        chipAndSpace: chipAndFreeSpace,
+        chipAndFreeSpace: chipAndFreeSpace,
+        supported: false,
+        trappedContainer: TrappedContainerDisplay(
+          containerBytes: host.storage.containerCeilingBytes,
+          partitionBytes: host.storage.physicalStoreSizeBytes,
+          trappedBytes: host.storage.trappedContainerBytes,
+          canRecoverViaRemoval: !middlePartitionsPresent && notchBytes != nil,
+          middlePartitionsPresent: middlePartitionsPresent
+        ),
+        powerButtonGuide: MacPowerButtonGuide(
+          deviceIdentifier: host.identity.deviceIdentifier, modelIdentifier: host.identity.model)
+      )
+
+    case .inspected(let host, let engine, let transcript, let engineFailure):
+      lock.withLock {
+        hostInspection = host
+        engineInspection = engine
+        engineInspectionTranscript = transcript
+        engineInspectionFailure = engineFailure
+        planReview = nil
+        preparedPlan = nil
+        planApproval = nil
+        releaseConfiguration = nil
+      }
+      cancelPayloadPrefetch()
+
+      var unsupportedModel: UnsupportedModelDisplay?
+      let modelRefused = engine?.support == .unsupported
+      if modelRefused {
+        unsupportedModel = UnsupportedModelDisplay(
+          deviceIdentifier: host.identity.deviceIdentifier,
+          modelIdentifier: host.identity.model,
+          supportedDeviceIdentifiers: await supportedDeviceIdentifiers()
+        )
+      }
+
+      return display(
+        host: host, engine: engine, engineFailure: engineFailure,
+        unsupportedModel: unsupportedModel)
+    }
   }
 
   /// The signed catalog's model list for the unsupported-Mac message. Any
@@ -302,6 +385,12 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
       try AppleSiliconHostInspector().inspect()
     }.value
     guard freshHost.identity == host.identity else { throw InstallerAppError.hostChanged }
+    if freshHost.storage.trappedContainerBytes > 0 {
+      throw InstallerPlanPreparationError.trappedMacOSContainer(
+        partitionSizeBytes: freshHost.storage.physicalStoreSizeBytes,
+        containerCeilingBytes: freshHost.storage.containerCeilingBytes
+      )
+    }
     let stagedEngine = release.assets.engine
     let archive = try PinnedAsahiEngineArchive(
       fileURL: stagedEngine.fileURL,

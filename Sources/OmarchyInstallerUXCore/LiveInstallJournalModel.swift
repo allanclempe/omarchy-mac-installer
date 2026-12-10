@@ -32,6 +32,8 @@
     public private(set) var checkpoints = [ValidatedEngineCheckpoint]()
     public private(set) var completion: EngineCompletionOutcome?
     public private(set) var lastEventName: String?
+    public private(set) var planCandidateKind: String?
+    public private(set) var targetMacOSContainerBytes: UInt64?
     public private(set) var feed = [JournalFeedLine]()
 
     public init() {}
@@ -63,7 +65,18 @@
       checkpoints = []
       completion = nil
       lastEventName = nil
+      planCandidateKind = nil
+      targetMacOSContainerBytes = nil
       feed = []
+    }
+
+    /// True while a resize plan is actively shrinking macOS (`apfs_preparation_started`
+    /// emitted, `apfs-target-prepared` not yet reached, and no completion).
+    public var isShrinkingMacOS: Bool {
+      planCandidateKind == "resize"
+        && lastEventName == "apfs_preparation_started"
+        && !checkpoints.contains(where: { $0.identifier == "apfs-target-prepared" })
+        && completion == nil
     }
 
     public var stageFractions: [Double] {
@@ -92,7 +105,7 @@
       if let checkpointPhase {
         return PlainLanguage.installPhaseTitle(forPhase: checkpointPhase)
       }
-      return PlainLanguage.installVerifyingOwner
+      return PlainLanguage.installPhaseTitle(forPhase: "preflight")
     }
 
     public func display(startedAt: Date) -> InstallProgressDisplay {
@@ -101,7 +114,9 @@
         stageFractions: stageFractions,
         feed: feed,
         degraded: degraded,
-        startedAt: startedAt
+        startedAt: startedAt,
+        isShrinkingMacOS: isShrinkingMacOS,
+        targetMacOSContainerBytes: targetMacOSContainerBytes
       )
     }
 
@@ -120,6 +135,18 @@
       degraded = false
       checkpoints = validated.checkpoints
       completion = validated.completion
+      planCandidateKind = validated.plan?.candidateKind
+      if let plan = validated.plan,
+        plan.candidateKind == "resize",
+        let candidate = validated.inventory?.candidates.first(where: {
+          $0.kind == "resize" && $0.sourceIdentifier == plan.sourceIdentifier
+        }),
+        candidate.lengthBytes > plan.lengthBytes
+      {
+        targetMacOSContainerBytes = candidate.lengthBytes - plan.lengthBytes
+      } else {
+        targetMacOSContainerBytes = nil
+      }
       rebuildFeed()
     }
 

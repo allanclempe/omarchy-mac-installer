@@ -181,7 +181,9 @@
       }
 
       func testRemovalSheetFitsA14InchAnd13InchScreen() throws {
-        for scenario in [RemovalPreviewScenario.success, .asahi, .freeSpace, .startupDisk] {
+        for scenario in [
+          RemovalPreviewScenario.success, .asahi, .freeSpace, .trappedSpace, .startupDisk,
+        ] {
           for placement in RemovalSheetLayoutTests.placements {
             for showsAccountFields in [false, true] {
               try assertFits(
@@ -193,7 +195,9 @@
       }
 
       func testRemovingShowsOnlyTheHeadingAndTheSpinnerLine() throws {
-        for scenario in [RemovalPreviewScenario.success, .startupDisk, .freeSpace] {
+        for scenario in [
+          RemovalPreviewScenario.success, .startupDisk, .freeSpace, .trappedSpace,
+        ] {
           let hosted = host(scenario, cap: 756, showsAccountFields: true, removing: true)
           defer { hosted.window.close() }
           XCTAssertNil(hosted.controls["removal-message"], "\(scenario)")

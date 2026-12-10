@@ -1785,6 +1785,625 @@
       try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
       return root
     }
+
+    // MARK: Trapped APFS space recovery (PR 1.4 / TKT-006 + TKT-007)
+
+    func testNormalInstallationAndFreeSpaceRemovalsSurviveCapacityCeilingGrowth() throws {
+      for (name, snapshot, install) in [
+        ("converged", F.converged(), F.convergedInstall as F.Install?),
+        ("alarm", F.alarm(), F.alarmInstall as F.Install?),
+        ("fedora", F.fedora(), F.fedoraInstall as F.Install?),
+        ("freeSpaceOnly", F.freeSpaceOnly(), nil as F.Install?),
+      ] {
+        let disk = FakeRemovalDisk(snapshot, install: install)
+        let originalCeiling = try XCTUnwrap(disk.state.macOSContainerCeiling)
+        let plan = try OmarchyRemovalPlan(disks: disk)
+        var phases = [String]()
+        try OmarchyRemovalExecutor(disks: disk).execute(plan) { phases.append($0) }
+        XCTAssertEqual(phases.last, "complete", name)
+        XCTAssertGreaterThan(disk.state.macOSContainerCeiling ?? 0, originalCeiling, name)
+        XCTAssertEqual(
+          disk.state.macOSContainerCeiling,
+          disk.state.partitions.first { $0.uuid == F.mac }?.size,
+          name
+        )
+      }
+    }
+
+    func testActiveResizeGuardRunsStrictlyBeforeSnapshotInPlanAndExecute() throws {
+      let blockedPlanDisk = FakeRemovalDisk(F.trappedSpace(), install: nil)
+      blockedPlanDisk.safetyProbe = StubRemovalHostSafetyProbe(activeResize: true)
+      XCTAssertThrowsError(try OmarchyRemovalPlan(disks: blockedPlanDisk)) { error in
+        XCTAssertEqual((error as? RemovalFailure)?.message, RemovalText.activeResizeRunning)
+      }
+      XCTAssertEqual(blockedPlanDisk.snapshotCalls, 0)
+
+      let disk = FakeRemovalDisk(F.trappedSpace(), install: nil)
+      let plan = try OmarchyRemovalPlan(disks: disk)
+      disk.snapshotCalls = 0
+      disk.safetyProbe = StubRemovalHostSafetyProbe(activeResize: true)
+      var phases = [String]()
+      XCTAssertThrowsError(
+        try OmarchyRemovalExecutor(disks: disk).execute(plan) { phases.append($0) }
+      ) { error in
+        XCTAssertEqual((error as? RemovalFailure)?.message, RemovalText.activeResizeRunning)
+      }
+      XCTAssertEqual(disk.snapshotCalls, 0)
+      XCTAssertEqual(phases, [])
+      XCTAssertEqual(disk.operations, [])
+    }
+
+    func testBootSessionAndLegacyFallbackRebootGateCoversAllBoundaries() throws {
+      let root = try temporaryDirectory()
+      defer { try? FileManager.default.removeItem(at: root) }
+
+      let idlePS = "  1 Thu Dec 10 11:00:00 2026 /sbin/launchd\n"
+      let boot1 = "11111111-1111-4111-8111-111111111111"
+      let boot2 = "22222222-2222-4222-8222-222222222222"
+      let boot3 = "33333333-3333-4333-8333-333333333333"
+      let geometry = TrappedSpaceGeometry(
+        storeUUID: "00000000-0000-0000-0000-000000000002",
+        partitionBytes: 994_662_584_320,
+        containerCeilingBytes: 842_663_104_512
+      )
+      let differentGeometry = TrappedSpaceGeometry(
+        storeUUID: "00000000-0000-0000-0000-000000000002",
+        partitionBytes: 994_662_584_320,
+        containerCeilingBytes: 700_000_000_000
+      )
+      try InstallBootSessionMarker.write(uuid: boot1, in: root)
+
+      // 1. Same boot-session UUID -> refuse.
+      let sameBootProbe = SystemRemovalHostSafetyProbe(
+        workingDirectory: root,
+        activeResizeDetector: ActiveAPFSResizeDetector(runPS: { idlePS }),
+        readBootSessionUUID: { boot1 },
+        readBootTime: { Date(timeIntervalSince1970: 1_800_000_000) }
+      )
+      XCTAssertThrowsError(try sameBootProbe.requireRebootBeforeTrappedSpaceRecovery(for: geometry))
+      { error in
+        XCTAssertEqual(
+          (error as? RemovalFailure)?.message,
+          RemovalText.restartRequiredBeforeTrappedSpaceRecovery
+        )
+      }
+
+      // 2. Old Boot-1 marker with NO matching unfinished resize journal (for
+      //    example an external resize on Boot 2) MUST NOT authorize same-boot
+      //    recovery. It records (boot2, geometry) and refuses until Boot 3!
+      let boot2ExternalProbe = SystemRemovalHostSafetyProbe(
+        workingDirectory: root,
+        activeResizeDetector: ActiveAPFSResizeDetector(runPS: { idlePS }),
+        readBootSessionUUID: { boot2 },
+        readBootTime: { Date(timeIntervalSince1970: 1_800_000_000) }
+      )
+      XCTAssertThrowsError(
+        try boot2ExternalProbe.requireRebootBeforeTrappedSpaceRecovery(for: geometry)
+      ) { error in
+        XCTAssertEqual(
+          (error as? RemovalFailure)?.message,
+          RemovalText.restartRequiredBeforeTrappedSpaceRecovery
+        )
+      }
+      XCTAssertEqual(
+        InstallBootSessionMarker.readTrappedObservation(in: root),
+        .present(
+          TrappedSpaceObservation(
+            bootSessionUUID: boot2,
+            storeUUID: geometry.storeUUID,
+            partitionBytes: geometry.partitionBytes,
+            containerCeilingBytes: geometry.containerCeilingBytes
+          )
+        )
+      )
+      // Retrying on Boot 2 still refuses.
+      XCTAssertThrowsError(
+        try boot2ExternalProbe.requireRebootBeforeTrappedSpaceRecovery(for: geometry)
+      )
+      // After rebooting to Boot 3, the recorded geometry from Boot 2 is authorized.
+      let boot3Probe = SystemRemovalHostSafetyProbe(
+        workingDirectory: root,
+        activeResizeDetector: ActiveAPFSResizeDetector(runPS: { idlePS }),
+        readBootSessionUUID: { boot3 },
+        readBootTime: { Date(timeIntervalSince1970: 1_800_001_000) }
+      )
+      XCTAssertNoThrow(try boot3Probe.requireRebootBeforeTrappedSpaceRecovery(for: geometry))
+
+      // A DIFFERENT trapped geometry on Boot 3 cannot reuse Boot 2's observation.
+      XCTAssertThrowsError(
+        try boot3Probe.requireRebootBeforeTrappedSpaceRecovery(for: differentGeometry)
+      ) { error in
+        XCTAssertEqual(
+          (error as? RemovalFailure)?.message,
+          RemovalText.restartRequiredBeforeTrappedSpaceRecovery
+        )
+      }
+      // Clearing the observation (as completed removal does) resets authorization.
+      try InstallBootSessionMarker.clearTrappedObservation(in: root)
+      XCTAssertEqual(InstallBootSessionMarker.readTrappedObservation(in: root), .absent)
+
+      // 3. Corrupted observation or write failure fails closed with
+      //    rebootStateUnverifiable (never looping on restartRequired).
+      try Data("corrupt-json".utf8).write(
+        to: root.appendingPathComponent(InstallBootSessionMarker.trappedObservationFileName)
+      )
+      XCTAssertThrowsError(try boot3Probe.requireRebootBeforeTrappedSpaceRecovery(for: geometry)) {
+        error in
+        XCTAssertEqual((error as? RemovalFailure)?.message, RemovalText.rebootStateUnverifiable)
+      }
+      try InstallBootSessionMarker.clearTrappedObservation(in: root)
+
+      let writeFailureProbe = SystemRemovalHostSafetyProbe(
+        workingDirectory: root,
+        activeResizeDetector: ActiveAPFSResizeDetector(runPS: { idlePS }),
+        readBootSessionUUID: { boot2 },
+        readBootTime: { Date(timeIntervalSince1970: 1_800_000_000) },
+        writeObservation: { _, _ in throw CocoaError(.fileWriteNoPermission) }
+      )
+      XCTAssertThrowsError(
+        try writeFailureProbe.requireRebootBeforeTrappedSpaceRecovery(for: geometry)
+      ) { error in
+        XCTAssertEqual((error as? RemovalFailure)?.message, RemovalText.rebootStateUnverifiable)
+      }
+
+      // 4. Malformed / truncated boot-session marker fails closed.
+      try Data("11111111-truncated\n".utf8).write(
+        to: root.appendingPathComponent(InstallBootSessionMarker.fileName)
+      )
+      XCTAssertThrowsError(try boot3Probe.requireRebootBeforeTrappedSpaceRecovery(for: geometry))
+
+      // 5. Prior-boot journals alone (even an unfinished resize journal that
+      //    reached apfs_preparation_started) NEVER bypass the exact observation
+      //    reboot gate, because pre-resize logs cannot prove when the current
+      //    geometry arose. Same-boot journals still veto even with a prior-boot
+      //    observation!
+      try InstallBootSessionMarker.write(uuid: boot1, in: root)
+      let journalsDir = root.appendingPathComponent("execution-journals", isDirectory: true)
+      try FileManager.default.createDirectory(at: journalsDir, withIntermediateDirectories: true)
+      let journalFile = journalsDir.appendingPathComponent(
+        String(repeating: "a", count: 64) + ".jsonl"
+      )
+      let resizePlanLine =
+        #"{"schema_version":1,"sequence":3,"type":"plan","payload":{"candidate_kind":"resize","length_bytes":\#(geometry.trappedBytes)}}"#
+        + "\n"
+      let apfsStartedLine =
+        #"{"schema_version":1,"sequence":4,"type":"event","payload":{"plan_digest":"aaa","name":"apfs_preparation_started"}}"#
+        + "\n"
+      let modified = Date(timeIntervalSince1970: 1_800_000_500)
+      try Data((resizePlanLine + apfsStartedLine).utf8).write(to: journalFile)
+      try FileManager.default.setAttributes(
+        [.modificationDate: modified], ofItemAtPath: journalFile.path
+      )
+
+      let afterRebootWithJournal = SystemRemovalHostSafetyProbe(
+        workingDirectory: root,
+        activeResizeDetector: ActiveAPFSResizeDetector(runPS: { idlePS }),
+        readBootSessionUUID: { boot2 },
+        readBootTime: { Date(timeIntervalSince1970: 1_800_001_000) }
+      )
+      // Without a prior-boot observation, even a matching unfinished prior-boot
+      // journal MUST record (boot2, geometry) and require a restart!
+      XCTAssertThrowsError(
+        try afterRebootWithJournal.requireRebootBeforeTrappedSpaceRecovery(for: geometry)
+      ) { error in
+        XCTAssertEqual(
+          (error as? RemovalFailure)?.message,
+          RemovalText.restartRequiredBeforeTrappedSpaceRecovery
+        )
+      }
+      // Once rebooted to boot3 (with boot2 observation on disk and boot3 > modified),
+      // recovery is authorized.
+      XCTAssertNoThrow(try boot3Probe.requireRebootBeforeTrappedSpaceRecovery(for: geometry))
+
+      // Boundary (mtime == bootTime) vetoes even WITH a prior-boot observation!
+      let boundaryProbe = SystemRemovalHostSafetyProbe(
+        workingDirectory: root,
+        activeResizeDetector: ActiveAPFSResizeDetector(runPS: { idlePS }),
+        readBootSessionUUID: { boot3 },
+        readBootTime: { modified }
+      )
+      XCTAssertThrowsError(try boundaryProbe.requireRebootBeforeTrappedSpaceRecovery(for: geometry))
+
+      // Fresh same-boot .performance.jsonl vetoes even WITH a prior-boot observation!
+      let perfFile = journalsDir.appendingPathComponent("run.performance.jsonl")
+      try Data("{\"stage\":\"apfs\"}\n".utf8).write(to: perfFile)
+      try FileManager.default.setAttributes(
+        [.modificationDate: Date(timeIntervalSince1970: 1_800_002_000)],
+        ofItemAtPath: perfFile.path
+      )
+      XCTAssertThrowsError(try boot3Probe.requireRebootBeforeTrappedSpaceRecovery(for: geometry))
+
+      // 5b. clearTrappedObservation propagates unlink failures (never silently
+      //     drops errors before settlement becomes durable).
+      let lockedRoot = try temporaryDirectory()
+      defer {
+        _ = chmod(lockedRoot.path, 0o700)
+        try? FileManager.default.removeItem(at: lockedRoot)
+      }
+      let obsDir = lockedRoot.appendingPathComponent(
+        InstallBootSessionMarker.trappedObservationFileName, isDirectory: true
+      )
+      try FileManager.default.createDirectory(at: obsDir, withIntermediateDirectories: true)
+      XCTAssertThrowsError(try InstallBootSessionMarker.clearTrappedObservation(in: lockedRoot))
+
+      // 6. Fresh helper install (absent marker + absent journals) stamps
+      //    observation on first discovery and allows only after reboot.
+      let freshRoot = try temporaryDirectory()
+      defer { try? FileManager.default.removeItem(at: freshRoot) }
+      let unknownBoot1 = SystemRemovalHostSafetyProbe(
+        workingDirectory: freshRoot,
+        activeResizeDetector: ActiveAPFSResizeDetector(runPS: { idlePS }),
+        readBootSessionUUID: { boot1 },
+        readBootTime: { Date(timeIntervalSince1970: 1_800_000_000) }
+      )
+      XCTAssertThrowsError(try unknownBoot1.requireRebootBeforeTrappedSpaceRecovery(for: geometry))
+      { error in
+        XCTAssertEqual(
+          (error as? RemovalFailure)?.message,
+          RemovalText.restartRequiredBeforeTrappedSpaceRecovery
+        )
+      }
+      // Retrying on Boot 1 still refuses.
+      XCTAssertThrowsError(try unknownBoot1.requireRebootBeforeTrappedSpaceRecovery(for: geometry))
+      // After rebooting to Boot 2, matching observation authorizes repair.
+      let unknownBoot2 = SystemRemovalHostSafetyProbe(
+        workingDirectory: freshRoot,
+        activeResizeDetector: ActiveAPFSResizeDetector(runPS: { idlePS }),
+        readBootSessionUUID: { boot2 },
+        readBootTime: { Date(timeIntervalSince1970: 1_800_001_000) }
+      )
+      XCTAssertNoThrow(try unknownBoot2.requireRebootBeforeTrappedSpaceRecovery(for: geometry))
+
+      // 7. Missing workingDirectory, unreadable sysctl, or unreadable journal dir -> fail closed.
+      let nilWorkingDir = SystemRemovalHostSafetyProbe(
+        workingDirectory: nil,
+        activeResizeDetector: ActiveAPFSResizeDetector(runPS: { idlePS }),
+        readBootSessionUUID: { boot2 },
+        readBootTime: { Date(timeIntervalSince1970: 1_800_001_000) }
+      )
+      XCTAssertThrowsError(try nilWorkingDir.requireRebootBeforeTrappedSpaceRecovery(for: geometry))
+
+      let unreadableSysctl = SystemRemovalHostSafetyProbe(
+        workingDirectory: root,
+        activeResizeDetector: ActiveAPFSResizeDetector(runPS: { idlePS }),
+        readBootSessionUUID: {
+          throw AppleSiliconHostInspectionError.hardwarePropertyUnavailable("kern.bootsessionuuid")
+        },
+        readBootTime: { Date(timeIntervalSince1970: 1_800_001_000) }
+      )
+      XCTAssertThrowsError(
+        try unreadableSysctl.requireRebootBeforeTrappedSpaceRecovery(for: geometry)
+      )
+
+      let unreadableDir = SystemRemovalHostSafetyProbe(
+        workingDirectory: root,
+        activeResizeDetector: ActiveAPFSResizeDetector(runPS: { idlePS }),
+        readBootSessionUUID: { boot2 },
+        readBootTime: { Date(timeIntervalSince1970: 1_800_001_000) },
+        readMarker: { _ in .absent },
+        readNewestJournalMtime: { _ in .unreadable }
+      )
+      XCTAssertThrowsError(try unreadableDir.requireRebootBeforeTrappedSpaceRecovery(for: geometry))
+    }
+
+    func testTrappedSpaceNotchCalculatorPrefers2GiBThen1GiBAndHandlesBoundaries() {
+      let oneMiB: UInt64 = 1 << 20
+      let oneGiB: UInt64 = 1 << 30
+      let twoGiB: UInt64 = 2 << 30
+
+      // Trapped == 0, 512 MiB, exact 1 GiB -> nil.
+      XCTAssertNil(
+        RemovalLayout.trappedSpaceNotchBytes(
+          partitionSize: 500 * oneGiB, containerCeiling: 500 * oneGiB))
+      XCTAssertNil(
+        RemovalLayout.trappedSpaceNotchBytes(
+          partitionSize: 500 * oneGiB, containerCeiling: 500 * oneGiB - 512 * oneMiB))
+      XCTAssertNil(
+        RemovalLayout.trappedSpaceNotchBytes(
+          partitionSize: 500 * oneGiB, containerCeiling: 500 * oneGiB - oneGiB))
+
+      // Minimum eligible boundary: trapped == 1 GiB + 1 MiB -> 1 GiB fallback notch.
+      let minNotch = RemovalLayout.trappedSpaceNotchBytes(
+        partitionSize: 500 * oneGiB,
+        containerCeiling: 500 * oneGiB - oneGiB - oneMiB
+      )
+      XCTAssertEqual(minNotch, 499 * oneGiB)
+
+      // Issue #196 geometry: selects 2 GiB notch first.
+      let p196: UInt64 = 994_662_584_320
+      let c196: UInt64 = 842_663_104_512
+      let notch196 = RemovalLayout.trappedSpaceNotchBytes(
+        partitionSize: p196, containerCeiling: c196)
+      let expected2GiB = ((p196 - twoGiB) / oneMiB) * oneMiB
+      XCTAssertEqual(notch196, expected2GiB)
+      XCTAssertGreaterThan(notch196!, c196)
+      XCTAssertGreaterThanOrEqual(p196 - notch196!, oneGiB)
+      XCTAssertEqual(notch196! % oneMiB, 0)
+
+      // Post-partial-Step-1 retry: C committed at P - 2 GiB aligned -> falls back to 1 GiB
+      // notch (still strictly grow-only).
+      let retryNotch = RemovalLayout.trappedSpaceNotchBytes(
+        partitionSize: p196, containerCeiling: expected2GiB)
+      let expected1GiB = ((p196 - oneGiB) / oneMiB) * oneMiB
+      XCTAssertEqual(retryNotch, expected1GiB)
+      XCTAssertGreaterThan(retryNotch!, expected2GiB)
+      XCTAssertGreaterThanOrEqual(p196 - retryNotch!, oneGiB)
+      XCTAssertEqual(retryNotch! % oneMiB, 0)
+
+      // Misaligned P rounds down to 1 MiB while preserving C < notch and P - notch >= 1 GiB.
+      let misalignedP: UInt64 = 500_000_004_096
+      let misalignedC: UInt64 = 498_000_000_000
+      let misalignedNotch = RemovalLayout.trappedSpaceNotchBytes(
+        partitionSize: misalignedP, containerCeiling: misalignedC)
+      XCTAssertNotNil(misalignedNotch)
+      XCTAssertEqual(misalignedNotch! % oneMiB, 0)
+      XCTAssertGreaterThan(misalignedNotch!, misalignedC)
+      XCTAssertGreaterThanOrEqual(misalignedP - misalignedNotch!, oneGiB)
+    }
+
+    func testExistingInstallationAndTrailingFreeSpacePrecedenceAndCeilingSafety() throws {
+      // Invalid APFS ceiling (C == 0 or C > P) is rejected BEFORE any branch.
+      for badCeiling in [UInt64(0), 994_662_584_321] {
+        var badInstall = F.converged()
+        badInstall.macOSContainerCeiling = badCeiling
+        XCTAssertThrowsError(
+          try OmarchyRemovalPlan(disks: FakeRemovalDisk(badInstall, install: F.convergedInstall))
+        )
+        var badTrapped = F.trappedSpace()
+        badTrapped.macOSContainerCeiling = badCeiling
+        XCTAssertThrowsError(
+          try OmarchyRemovalPlan(disks: FakeRemovalDisk(badTrapped, install: nil))
+        )
+      }
+
+      // Trapped ceiling + existing installation -> .installation wins AND STILL
+      // enforces the trapped-space reboot gate before deleting/growing.
+      var withInstall = F.converged()
+      withInstall.macOSContainerCeiling = 600_000_000_000
+      let sameBootInstallDisk = FakeRemovalDisk(withInstall, install: F.convergedInstall)
+      sameBootInstallDisk.safetyProbe = StubRemovalHostSafetyProbe(
+        rebootFailure: RemovalFailure(
+          message: RemovalText.restartRequiredBeforeTrappedSpaceRecovery)
+      )
+      XCTAssertThrowsError(try OmarchyRemovalPlan(disks: sameBootInstallDisk))
+      let installPlan = try OmarchyRemovalPlan(
+        disks: FakeRemovalDisk(withInstall, install: F.convergedInstall))
+      XCTAssertEqual(installPlan.kind, .installation)
+      XCTAssertTrue(installPlan.requiresTrappedSpaceRebootGate)
+      XCTAssertFalse(installPlan.isTrappedSpaceRecovery)
+
+      // Intervening APFS ceiling drift between review (C == P) and execution
+      // (C < P with unchanged GPT geometry) MUST invalidate the ticket before
+      // any growContainer call!
+      let driftFreeDisk = FakeRemovalDisk(F.freeSpaceOnly(), install: nil)
+      let driftPlan = try OmarchyRemovalPlan(disks: driftFreeDisk)
+      XCTAssertFalse(driftPlan.requiresTrappedSpaceRebootGate)
+      driftFreeDisk.state.macOSContainerCeiling =
+        (driftFreeDisk.state.macOSContainerCeiling ?? 0) - 10_000_000_000
+      XCTAssertThrowsError(
+        try OmarchyRemovalExecutor(disks: driftFreeDisk).execute(driftPlan) { _ in }
+      )
+      XCTAssertEqual(driftFreeDisk.operations, [])
+
+      // Trapped ceiling + trailing >= 1 GiB GPT free space -> uses single-step
+      // grow(0) (.freeSpace) while STILL enforcing trapped-space reboot gate &
+      // helper retention (isTrappedSpaceRecovery == true) and accurately
+      // reporting both trapped + adjacent gap bytes in one resize step!
+      let withTrailingFree = F.trappedSpace(
+        partitionSize: 800_000_000_000,
+        containerCeiling: 700_000_000_000,
+        trailingFree: 10_000_000_000
+      )
+      let sameBootDisk = FakeRemovalDisk(withTrailingFree, install: nil)
+      sameBootDisk.safetyProbe = StubRemovalHostSafetyProbe(
+        rebootFailure: RemovalFailure(
+          message: RemovalText.restartRequiredBeforeTrappedSpaceRecovery)
+      )
+      XCTAssertThrowsError(try OmarchyRemovalPlan(disks: sameBootDisk))
+
+      let freeDisk = FakeRemovalDisk(withTrailingFree, install: nil)
+      let freePlan = try OmarchyRemovalPlan(disks: freeDisk)
+      XCTAssertEqual(freePlan.kind, .freeSpace)
+      XCTAssertTrue(freePlan.isTrappedSpaceRecovery)
+      XCTAssertEqual(freePlan.reclaimBytes, 110_000_000_000)
+      XCTAssertTrue(freePlan.summary.contains("one resize step"))
+      XCTAssertFalse(freePlan.summary.contains("two steps"))
+      let mixedTicket = freePlan.ticket(id: UUID())
+      XCTAssertTrue(mixedTicket.notes.contains { $0.contains("one resize step") })
+      try OmarchyRemovalExecutor(disks: freeDisk).execute(freePlan) { _ in }
+      XCTAssertEqual(freeDisk.state.macOSContainerCeiling, 810_000_000_000)
+
+      // Trapped ceiling + small (< 1 GiB) trailing GPT gap (e.g. 64 MiB):
+      // Step 2 grows across the 64 MiB gap to recovery.offset - macOS.offset
+      // cleanly without false validation failure.
+      let smallGap = F.trappedSpace(
+        partitionSize: 800_000_000_000,
+        containerCeiling: 700_000_000_000,
+        trailingFree: 64 * 1_048_576
+      )
+      let smallGapDisk = FakeRemovalDisk(smallGap, install: nil)
+      let smallGapPlan = try OmarchyRemovalPlan(disks: smallGapDisk)
+      XCTAssertTrue(smallGapPlan.isTrappedSpaceRecovery)
+      XCTAssertEqual(smallGapPlan.targetMacOSBytes, 800_000_000_000 + 64 * 1_048_576)
+      try OmarchyRemovalExecutor(disks: smallGapDisk).execute(smallGapPlan) { _ in }
+      XCTAssertEqual(
+        smallGapDisk.state.macOSContainerCeiling,
+        800_000_000_000 + 64 * 1_048_576
+      )
+    }
+
+    func testTrappedSpaceTicketPreservesWireFormatAndExactReclaimBytes() throws {
+      let disk = FakeRemovalDisk(F.trappedSpace(), install: nil)
+      let plan = try OmarchyRemovalPlan(disks: disk)
+      XCTAssertTrue(plan.isTrappedSpaceRecovery)
+      XCTAssertEqual(plan.reclaimBytes, 151_999_479_808)
+
+      let ticket = plan.ticket(id: UUID())
+      let encoded = try JSONEncoder().encode(ticket)
+      let decoded = try JSONDecoder().decode(OmarchyRemovalTicket.self, from: encoded)
+      XCTAssertEqual(decoded.kind, .freeSpace)
+      XCTAssertEqual(decoded.reclaimBytes, 151_999_479_808)
+      XCTAssertEqual(decoded.macOSBytesAfter, 994_662_584_320)
+      XCTAssertEqual(decoded.confirmation, OmarchyRemovalTicket.freeSpaceConfirmation)
+    }
+
+    func testTrappedSpaceHappyPathExecutesTwoStepsRetiresJournalsAndRetainsHelper() async throws {
+      let root = try temporaryDirectory()
+      defer { try? FileManager.default.removeItem(at: root) }
+      let journals = root.appendingPathComponent("execution-journals", isDirectory: true)
+      try FileManager.default.createDirectory(at: journals, withIntermediateDirectories: true)
+      try Data("{\"sequence\":1}\n".utf8).write(
+        to: journals.appendingPathComponent(String(repeating: "a", count: 64) + ".jsonl")
+      )
+
+      let disk = FakeRemovalDisk(F.trappedSpace(), install: nil)
+      let uninstaller = RecordingSelfUninstaller(uninstallsAfterRemoval: true)
+      let server = ClosedEngineHelperServer(
+        workingDirectory: root,
+        executor: UnusedRemovalHandoffExecutor(),
+        credentialValidator: RemovalCredentials(reject: false),
+        removalDisks: disk,
+        removalAdminValidator: { _ in },
+        selfUninstaller: uninstaller
+      )
+
+      let review = try await server.removal(ticketID: nil, confirmation: "", authorization: nil)
+      let ticket = try XCTUnwrap(review.ticket)
+      XCTAssertEqual(ticket.kind, .freeSpace)
+      XCTAssertEqual(ticket.reclaimBytes, 151_999_479_808)
+
+      let reply = try await server.removal(
+        ticketID: ticket.id,
+        confirmation: ticket.confirmation,
+        authorization: try authorization()
+      )
+      XCTAssertTrue(reply.completed)
+      XCTAssertFalse(reply.requiresReview)
+
+      let expectedNotch = ((994_662_584_320 - (2 << 30)) / (1 << 20)) * (1 << 20)
+      XCTAssertEqual(disk.operations, ["resize:\(F.mac):\(expectedNotch)", "grow:\(F.mac)"])
+      XCTAssertEqual(disk.state.partitions.first { $0.uuid == F.mac }?.size, 994_662_584_320)
+      XCTAssertEqual(disk.state.macOSContainerCeiling, 994_662_584_320)
+      XCTAssertEqual(
+        uninstaller.calls, 0,
+        "Helper must remain installed after trapped-space repair so user can immediately retry install"
+      )
+      XCTAssertFalse(
+        FileManager.default.fileExists(atPath: journals.path),
+        "Completed trapped-space recovery must retire execution-journals/"
+      )
+    }
+
+    func testTrappedSpaceExecutorLogsExactDurablePhasesAndRejectsFaults() throws {
+      // Direct executor phase order check.
+      let happyDisk = FakeRemovalDisk(F.trappedSpace(), install: nil)
+      let happyPlan = try OmarchyRemovalPlan(disks: happyDisk)
+      var phases = [String]()
+      try OmarchyRemovalExecutor(disks: happyDisk).execute(happyPlan) { phases.append($0) }
+      XCTAssertEqual(
+        phases,
+        ["reclaiming-trapped-space-step1", "returning-space-to-macos", "complete"]
+      )
+
+      // T1.4-21: If execution is interrupted after Step 1 succeeds, the helper
+      // retains the incomplete removal-<id>.json record for operator review by
+      // design; once reconciled, the post-Step-1 disk layout is recognized by
+      // OmarchyRemovalPlan as standard >= 1 GiB .freeSpace and completes cleanly.
+      let crashBetweenDisk = FakeRemovalDisk(F.trappedSpace(), install: nil, failAt: 2)
+      let firstPlan = try OmarchyRemovalPlan(disks: crashBetweenDisk)
+      XCTAssertThrowsError(
+        try OmarchyRemovalExecutor(disks: crashBetweenDisk).execute(firstPlan) { _ in }
+      )
+      let recoveryDisk = FakeRemovalDisk(crashBetweenDisk.state, install: nil)
+      let secondPlan = try OmarchyRemovalPlan(disks: recoveryDisk)
+      XCTAssertEqual(secondPlan.kind, .freeSpace)
+      XCTAssertFalse(secondPlan.isTrappedSpaceRecovery)
+      try OmarchyRemovalExecutor(disks: recoveryDisk).execute(secondPlan) { _ in }
+      XCTAssertEqual(
+        recoveryDisk.state.partitions.first { $0.uuid == F.mac }?.size, 994_662_584_320)
+      XCTAssertEqual(recoveryDisk.state.macOSContainerCeiling, 994_662_584_320)
+
+      // Step 1 postcondition rejects any result smaller than the original ceiling
+      // C even if within 1 MiB of the requested notch target (grow-only guarantee).
+      let pTight: UInt64 = 500 * (1 << 30)
+      let notchTight: UInt64 = 499 * (1 << 30)
+      let tightCeiling: UInt64 = notchTight - 4_096
+      let shrinkBelowDisk = FakeRemovalDisk(
+        F.trappedSpace(partitionSize: pTight, containerCeiling: tightCeiling),
+        install: nil
+      )
+      shrinkBelowDisk.overrideStep1Size = notchTight - 8_192
+      let shrinkBelowPlan = try OmarchyRemovalPlan(disks: shrinkBelowDisk)
+      XCTAssertThrowsError(
+        try OmarchyRemovalExecutor(disks: shrinkBelowDisk).execute(shrinkBelowPlan) { _ in }
+      )
+      XCTAssertEqual(
+        shrinkBelowDisk.operations.count, 1,
+        "Step 2 must never run when Step 1 shrunk below original CapacityCeiling"
+      )
+
+      // T1.4-22: No-op Step 1 fails closed before Step 2.
+      let noopDisk = FakeRemovalDisk(F.trappedSpace(), install: nil)
+      noopDisk.skipStep1Resize = true
+      let noopPlan = try OmarchyRemovalPlan(disks: noopDisk)
+      XCTAssertThrowsError(try OmarchyRemovalExecutor(disks: noopDisk).execute(noopPlan) { _ in })
+      XCTAssertEqual(noopDisk.operations.count, 1, "Step 2 grow must never run after no-op Step 1")
+
+      // T1.4-23: UUID or offset drift between Step 1 and Step 2 fails closed before Step 2.
+      for driftUUID in [true, false] {
+        let driftDisk = FakeRemovalDisk(F.trappedSpace(), install: nil)
+        driftDisk.driftUUIDAfterStep1 = driftUUID
+        driftDisk.driftOffsetAfterStep1 = !driftUUID
+        let driftPlan = try OmarchyRemovalPlan(disks: driftDisk)
+        XCTAssertThrowsError(
+          try OmarchyRemovalExecutor(disks: driftDisk).execute(driftPlan) { _ in }
+        )
+        XCTAssertEqual(driftDisk.operations.count, 1)
+      }
+
+      // T1.4-24: Step 2 expands GPT to P but leaves CapacityCeiling < P -> fails closed,
+      // never records "complete".
+      let stuckCeilingDisk = FakeRemovalDisk(F.trappedSpace(), install: nil)
+      stuckCeilingDisk.skipCeilingGrowth = true
+      let stuckPlan = try OmarchyRemovalPlan(disks: stuckCeilingDisk)
+      var stuckPhases = [String]()
+      XCTAssertThrowsError(
+        try OmarchyRemovalExecutor(disks: stuckCeilingDisk).execute(stuckPlan) {
+          stuckPhases.append($0)
+        }
+      )
+      XCTAssertFalse(stuckPhases.contains("complete"))
+    }
+
+    func testTrappedSpaceStep1FailureDeletesJournalWhenUnchangedAndKeepsWhenMutated() async throws {
+      for mutatesBeforeFailing in [false, true] {
+        let root = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let disk = FakeRemovalDisk(F.trappedSpace(), install: nil, failAt: 1)
+        disk.step1MutatesBeforeFailing = mutatesBeforeFailing
+        let server = ClosedEngineHelperServer(
+          workingDirectory: root,
+          executor: UnusedRemovalHandoffExecutor(),
+          credentialValidator: RemovalCredentials(reject: false),
+          removalDisks: disk,
+          removalAdminValidator: { _ in }
+        )
+        let review = try await server.removal(ticketID: nil, confirmation: "", authorization: nil)
+        let ticket = try XCTUnwrap(review.ticket)
+        let reply = try await server.removal(
+          ticketID: ticket.id,
+          confirmation: ticket.confirmation,
+          authorization: try authorization()
+        )
+        XCTAssertFalse(reply.completed)
+        XCTAssertEqual(reply.requiresReview, mutatesBeforeFailing)
+        let recordURL = root.appendingPathComponent("removal-\(ticket.id.uuidString).json")
+        XCTAssertEqual(
+          FileManager.default.fileExists(atPath: recordURL.path),
+          mutatesBeforeFailing
+        )
+      }
+    }
   }
 
   private struct RemovalCredentials: MachineOwnerCredentialValidating {

@@ -204,6 +204,44 @@
     public static let installDegraded =
       "Live progress isn’t available. The installer will check the installation record when complete."
     public static let installVerifyingOwner = "Checking your macOS account…"
+    public static let installShrinkingMacOSGuidance =
+      "Shrinking macOS storage… This commonly takes 10–60+ minutes depending on disk usage. Keep this Mac open and plugged in."
+    public static let resizeLikelyStalledHeadline =
+      "macOS storage resize appears to have stalled"
+    public static let resizeLikelyStalledDetail =
+      "The APFS container resize appears to have stopped making progress after reaching the target size, and macOS’s storage service stopped replying. This warning is advisory only and does not interrupt macOS or delete files."
+    public static let resizeLikelyStalledRemedy =
+      "Restart macOS cleanly from the Apple menu. After restarting, reopen \(windowTitle) and choose Installation → Remove Omarchy… from the menu bar to check the disk layout. For an interrupted install, it may ask for one more restart after recording the trapped space before reclaiming it; if it reports an unfinished removal record instead, keep that record and have the disk layout reviewed before retrying."
+
+    public static func elapsedTime(_ seconds: TimeInterval) -> String {
+      let total = max(0, Int(seconds.rounded(.down)))
+      let hours = total / 3600
+      let minutes = (total % 3600) / 60
+      let secs = total % 60
+      if hours > 0 {
+        return "\(hours) hr \(minutes) min elapsed"
+      }
+      if minutes > 0 {
+        return "\(minutes) min \(secs) s elapsed"
+      }
+      return "\(secs) s elapsed"
+    }
+
+    public static func diskActivitySummary(for state: ResizeStallState) -> String {
+      switch state {
+      case .active(let throughput):
+        guard let throughput else {
+          return "Disk activity: monitoring…"
+        }
+        let mbPerSecond = throughput / 1_000_000
+        if mbPerSecond >= 1 {
+          return String(format: "Disk activity: active (%.1f MB/s)", mbPerSecond)
+        }
+        return String(format: "Disk activity: quiet (%.2f MB/s)", mbPerSecond)
+      case .likelyStalled(let idleDuration):
+        return "Disk activity: idle for \(elapsedTime(idleDuration))"
+      }
+    }
 
     public static func installPhaseTitle(forPhase phase: String?) -> String {
       switch phase {
@@ -486,6 +524,63 @@
       )
     }
 
+    public static func activeWork(_ work: ActiveWorkDisplay) -> FailureDisplay {
+      if let store = work.activeResizeStoreIdentifier {
+        return FailureDisplay(
+          headline: "A macOS disk resize is already running",
+          plainDetail:
+            "macOS is currently resizing \(store) in the background. Disk checks are paused so this window does not wait on a busy storage service.",
+          remedy:
+            "Keep this Mac open and plugged in while the resize finishes, and do not start another installation. Choose Check again once it completes."
+        )
+      }
+      return FailureDisplay(
+        headline: "Another installer window or disk operation is active",
+        plainDetail:
+          "Either an Omarchy installation or removal is currently running in the background, or another copy of \(windowTitle) is already open.",
+        remedy:
+          "Close any other open copy of \(windowTitle), or wait for the running installation or removal to finish, then choose Check again."
+      )
+    }
+
+    public static let workStateUnknown = FailureDisplay(
+      headline: "Couldn’t confirm whether another disk operation is running",
+      plainDetail:
+        "The installer couldn’t verify whether the installation service or a macOS disk resize is currently active, so disk checks paused safely.",
+      remedy: "Choose Check again to retry."
+    )
+
+    public static func trappedContainer(_ trapped: TrappedContainerDisplay) -> FailureDisplay {
+      let container = bytes(trapped.containerBytes)
+      let partition = bytes(trapped.partitionBytes)
+      let trappedText = bytes(trapped.trappedBytes)
+      if trapped.middlePartitionsPresent {
+        return FailureDisplay(
+          headline: "macOS storage has \(trappedText) of unreclaimed resize space",
+          plainDetail:
+            "Your macOS APFS container (\(container)) is smaller than its partition (\(partition)), and another partition sits between macOS and Apple Recovery. No disk changes were made during this check, and this layout needs review before changing partitions.",
+          remedy:
+            "If a disk resize just stopped responding, restart macOS first. Inspect the disk layout in Disk Utility or run `diskutil apfs list` before removing an existing installation or reclaiming space."
+        )
+      }
+      if trapped.canRecoverViaRemoval {
+        return FailureDisplay(
+          headline: "macOS storage has \(trappedText) of trapped space from an earlier resize",
+          plainDetail:
+            "Your macOS APFS container (\(container)) is smaller than its disk partition (\(partition)), leaving \(trappedText) unusable by both macOS and Omarchy. No disk changes were made during this check.",
+          remedy:
+            "If a resize just stalled, restart macOS first so the storage service starts cleanly. Then choose Installation → Remove Omarchy… from the menu bar to return the trapped space to macOS (nothing in macOS will be deleted)."
+        )
+      }
+      return FailureDisplay(
+        headline: "macOS storage size doesn’t match its partition",
+        plainDetail:
+          "Your macOS APFS container (\(container)) is \(trappedText) smaller than its partition (\(partition)). That gap is too small for automatic notch recovery, and no disk changes were made during this check.",
+        remedy:
+          "Restart macOS if a resize was recently interrupted, then run `diskutil apfs resizeContainer disk0s2 limits` and share the output with support before retrying installation."
+      )
+    }
+
     // MARK: Engine failures
 
     public static let replanAction = "Check available space"
@@ -565,6 +660,15 @@
           remedy: unchanged
             ? "Choose Check again to inspect this Mac and prepare a new plan. \(engineDiagnosticsLocation)"
             : "Save the error details and check the verified installation record before trying again. \(engineDiagnosticsLocation)"
+        )
+      case .inconsistentMacOSResizeMetrics:
+        return FailureDisplay(
+          headline: "macOS storage resize metrics couldn’t be verified",
+          plainDetail:
+            "The installer engine reported inconsistent macOS resize metrics (for example, trapped space from an earlier resize or unexpected container limits). \(diskState)",
+          technicalDetail: technicalDetail,
+          remedy:
+            "If an earlier resize stalled, restart macOS and choose Installation → Remove Omarchy… from the menu bar to check for and reclaim trapped space. Otherwise copy the error details and check macOS Disk Utility before trying again. \(engineDiagnosticsLocation)"
         )
       case .unclassified:
         return FailureDisplay(
@@ -722,6 +826,16 @@
               technicalDetail: technical
             )
           }
+          let bootSession = ClosedEngineHelperError.bootSessionUnavailable as NSError
+          if domain == bootSession.domain, code == bootSession.code {
+            return FailureDisplay(
+              headline: "The installation service couldn’t verify this Mac’s boot session",
+              plainDetail:
+                "The service couldn’t record the current boot session before starting. No disk changes were made.",
+              technicalDetail: technical,
+              remedy: "Restart your Mac, then open this installer and try again."
+            )
+          }
           return FailureDisplay(
             headline: "The installation service couldn’t complete the request",
             plainDetail:
@@ -775,6 +889,14 @@
           return earlierRemovalGate(unfinished: true, technicalDetail: technical)
         case .earlierInstallRecordUncleared:
           return earlierRemovalGate(unfinished: false, technicalDetail: technical)
+        case .bootSessionUnavailable:
+          return FailureDisplay(
+            headline: "The installation service couldn’t verify this Mac’s boot session",
+            plainDetail:
+              "The service couldn’t record the current boot session before starting. No disk changes were made.",
+            technicalDetail: technical,
+            remedy: "Restart your Mac, then open this installer and try again."
+          )
         default:
           return FailureDisplay(
             headline: "The installation service reported an error",
@@ -841,6 +963,16 @@
         switch preparation {
         case .unsupportedDevice(let identifier):
           return unsupportedModel(deviceIdentifier: identifier, technicalDetail: technical)
+        case .trappedMacOSContainer(let partition, let ceiling):
+          let trapped = partition > ceiling ? partition - ceiling : 0
+          return FailureDisplay(
+            headline: "macOS storage has trapped space from an earlier resize",
+            plainDetail:
+              "About \(bytes(trapped)) of space inside the macOS partition is currently outside the macOS APFS container, so installation cannot plan a resize yet. No disk changes were made.",
+            technicalDetail: technical,
+            remedy:
+              "If an earlier resize stalled, restart macOS first. Then choose Check again to inspect whether Installation → Remove Omarchy… can reclaim the trapped space, or review the disk layout in Disk Utility."
+          )
         default:
           return FailureDisplay(
             headline: "An installation plan couldn’t be prepared",

@@ -185,6 +185,12 @@ struct OnePageInstallerView: View {
         technical: failure.technicalDetail,
         isError: false
       )
+      if !session.isSimulation,
+        let activeWork = failure.device?.activeWork,
+        activeWork.activeResizeStoreIdentifier != nil
+      {
+        RelaunchResizeMonitorPanel(activeWork: activeWork)
+      }
 
     case .welcome:
       Text(PlainLanguage.checkSubheadline)
@@ -247,7 +253,7 @@ struct OnePageInstallerView: View {
       }
 
     case .installing(let progress):
-      InstallPanel(progress: progress)
+      InstallPanel(progress: progress, isSimulation: session.isSimulation)
 
     case .awaitingRecovery(let handoff):
       recoveryPanel(handoff)
@@ -969,8 +975,10 @@ private struct DiskSplitPanel: View {
 /// stays one click away.
 private struct InstallPanel: View {
   let progress: InstallProgressDisplay
+  let isSimulation: Bool
   @State private var estimate = InstallationProgressEstimate(
     expectedSeconds: InstallationTimingHistory.expectedSeconds)
+  @State private var monitor = ResizeActivityMonitor(mode: .live)
 
   var body: some View {
     Panel {
@@ -984,7 +992,14 @@ private struct InstallPanel: View {
           VStack(alignment: .leading, spacing: 6) {
             ProgressTrack(fraction: estimate.fraction, height: 18)
             Group {
-              if let minutes = estimate.remainingMinutes(elapsed: elapsed) {
+              if progress.isShrinkingMacOS {
+                VStack(alignment: .leading, spacing: 4) {
+                  Text(PlainLanguage.elapsedTime(elapsed))
+                  Text(PlainLanguage.installShrinkingMacOSGuidance)
+                }
+              } else if let minutes = estimate.remainingMinutes(
+                elapsed: elapsed, isShrinkingMacOS: false)
+              {
                 Text("About \(minutes) min remaining")
               } else {
                 Text("Taking longer than estimated")
@@ -999,9 +1014,19 @@ private struct InstallPanel: View {
               completedStages: progress.stageFractions.filter { $0 >= 1 }.count)
           }
         }
+        if progress.isShrinkingMacOS, case .likelyStalled = monitor.state {
+          ResizeStallAdvisoryBanner()
+        }
         DisclosureGroup("View activity") {
-          ForEach(progress.feed) { line in
-            Text(line.text).font(OmarchyTheme.technical).textSelection(.enabled)
+          VStack(alignment: .leading, spacing: 4) {
+            if progress.isShrinkingMacOS && !isSimulation {
+              Text(PlainLanguage.diskActivitySummary(for: monitor.state))
+                .font(OmarchyTheme.technical)
+                .foregroundStyle(OmarchyTheme.secondaryText)
+            }
+            ForEach(progress.feed) { line in
+              Text(line.text).font(OmarchyTheme.technical).textSelection(.enabled)
+            }
           }
         }
         if progress.degraded {
@@ -1011,6 +1036,67 @@ private struct InstallPanel: View {
       }
       .padding(.vertical, 4)
     }
+    .onChange(of: progress.isShrinkingMacOS, initial: true) { _, shrinking in
+      if shrinking && !isSimulation {
+        monitor.start(targetContainerBytes: progress.targetMacOSContainerBytes)
+      } else {
+        monitor.stop()
+      }
+    }
+    .onDisappear {
+      monitor.stop()
+    }
+  }
+}
+
+private struct RelaunchResizeMonitorPanel: View {
+  let activeWork: ActiveWorkDisplay
+  @State private var monitor = ResizeActivityMonitor(mode: .relaunch)
+
+  var body: some View {
+    Panel {
+      VStack(alignment: .leading, spacing: 8) {
+        Text(PlainLanguage.diskActivitySummary(for: monitor.state))
+          .font(OmarchyTheme.technical)
+          .foregroundStyle(OmarchyTheme.secondaryText)
+        if case .likelyStalled = monitor.state {
+          ResizeStallAdvisoryBanner()
+        }
+      }
+      .padding(.vertical, 4)
+    }
+    .onAppear {
+      monitor.start(
+        targetContainerBytes: activeWork.activeResizeTargetBytes,
+        initialDiskutilPID: activeWork.activeResizePID,
+        initialDiskutilStartTime: activeWork.activeResizeStartTime
+      )
+    }
+    .onDisappear {
+      monitor.stop()
+    }
+  }
+}
+
+private struct ResizeStallAdvisoryBanner: View {
+  var body: some View {
+    VStack(alignment: .leading, spacing: 6) {
+      Text(PlainLanguage.resizeLikelyStalledHeadline)
+        .font(OmarchyTheme.detail.weight(.semibold))
+        .foregroundStyle(OmarchyTheme.caution)
+      Text(PlainLanguage.resizeLikelyStalledDetail)
+        .font(OmarchyTheme.detail)
+        .foregroundStyle(OmarchyTheme.secondaryText)
+      Text(PlainLanguage.resizeLikelyStalledRemedy)
+        .font(OmarchyTheme.detail)
+        .foregroundStyle(OmarchyTheme.secondaryText)
+    }
+    .padding(10)
+    .frame(maxWidth: .infinity, alignment: .leading)
+    .background(
+      RoundedRectangle(cornerRadius: 8)
+        .fill(OmarchyTheme.caution.opacity(0.08))
+    )
   }
 }
 

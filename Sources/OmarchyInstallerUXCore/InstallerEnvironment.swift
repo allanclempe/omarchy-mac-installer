@@ -28,6 +28,14 @@
     /// identifier (`apple,j504`), its model identifier (`Mac15,3`), and the
     /// device identifiers the signed catalog admits when it could be read.
     public let unsupportedModel: UnsupportedModelDisplay?
+    /// Set when another installer window, active helper job, or running
+    /// `diskutil apfs resizeContainer` prevented safe disk inspection.
+    public let activeWork: ActiveWorkDisplay?
+    /// True when the installer couldn't verify whether background work is active.
+    public let workStateUnknown: Bool
+    /// Set when host inspection found `CapacityCeiling < PhysicalStore.Size`
+    /// (trapped APFS space after an interrupted shrink).
+    public let trappedContainer: TrappedContainerDisplay?
 
     public init(
       chipAndSpace: String,
@@ -37,6 +45,9 @@
       existingInstalls: [ExistingInstallDisplay] = [],
       spaceShortfall: InstallerAllocationRecommendationError? = nil,
       unsupportedModel: UnsupportedModelDisplay? = nil,
+      activeWork: ActiveWorkDisplay? = nil,
+      workStateUnknown: Bool = false,
+      trappedContainer: TrappedContainerDisplay? = nil,
       powerButtonGuide: MacPowerButtonGuide = .generic
     ) {
       self.chipAndSpace = chipAndSpace
@@ -47,6 +58,9 @@
       self.existingInstalls = existingInstalls
       self.spaceShortfall = spaceShortfall
       self.unsupportedModel = unsupportedModel
+      self.activeWork = activeWork
+      self.workStateUnknown = workStateUnknown
+      self.trappedContainer = trappedContainer
     }
 
     /// The header line. Before the owner chooses a size it says the most
@@ -71,6 +85,54 @@
       self.deviceIdentifier = deviceIdentifier
       self.modelIdentifier = modelIdentifier
       self.supportedDeviceIdentifiers = supportedDeviceIdentifiers
+    }
+  }
+
+  /// Active background work or another open installer detected before disk
+  /// inspection ran. Carries optional resize process metadata so the relaunch
+  /// screen can run the unprivileged stall observer without calling `diskutil`.
+  public struct ActiveWorkDisplay: Equatable, Sendable {
+    public let helperWorking: Bool
+    public let activeResizePID: Int32?
+    public let activeResizeStartTime: Date?
+    public let activeResizeStoreIdentifier: String?
+    public let activeResizeTargetBytes: UInt64?
+
+    public init(
+      helperWorking: Bool,
+      activeResizePID: Int32? = nil,
+      activeResizeStartTime: Date? = nil,
+      activeResizeStoreIdentifier: String? = nil,
+      activeResizeTargetBytes: UInt64? = nil
+    ) {
+      self.helperWorking = helperWorking
+      self.activeResizePID = activeResizePID
+      self.activeResizeStartTime = activeResizeStartTime
+      self.activeResizeStoreIdentifier = activeResizeStoreIdentifier
+      self.activeResizeTargetBytes = activeResizeTargetBytes
+    }
+  }
+
+  /// Pre-engine trapped APFS space summary (`CapacityCeiling < PhysicalStore.Size`).
+  public struct TrappedContainerDisplay: Equatable, Sendable {
+    public let containerBytes: UInt64
+    public let partitionBytes: UInt64
+    public let trappedBytes: UInt64
+    public let canRecoverViaRemoval: Bool
+    public let middlePartitionsPresent: Bool
+
+    public init(
+      containerBytes: UInt64,
+      partitionBytes: UInt64,
+      trappedBytes: UInt64,
+      canRecoverViaRemoval: Bool,
+      middlePartitionsPresent: Bool
+    ) {
+      self.containerBytes = containerBytes
+      self.partitionBytes = partitionBytes
+      self.trappedBytes = trappedBytes
+      self.canRecoverViaRemoval = canRecoverViaRemoval
+      self.middlePartitionsPresent = middlePartitionsPresent
     }
   }
 
@@ -321,19 +383,25 @@
     public let feed: [JournalFeedLine]
     public let degraded: Bool
     public let startedAt: Date
+    public let isShrinkingMacOS: Bool
+    public let targetMacOSContainerBytes: UInt64?
 
     public init(
       phaseTitle: String,
       stageFractions: [Double],
       feed: [JournalFeedLine],
       degraded: Bool,
-      startedAt: Date
+      startedAt: Date,
+      isShrinkingMacOS: Bool = false,
+      targetMacOSContainerBytes: UInt64? = nil
     ) {
       self.phaseTitle = phaseTitle
       self.stageFractions = stageFractions
       self.feed = feed
       self.degraded = degraded
       self.startedAt = startedAt
+      self.isShrinkingMacOS = isShrinkingMacOS
+      self.targetMacOSContainerBytes = targetMacOSContainerBytes
     }
   }
 

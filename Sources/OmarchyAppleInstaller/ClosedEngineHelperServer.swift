@@ -44,6 +44,9 @@
     /// size would find them complete and skip installing, so nothing is
     /// installed until setting them aside works; each request tries again.
     case earlierInstallRecordUncleared
+    /// The helper could not read or durably record the current boot session
+    /// UUID before starting a privileged installation.
+    case bootSessionUnavailable
   }
 
   /// Whether the helper is idle, working on a job, or held for replacement by
@@ -71,6 +74,13 @@
     /// shortens or stretches a hold.
     private func lapsed(_ since: ContinuousClock.Instant) -> Bool {
       ContinuousClock.now - since > .seconds(replacementLapse)
+    }
+
+    var isWorking: Bool {
+      lock.withLock {
+        if case .working = phase { return true }
+        return false
+      }
     }
 
     func beginJob() throws {
@@ -135,6 +145,14 @@
     private let removalAdminValidator: @Sendable (MachineOwnerAuthorization) throws -> Void
     private let espDisks: any InstallConfESPDiskOperating
     private let selfUninstaller: any HelperSelfUninstalling
+    /// Holds `kIOPMAssertionTypeNoIdleSleep` during privileged disk work so
+    /// idle sleep cannot interrupt long APFS shrinks or removals. Tradeoff: if
+    /// an operation stalls on battery, the Mac stays awake until the user
+    /// intervenes.
+    private let keepAwakeFactory: @Sendable (String) -> any InstallerKeepAwakeHolding
+    private let currentBootSessionUUID: @Sendable () -> String?
+    static let installKeepAwakeReason = "Omarchy installer modifying disk"
+    static let removalKeepAwakeReason = "Omarchy installer removing installation"
     /// Jobs and replacement share this state; see `HelperWorkState`.
     nonisolated let work: HelperWorkState
     /// Set once a removal completes and the helper is uninstalling itself. Kept
@@ -167,6 +185,8 @@
       removalAdminValidator = requireRemovalAdministrator
       espDisks = DiskutilInstallConfESPOperator()
       self.selfUninstaller = selfUninstaller
+      keepAwakeFactory = { IOPMInstallerKeepAwake(reason: $0) }
+      currentBootSessionUUID = { try? InstallBootSessionMarker.currentBootSessionUUID() }
     }
 
     init(
@@ -176,7 +196,13 @@
       removalAdminValidator: @escaping @Sendable (MachineOwnerAuthorization) throws -> Void,
       espDisks: any InstallConfESPDiskOperating = DiskutilInstallConfESPOperator(),
       selfUninstaller: any HelperSelfUninstalling = NoHelperSelfUninstall(),
-      work: HelperWorkState = HelperWorkState()
+      work: HelperWorkState = HelperWorkState(),
+      keepAwakeFactory: @escaping @Sendable (String) -> any InstallerKeepAwakeHolding = {
+        IOPMInstallerKeepAwake(reason: $0)
+      },
+      currentBootSessionUUID: @escaping @Sendable () -> String? = {
+        try? InstallBootSessionMarker.currentBootSessionUUID()
+      }
     ) {
       self.workingDirectory = workingDirectory
       self.executor = executor
@@ -187,6 +213,8 @@
       self.removalAdminValidator = removalAdminValidator
       self.espDisks = espDisks
       self.selfUninstaller = selfUninstaller
+      self.keepAwakeFactory = keepAwakeFactory
+      self.currentBootSessionUUID = currentBootSessionUUID
     }
 
     /// - Parameter clientBundle: the bundle of the installer asking, whose own
@@ -281,6 +309,9 @@
       }
       // One use only, including failures. A fresh review must obtain a new plan.
       removalPlan = nil
+      let keepAwake = keepAwakeFactory(Self.removalKeepAwakeReason)
+      keepAwake.acquire()
+      defer { keepAwake.release() }
       let validator = credentialValidator
       let workingDirectory = self.workingDirectory
       let journalURL = workingDirectory.appendingPathComponent(
@@ -307,7 +338,10 @@
           var message =
             name.map {
               "“\($0)” and its data have been removed. The freed space is now part of macOS."
-            } ?? "The free space is now part of macOS."
+            }
+            ?? (approved.plan.isTrappedSpaceRecovery
+              ? "The trapped space has been returned to macOS."
+              : "The free space is now part of macOS.")
           do {
             try settleCompletedRemoval(journalURL, in: workingDirectory)
           } catch {
@@ -345,7 +379,9 @@
           return OmarchyRemovalReply(requiresReview: phase != "checking", message: message)
         }
       }.value
-      if reply.completed, selfUninstaller.uninstallsAfterRemoval {
+      if reply.completed, !approved.plan.isTrappedSpaceRecovery,
+        selfUninstaller.uninstallsAfterRemoval
+      {
         // Nothing of Omarchy is left, so a helper the app installed itself
         // goes too; the app sets it up again at the next install. It takes no
         // more work from here on, before this reply even leaves. A helper the
@@ -406,10 +442,23 @@
         throw ClosedEngineHelperError.invalidMachineOwnerCredentials
       }
 
+      let keepAwake = keepAwakeFactory(Self.installKeepAwakeReason)
+      keepAwake.acquire()
+      defer { keepAwake.release() }
+
       let package = try InstallerPerformance.measure("helper_import") {
         try importer.prepare(from: packageDirectory, in: workingDirectory)
       }
       defer { try? FileManager.default.removeItem(at: package.packageURL) }
+
+      guard let bootSessionUUID = currentBootSessionUUID() else {
+        throw ClosedEngineHelperError.bootSessionUnavailable
+      }
+      do {
+        try InstallBootSessionMarker.rotateAndWrite(uuid: bootSessionUUID, in: workingDirectory)
+      } catch {
+        throw ClosedEngineHelperError.bootSessionUnavailable
+      }
 
       var tailer: EngineJournalTailer?
       if let progress,
@@ -679,6 +728,9 @@
     public func removalFinalization(
       ticket: String, reply: @escaping @Sendable (String) -> Void
     ) {
+      if server.work.isWorking {
+        return reply(RemovalFinalization.busy.rawValue)
+      }
       guard let id = UUID(uuidString: ticket) else {
         return reply(RemovalFinalization.unknown.rawValue)
       }
@@ -827,6 +879,7 @@
       let name = record.deletingPathExtension().lastPathComponent.dropFirst("removal-".count)
       try retireExecutionJournals(
         in: workingDirectory, removal: String(name), only: only, synchronize: synchronize)
+      try InstallBootSessionMarker.clearTrappedObservation(in: workingDirectory)
       journal["executionJournalsRetired"] = true
       try writeRemovalRecord(
         JSONSerialization.data(withJSONObject: journal, options: [.sortedKeys]), to: record,

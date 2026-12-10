@@ -1,4 +1,5 @@
 #if os(macOS)
+  import CryptoKit
   import Foundation
   import OmarchyAppleInstallerTrustCore
   import XCTest
@@ -103,6 +104,66 @@
       XCTAssertTrue(model.checkpoints.isEmpty)
       XCTAssertTrue(model.feed.isEmpty)
       XCTAssertNil(model.completion)
+      XCTAssertFalse(model.isShrinkingMacOS)
+      XCTAssertNil(model.targetMacOSContainerBytes)
+    }
+
+    func testPreEventStageCopyAndResizeShrinkingStateTrackJournalTransitions() throws {
+      let lines = try JournalFixture.lines()
+      var model = LiveInstallJournalModel()
+
+      // Before any event arrives (inspection + inventory + plan), title reflects
+      // disk preflight rather than account verification.
+      for line in lines.prefix(3) {
+        model.consume(line)
+      }
+      XCTAssertEqual(model.phaseTitle, "Checking the disk…")
+      XCTAssertFalse(model.isShrinkingMacOS)
+      XCTAssertEqual(model.targetMacOSContainerBytes, 994_662_584_320 - 137_438_953_472)
+
+      // Once apfs_preparation_started arrives on a resize plan, isShrinkingMacOS becomes true.
+      model.consume(lines[3])
+      XCTAssertTrue(model.isShrinkingMacOS)
+      XCTAssertEqual(model.display(startedAt: Date()).isShrinkingMacOS, true)
+      XCTAssertEqual(
+        model.display(startedAt: Date()).targetMacOSContainerBytes,
+        994_662_584_320 - 137_438_953_472
+      )
+
+      // Once apfs-target-prepared checkpoint arrives, isShrinkingMacOS turns false.
+      model.consume(lines[4])
+      XCTAssertFalse(model.isShrinkingMacOS)
+    }
+
+    func testFreeSpacePlanDoesNotEnterShrinkingMacOSState() throws {
+      func lengthPrefixedHex(_ fields: [String]) -> String {
+        let canonical = fields.map { "\($0.utf8.count):\($0)" }.joined(separator: "|")
+        return SHA256.hash(data: Data(canonical.utf8))
+          .map { String(format: "%02x", $0) }
+          .joined()
+      }
+      let sha = "sha256:" + String(repeating: "b", count: 64)
+      let layoutDigest =
+        "sha256:"
+        + lengthPrefixedHex([
+          "disk0", "free", "disk0s3", "447750000000", "107374182400",
+        ])
+      let digest = lengthPrefixedHex([
+        "apple,j314s", "disk0", layoutDigest, "free", "disk0s3", "447750000000", "107374182400",
+        "v0.9.0-omarchy.6", sha, sha, sha, "enterOneTrueRecovery,authenticateMachineOwner",
+      ])
+      let transcript = """
+        {"schema_version":1,"sequence":1,"type":"inspection","payload":{"device_identifier":"apple,j314s","support":"supported"}}
+        {"schema_version":1,"sequence":2,"type":"inventory","payload":{"layout_digest":"\(layoutDigest)","system_store_identifier":"disk0","candidates":[{"kind":"free","source_identifier":"disk0s3","offset_bytes":447750000000,"length_bytes":107374182400,"minimum_install_bytes":67501226240,"minimum_container_bytes":0}]}}
+        {"schema_version":1,"sequence":3,"type":"plan","payload":{"plan_digest":"\(digest)","device_identifier":"apple,j314s","store_identifier":"disk0","layout_digest":"\(layoutDigest)","candidate_kind":"free","source_identifier":"disk0s3","offset_bytes":447750000000,"length_bytes":107374182400,"engine_version":"v0.9.0-omarchy.6","engine_digest":"\(sha)","metadata_digest":"\(sha)","payload_digest":"\(sha)","required_human_steps":["enterOneTrueRecovery","authenticateMachineOwner"]}}
+        {"schema_version":1,"sequence":4,"type":"event","payload":{"plan_digest":"\(digest)","name":"apfs_preparation_started"}}
+        """ + "\n"
+      _ = try AppleInstallerTrustCore().validateEngineTranscript(Data(transcript.utf8))
+      var model = LiveInstallJournalModel()
+      model.consume(Data(transcript.utf8))
+      XCTAssertFalse(model.degraded)
+      XCTAssertFalse(model.isShrinkingMacOS)
+      XCTAssertNil(model.targetMacOSContainerBytes)
     }
   }
 

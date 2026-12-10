@@ -1,0 +1,409 @@
+#if os(macOS)
+  import Foundation
+  import XCTest
+
+  @testable import OmarchyAppleInstallerTrustCore
+
+  final class HostInspectionGateTests: XCTestCase {
+    func testWorkingHelperShortCircuitsBeforeAnyDiskOrEngineInspection() async throws {
+      let counts = CallCounter()
+      let gate = HostInspectionGate(
+        observeHelperWork: { .working },
+        detectActiveResize: { .none },
+        inspectHost: {
+          counts.recordHost()
+          return Self.sampleHost()
+        },
+        hasMiddlePartitions: { _ in false },
+        inspectEngine: { _ in
+          counts.recordEngine()
+          return try Self.sampleEngineOutput()
+        }
+      )
+
+      let outcome = try await gate.run(
+        engineUnavailableMessage: "unavailable",
+        engineIdentityMismatchMessage: "mismatch"
+      )
+
+      XCTAssertEqual(outcome, .activeWork(helperWorking: true, activeResize: nil))
+      XCTAssertEqual(counts.hostCalls, 0)
+      XCTAssertEqual(counts.engineCalls, 0)
+    }
+
+    func testReparentedResizeProcessBlocksInspectionEvenWhenHelperAppearsIdle() async throws {
+      let counts = CallCounter()
+      let startTime = Date(timeIntervalSince1970: 1_800_000_000)
+      let resizeProcess = ActiveAPFSResizeProcess(
+        pid: 4242,
+        startTime: startTime,
+        storeIdentifier: "disk0s2",
+        targetBytes: 842_663_104_512,
+        commandLine: "/usr/sbin/diskutil apfs resizeContainer disk0s2 842663104512"
+      )
+      let gate = HostInspectionGate(
+        observeHelperWork: { .idle },
+        detectActiveResize: { .active([resizeProcess]) },
+        inspectHost: {
+          counts.recordHost()
+          return Self.sampleHost()
+        },
+        hasMiddlePartitions: { _ in false },
+        inspectEngine: { _ in
+          counts.recordEngine()
+          return try Self.sampleEngineOutput()
+        }
+      )
+
+      let outcome = try await gate.run(
+        engineUnavailableMessage: "unavailable",
+        engineIdentityMismatchMessage: "mismatch"
+      )
+
+      XCTAssertEqual(outcome, .activeWork(helperWorking: false, activeResize: resizeProcess))
+      XCTAssertEqual(counts.hostCalls, 0)
+      XCTAssertEqual(counts.engineCalls, 0)
+    }
+
+    func testIdleHelperWithoutActiveResizeRunsHostThenEngineInOrder() async throws {
+      let counts = CallCounter()
+      let host = Self.sampleHost()
+      let engine = try Self.sampleEngineOutput()
+      let gate = HostInspectionGate(
+        observeHelperWork: { .idle },
+        detectActiveResize: { .none },
+        inspectHost: {
+          counts.recordHost()
+          return host
+        },
+        hasMiddlePartitions: { _ in false },
+        inspectEngine: { _ in
+          counts.recordEngine()
+          return engine
+        }
+      )
+
+      let outcome = try await gate.run(
+        engineUnavailableMessage: "unavailable",
+        engineIdentityMismatchMessage: "mismatch"
+      )
+
+      guard case .inspected(let inspectedHost, let inspectedEngine, _, let failure) = outcome else {
+        return XCTFail("Expected .inspected, got \(outcome)")
+      }
+      XCTAssertEqual(inspectedHost, host)
+      XCTAssertEqual(inspectedEngine?.deviceIdentifier, "apple,j314s")
+      XCTAssertNil(failure)
+      XCTAssertEqual(counts.order, ["host", "engine"])
+    }
+
+    func testUnknownWorkStateOrFailedProcessProbeFailsClosedAsRetryable() async throws {
+      for (work, resize) in [
+        (InstallerHelperWorkObservation.unknown, ActiveAPFSResizeDetectionResult.none),
+        (InstallerHelperWorkObservation.idle, ActiveAPFSResizeDetectionResult.probeFailed),
+      ] {
+        let counts = CallCounter()
+        let gate = HostInspectionGate(
+          observeHelperWork: { work },
+          detectActiveResize: { resize },
+          inspectHost: {
+            counts.recordHost()
+            return Self.sampleHost()
+          },
+          hasMiddlePartitions: { _ in false },
+          inspectEngine: { _ in
+            counts.recordEngine()
+            return try Self.sampleEngineOutput()
+          }
+        )
+        let outcome = try await gate.run(
+          engineUnavailableMessage: "unavailable",
+          engineIdentityMismatchMessage: "mismatch"
+        )
+        XCTAssertEqual(outcome, .helperWorkUnknown)
+        XCTAssertEqual(counts.hostCalls, 0)
+        XCTAssertEqual(counts.engineCalls, 0)
+      }
+    }
+
+    func testRetryingAfterWorkingTransitionsToIdleCompletesInspection() async throws {
+      let state = MutableWorkState()
+      let counts = CallCounter()
+      let gate = HostInspectionGate(
+        observeHelperWork: { state.current },
+        detectActiveResize: { .none },
+        inspectHost: {
+          counts.recordHost()
+          return Self.sampleHost()
+        },
+        hasMiddlePartitions: { _ in false },
+        inspectEngine: { _ in
+          counts.recordEngine()
+          return try Self.sampleEngineOutput()
+        }
+      )
+
+      let first = try await gate.run(
+        engineUnavailableMessage: "unavailable",
+        engineIdentityMismatchMessage: "mismatch"
+      )
+      XCTAssertEqual(first, .activeWork(helperWorking: true, activeResize: nil))
+      XCTAssertEqual(counts.hostCalls, 0)
+
+      state.current = .idle
+      let second = try await gate.run(
+        engineUnavailableMessage: "unavailable",
+        engineIdentityMismatchMessage: "mismatch"
+      )
+      guard case .inspected = second else {
+        return XCTFail("Expected .inspected after helper became idle, got \(second)")
+      }
+      XCTAssertEqual(counts.hostCalls, 1)
+      XCTAssertEqual(counts.engineCalls, 1)
+    }
+
+    func testTrappedContainerSkipsEngineInspectionAndChecksMiddlePartitions() async throws {
+      let trappedHost = Self.sampleHost(
+        physicalStoreSize: 994_662_584_320,
+        containerCeiling: 842_663_104_512
+      )
+      for middlePresent in [false, true] {
+        let counts = CallCounter()
+        let gate = HostInspectionGate(
+          observeHelperWork: { .idle },
+          detectActiveResize: { .none },
+          inspectHost: {
+            counts.recordHost()
+            return trappedHost
+          },
+          hasMiddlePartitions: { _ in middlePresent },
+          inspectEngine: { _ in
+            counts.recordEngine()
+            return try Self.sampleEngineOutput()
+          }
+        )
+
+        let outcome = try await gate.run(
+          engineUnavailableMessage: "unavailable",
+          engineIdentityMismatchMessage: "mismatch"
+        )
+
+        guard case .trappedContainer(let host, let middle, let notch) = outcome else {
+          return XCTFail("Expected .trappedContainer, got \(outcome)")
+        }
+        XCTAssertEqual(host, trappedHost)
+        XCTAssertEqual(middle, middlePresent)
+        XCTAssertEqual(notch, ((994_662_584_320 - (2 << 30)) / (1 << 20)) * (1 << 20))
+        XCTAssertEqual(counts.hostCalls, 1)
+        XCTAssertEqual(counts.engineCalls, 0)
+      }
+    }
+
+    func testSub1GiBTrappedContainerSkipsEngineWithNilNotch() async throws {
+      let counts = CallCounter()
+      let partitionSize: UInt64 = 500_000_000_000
+      let ceiling = partitionSize - (500 * 1_048_576)
+      let gate = HostInspectionGate(
+        observeHelperWork: { .idle },
+        detectActiveResize: { .none },
+        inspectHost: {
+          counts.recordHost()
+          return Self.sampleHost(physicalStoreSize: partitionSize, containerCeiling: ceiling)
+        },
+        hasMiddlePartitions: { _ in false },
+        inspectEngine: { _ in
+          counts.recordEngine()
+          return try Self.sampleEngineOutput()
+        }
+      )
+
+      let outcome = try await gate.run(
+        engineUnavailableMessage: "unavailable",
+        engineIdentityMismatchMessage: "mismatch"
+      )
+
+      guard case .trappedContainer(_, let middle, let notch) = outcome else {
+        return XCTFail("Expected .trappedContainer, got \(outcome)")
+      }
+      XCTAssertFalse(middle)
+      XCTAssertNil(notch)
+      XCTAssertEqual(counts.engineCalls, 0)
+    }
+
+    func testActiveAPFSResizeDetectorParsesMutatingAndIgnoresReadOnlyLines() {
+      let psOutput = """
+          101 Thu Dec 10 11:30:00 2026 /usr/sbin/diskutil apfs resizeContainer disk0s2 842663104512
+          102 Thu Dec 10 11:31:00 2026 diskutil ap resizecontainer disk3 500g
+          103 Thu Dec 10 11:32:00 2026 /usr/sbin/diskutil apfs resizeContainer /dev/disk0s2 0
+          104 Thu Dec 10 11:33:00 2026 /usr/sbin/diskutil apfs resizeContainer disk3 limits -plist
+          105 Thu Dec 10 11:34:00 2026 /usr/sbin/diskutil apfs list -plist
+          106 Thu Dec 10 11:35:00 2026 /usr/bin/grep resizeContainer /tmp/log
+          107 Thu Dec 10 11:36:00 2026 vim resizeContainer.swift
+          108 Thu Dec 10 11:37:00 2026 /usr/sbin/diskutil quiet apfs resizeContainer disk0s2 800g
+          109 Thu Dec 10 11:38:00 2026 /usr/sbin/diskutil quiet apfs resizeContainer disk0s2 limits -plist
+          110 Thu Dec 10 11:39:00 2026 /usr/sbin/diskutil apfs resizeContainer disk0s2 500g JHFS+ limits 0
+          111 Thu Dec 10 11:40:00 2026 (diskutil)
+          112 Thu Dec 10 11:41:00 2026 /System/Volumes/Data/usr/sbin/diskutil apfs resizeContainer disk0s2 842663104512
+          113 Thu Dec 10 11:42:00 2026 ./diskutil apfs resizeContainer disk0s2 500g
+        """
+
+      let processes = ActiveAPFSResizeDetector.parsePidStartArgsLines(psOutput)
+      XCTAssertEqual(processes.count, 8)
+      XCTAssertEqual(processes[0].pid, 101)
+      XCTAssertEqual(processes[0].storeIdentifier, "disk0s2")
+      XCTAssertEqual(processes[0].targetBytes, 842_663_104_512)
+      XCTAssertNotNil(processes[0].startTime)
+
+      XCTAssertEqual(processes[1].pid, 102)
+      XCTAssertEqual(processes[1].storeIdentifier, "disk3")
+      XCTAssertNil(processes[1].targetBytes)
+
+      XCTAssertEqual(processes[2].pid, 103)
+      XCTAssertEqual(processes[2].storeIdentifier, "disk0s2")
+      XCTAssertNil(processes[2].targetBytes)
+
+      XCTAssertEqual(processes[3].pid, 108)
+      XCTAssertEqual(processes[3].storeIdentifier, "disk0s2")
+      XCTAssertNil(processes[3].targetBytes)
+
+      XCTAssertEqual(processes[4].pid, 110)
+      XCTAssertEqual(processes[4].storeIdentifier, "disk0s2")
+
+      XCTAssertEqual(processes[5].pid, 111)
+      XCTAssertEqual(processes[5].commandLine, "(diskutil)")
+
+      XCTAssertEqual(processes[6].pid, 112)
+      XCTAssertEqual(processes[6].storeIdentifier, "disk0s2")
+      XCTAssertEqual(processes[6].targetBytes, 842_663_104_512)
+
+      XCTAssertEqual(processes[7].pid, 113)
+      XCTAssertEqual(processes[7].storeIdentifier, "disk0s2")
+      XCTAssertNil(processes[7].targetBytes)
+
+      let failedDetector = ActiveAPFSResizeDetector(runPS: {
+        throw BoundedProcessError.nonZeroExit(status: 1, stderrLastLine: "denied")
+      })
+      XCTAssertEqual(failedDetector.detect(), .probeFailed)
+      XCTAssertTrue(failedDetector.hasActiveResizeProcess())
+
+      // Empty or unparseable successful `ps` output also fails closed.
+      let emptyDetector = ActiveAPFSResizeDetector(runPS: { "" })
+      XCTAssertEqual(emptyDetector.detect(), .probeFailed)
+      XCTAssertTrue(emptyDetector.hasActiveResizeProcess())
+      XCTAssertNil(emptyDetector.sampleProcesses())
+
+      let unparseableDetector = ActiveAPFSResizeDetector(runPS: { "malformed line\n" })
+      XCTAssertEqual(unparseableDetector.detect(), .probeFailed)
+      XCTAssertNil(unparseableDetector.sampleProcesses())
+    }
+
+    func testStartupHelperWorkProbeFailsClosedOnMissingRPCAndRespectsBusyState() async {
+      let aliveWithoutChild = StartupHelperWorkProbe.ProcessSnapshot(
+        observation: .idle,
+        helperAliveWithoutChild: true
+      )
+      let notRunning = StartupHelperWorkProbe.ProcessSnapshot(
+        observation: .idle,
+        helperAliveWithoutChild: false
+      )
+      let withChild = StartupHelperWorkProbe.ProcessSnapshot(
+        observation: .working,
+        helperAliveWithoutChild: false
+      )
+
+      // Missing RPC reply on a live childless helper MUST fail closed (.unknown).
+      let nilReply = StartupHelperWorkProbe(
+        processObserver: { aliveWithoutChild },
+        finalizationQuery: { nil }
+      )
+      let nilObs = await nilReply.observeWork()
+      XCTAssertEqual(nilObs, .unknown)
+
+      // Busy RPC reply on a live childless helper reports .working.
+      let busyReply = StartupHelperWorkProbe(
+        processObserver: { aliveWithoutChild },
+        finalizationQuery: { .busy }
+      )
+      let busyObs = await busyReply.observeWork()
+      XCTAssertEqual(busyObs, .working)
+
+      // Non-busy RPC reply on a live childless helper reports .idle.
+      let idleReply = StartupHelperWorkProbe(
+        processObserver: { aliveWithoutChild },
+        finalizationQuery: { .unknown }
+      )
+      let idleObs = await idleReply.observeWork()
+      XCTAssertEqual(idleObs, .idle)
+
+      // Not-running helper needs no RPC and reports .idle; child process reports .working.
+      let stoppedObs = await StartupHelperWorkProbe(
+        processObserver: { notRunning },
+        finalizationQuery: { nil }
+      ).observeWork()
+      XCTAssertEqual(stoppedObs, .idle)
+
+      let childObs = await StartupHelperWorkProbe(
+        processObserver: { withChild },
+        finalizationQuery: { .unknown }
+      ).observeWork()
+      XCTAssertEqual(childObs, .working)
+    }
+
+    private static func sampleHost(
+      physicalStoreSize: UInt64 = 994_662_584_320,
+      containerCeiling: UInt64 = 994_662_584_320
+    ) -> AppleSiliconHostInspection {
+      AppleSiliconHostInspection(
+        identity: AppleMacIdentity(
+          model: "MacBookPro18,3",
+          chip: "Apple M1 Pro",
+          deviceIdentifier: "apple,j314s"
+        ),
+        eligibility: .requiresSignedCatalog,
+        macOSVersion: "Version 26.2",
+        powerSource: .ac,
+        fileVaultEnabled: true,
+        storage: APFSStorageInspection(
+          containerIdentifier: "disk3",
+          physicalStoreIdentifier: "disk0s2",
+          isInternal: true,
+          containerSizeBytes: containerCeiling,
+          containerFreeBytes: 400_000_000_000,
+          minimumPreferredSizeBytes: 300_000_000_000,
+          physicalStoreSizeBytes: physicalStoreSize,
+          containerCeilingBytes: containerCeiling
+        )
+      )
+    }
+
+    private static func sampleEngineOutput() throws -> HostInspectionGate.EngineInspectionOutput {
+      let transcript =
+        Data(
+          """
+          {"schema_version":1,"sequence":1,"type":"inspection","payload":{"device_identifier":"apple,j314s","support":"supported"}}
+          """.utf8
+        ) + Data([10])
+      let validated = try AppleInstallerTrustCore().validateEngineTranscript(transcript)
+      return HostInspectionGate.EngineInspectionOutput(validated: validated, transcript: transcript)
+    }
+  }
+
+  private final class CallCounter: @unchecked Sendable {
+    private let lock = NSLock()
+    private var calls = [String]()
+    func recordHost() { lock.withLock { calls.append("host") } }
+    func recordEngine() { lock.withLock { calls.append("engine") } }
+    var hostCalls: Int { lock.withLock { calls.filter { $0 == "host" }.count } }
+    var engineCalls: Int { lock.withLock { calls.filter { $0 == "engine" }.count } }
+    var order: [String] { lock.withLock { calls } }
+  }
+
+  private final class MutableWorkState: @unchecked Sendable {
+    private let lock = NSLock()
+    private var state: InstallerHelperWorkObservation = .working
+    var current: InstallerHelperWorkObservation {
+      get { lock.withLock { state } }
+      set { lock.withLock { state = newValue } }
+    }
+  }
+#endif

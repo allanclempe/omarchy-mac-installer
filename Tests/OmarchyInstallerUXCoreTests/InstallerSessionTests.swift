@@ -175,6 +175,106 @@
       XCTAssertEqual(environment.requestShutdownCount, before + 1)
     }
 
+    func testTrappedContainerBlocksInstallAndAllowsRemovalWhenEligible() async {
+      let environment = MockInstallerEnvironment()
+      environment.host = HostDisplay(
+        chipAndSpace: "Apple M1 Pro · 250 GB free",
+        supported: false,
+        trappedContainer: TrappedContainerDisplay(
+          containerBytes: 842_663_104_512,
+          partitionBytes: 994_662_584_320,
+          trappedBytes: 151_999_479_808,
+          canRecoverViaRemoval: true,
+          middlePartitionsPresent: false
+        )
+      )
+      let session = InstallerSession(environment: environment)
+      await session.inspect()
+
+      guard case .unsupported(let failure) = session.phase else {
+        return XCTFail("Expected .unsupported for trapped container, got \(session.phase)")
+      }
+      XCTAssertTrue(session.installationBlocked)
+      XCTAssertFalse(session.canStartInstallation)
+      XCTAssertTrue(session.canOpenRemoval)
+      XCTAssertFalse(failure.isBlockedModel)
+      XCTAssertTrue(failure.remedy?.contains("Remove Omarchy") == true)
+      XCTAssertTrue(failure.plainDetail.contains("No disk changes were made"))
+      XCTAssertFalse(failure.plainDetail.contains("Your macOS data is intact"))
+
+      // Middle partitions present must NOT promise non-destructive trapped-space removal.
+      environment.host = HostDisplay(
+        chipAndSpace: "Apple M1 Pro · 250 GB free",
+        supported: false,
+        trappedContainer: TrappedContainerDisplay(
+          containerBytes: 842_663_104_512,
+          partitionBytes: 994_662_584_320,
+          trappedBytes: 151_999_479_808,
+          canRecoverViaRemoval: false,
+          middlePartitionsPresent: true
+        )
+      )
+      await session.inspect()
+      guard case .unsupported(let occupiedFailure) = session.phase else {
+        return XCTFail("Expected .unsupported for occupied middle")
+      }
+      XCTAssertFalse(occupiedFailure.remedy?.contains("nothing in macOS will be deleted") == true)
+      XCTAssertTrue(occupiedFailure.plainDetail.contains("another partition"))
+    }
+
+    func testActiveWorkAndUnknownWorkStatesSurfaceAccurateCopyAndAllowRetry() async {
+      let environment = MockInstallerEnvironment()
+      environment.host = HostDisplay(
+        chipAndSpace: "",
+        supported: false,
+        activeWork: ActiveWorkDisplay(helperWorking: true)
+      )
+      let session = InstallerSession(environment: environment)
+      await session.inspect()
+      guard case .unsupported(let busyFailure) = session.phase else {
+        return XCTFail("Expected .unsupported for active work")
+      }
+      XCTAssertTrue(busyFailure.plainDetail.contains("another copy"))
+      XCTAssertTrue(busyFailure.plainDetail.contains("background"))
+      XCTAssertTrue(session.canInspect)
+
+      environment.host = HostDisplay(
+        chipAndSpace: "",
+        supported: false,
+        workStateUnknown: true
+      )
+      await session.inspect()
+      guard case .unsupported(let unknownFailure) = session.phase else {
+        return XCTFail("Expected .unsupported for unknown work state")
+      }
+      XCTAssertEqual(unknownFailure.headline, PlainLanguage.workStateUnknown.headline)
+      XCTAssertTrue(session.canInspect)
+
+      let metricsNotice = EngineFailureNotice(
+        reason: .inconsistentMacOSResizeMetrics,
+        exitStatus: 1,
+        diskUnchanged: true,
+        summary: "omarchy_planner.PlanningError: inconsistent macOS resize metrics"
+      )
+      let mapped = PlainLanguage.engineFailure(metricsNotice, technicalDetail: "detail")
+      XCTAssertTrue(mapped.remedy?.contains("Remove Omarchy") == true)
+      XCTAssertFalse(mapped.plainDetail.contains("Your macOS data is intact"))
+
+      let trappedPrep = PlainLanguage.failure(
+        for: InstallerPlanPreparationError.trappedMacOSContainer(
+          partitionSizeBytes: 994_662_584_320,
+          containerCeilingBytes: 842_663_104_512
+        )
+      )
+      XCTAssertTrue(trappedPrep.headline.contains("trapped space"))
+      XCTAssertTrue(trappedPrep.remedy?.contains("Remove Omarchy") == true)
+
+      let bootUnavailable = PlainLanguage.failure(
+        for: ClosedEngineHelperError.bootSessionUnavailable
+      )
+      XCTAssertTrue(bootUnavailable.plainDetail.contains("No disk changes"))
+    }
+
     func testAHandoffThatTurnsDeferredKeepsTheSetupStepsOnScreen() async throws {
       let environment = MockInstallerEnvironment()
       environment.host = HostDisplay(
