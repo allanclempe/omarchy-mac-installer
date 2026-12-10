@@ -1730,7 +1730,7 @@ class AsahiStage1Adapter:
         """Check read-only APFS resize limits before invoking resizeContainer."""
         get_limits = getattr(self.installer.dutil, "get_resize_limits", None)
         if not callable(get_limits):
-            return
+            raise AsahiAdapterError("approved APFS resize limits are unavailable")
         limits = get_limits(source.name)
         if not isinstance(limits, dict):
             raise AsahiAdapterError("approved APFS resize limits are unavailable")
@@ -1747,12 +1747,12 @@ class AsahiStage1Adapter:
                 "approved APFS container capacity does not match partition size"
             )
         min_preferred = limits.get("MinimumSizePreferred")
-        if type(min_preferred) is not int or min_preferred < 0:
+        if type(min_preferred) is not int or not (0 < min_preferred <= source.size):
             raise AsahiAdapterError("approved APFS resize limits are unavailable")
         required_min = min_preferred
         min_no_guard = limits.get("MinimumSizeNoGuard")
         if min_no_guard is not None:
-            if type(min_no_guard) is not int or min_no_guard < 0:
+            if type(min_no_guard) is not int or not (0 < min_no_guard <= source.size):
                 raise AsahiAdapterError(
                     "approved APFS resize limits are unavailable"
                 )

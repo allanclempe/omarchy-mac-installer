@@ -1198,6 +1198,56 @@ class AsahiStage1AdapterTests(unittest.TestCase):
             adapter_limits_drift.consume_clean_abort("prepare_target", resize_plan)
         )
 
+        # Invalid second limits reading (MinimumSizePreferred == 0 or > source.size)
+        # OR a diskutil missing get_resize_limits MUST reject with zero resize calls.
+        for bad_min in (0, source.size + 1):
+            dutil_bad_min = LimitsDiskUtil(
+                [[source], [source]],
+                [
+                    {
+                        "CurrentSize": 500 * GIB,
+                        "ContainerCurrentSize": 500 * GIB,
+                        "MinimumSizeNoGuard": 300 * GIB,
+                        "MinimumSizePreferred": 320 * GIB,
+                    },
+                    {
+                        "CurrentSize": 500 * GIB,
+                        "ContainerCurrentSize": 500 * GIB,
+                        "MinimumSizePreferred": bad_min,
+                    },
+                ],
+            )
+            adapter_bad_min = self._adapter(make_mac_installer(dutil_bad_min))
+            adapter_bad_min.preflight(resize_plan)
+            adapter_bad_min.preflight_stage("prepare_target", resize_plan)
+            with self.assertRaisesRegex(
+                AsahiAdapterError,
+                "approved APFS resize limits are unavailable",
+            ):
+                adapter_bad_min.prepare_target(resize_plan)
+            self.assertEqual(dutil_bad_min.resize_calls, [])
+            self.assertTrue(
+                adapter_bad_min.consume_clean_abort("prepare_target", resize_plan)
+            )
+
+        class NoLimitsDiskUtil(FakeDiskUtil):
+            get_resize_limits = None
+
+        dutil_no_limits = NoLimitsDiskUtil([[source], [source]])
+        adapter_no_limits = self._adapter(make_mac_installer(dutil_no_limits))
+        adapter_no_limits.preflight(resize_plan)
+        with self.assertRaisesRegex(
+            AsahiAdapterError,
+            "approved APFS resize limits are unavailable",
+        ):
+            adapter_no_limits.preflight_stage("prepare_target", resize_plan)
+        with self.assertRaisesRegex(
+            AsahiAdapterError,
+            "approved APFS resize limits are unavailable",
+        ):
+            adapter_no_limits.prepare_target(resize_plan)
+        self.assertEqual(dutil_no_limits.resize_calls, [])
+
         # 2. ANY failure once resizeContainer starts — even returncode == 1 with
         #    identical partition geometry — MUST fail closed (never clean abort).
         class FailingResizeDiskUtil(FakeDiskUtil):
@@ -2011,6 +2061,18 @@ class FakeDiskUtil:
         index = min(self.round, len(self.partition_rounds) - 1)
         self.round += 1
         return self.partition_rounds[index]
+
+    def get_resize_limits(self, name):
+        index = max(0, min(self.round - 1, len(self.partition_rounds) - 1))
+        for part in self.partition_rounds[index]:
+            if part.name == name and not part.free:
+                return {
+                    "CurrentSize": part.size,
+                    "ContainerCurrentSize": part.size,
+                    "MinimumSizeNoGuard": 1,
+                    "MinimumSizePreferred": 1,
+                }
+        return {}
 
     def resizeContainer(self, name, new_size):
         self.resize_calls.append((name, new_size))
