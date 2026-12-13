@@ -1164,6 +1164,61 @@
         let outcome = await submitter.removalFinalization(ticket: ticket.id)
         XCTAssertEqual(outcome, .finalized)
       }
+
+      // 7. Task cancellation before dispatch (during pre-dispatch `ping`):
+      //    returns `.notSubmitted` immediately (well before the 8s ping timeout),
+      //    even when the peer subsequently releases a `true` ping reply, and
+      //    sends ZERO removal RPC or credentials.
+      do {
+        let pingEntered = DispatchSemaphore(value: 0)
+        let releasePing = DispatchSemaphore(value: 0)
+        let stalledDirectService = FakeRemovalXPCService(
+          replyMessage: "must-not-run",
+          onPing: {
+            pingEntered.signal()
+            _ = releasePing.wait(timeout: .now() + 5)
+            return true
+          }
+        )
+        let stalledDirectHost = TestXPCListenerHost(service: stalledDirectService)
+        defer { stalledDirectHost.invalidate() }
+        let bootstrapService = FakeRemovalXPCService(
+          replyMessage: "bootstrap",
+          directEndpoint: stalledDirectHost.endpoint
+        )
+        let bootstrapHost = TestXPCListenerHost(service: bootstrapService)
+        defer { bootstrapHost.invalidate() }
+
+        let submitter = try AuthenticatedEngineXPCSubmitter(
+          machServiceName: InstallerProductIdentity.helperIdentifier,
+          helperCodeSigningRequirement: matchingRequirement,
+          requireDirectRemovalEndpoint: true,
+          connectionFactory: {
+            NSXPCConnection(listenerEndpoint: bootstrapHost.endpoint)
+          }
+        )
+        let started = Date()
+        let task = Task<Void, any Error> {
+          _ = try await submitter.removal(
+            ticket: sampleTicket,
+            confirmation: sampleTicket.confirmation,
+            authorization: authorization
+          )
+        }
+        XCTAssertEqual(pingEntered.wait(timeout: .now() + 5), .success)
+        task.cancel()
+        releasePing.signal()
+        do {
+          try await task.value
+          XCTFail("Expected .notSubmitted when cancelled before dispatch")
+        } catch let error as EngineXPCSubmissionError {
+          XCTAssertEqual(error, .notSubmitted)
+        }
+        XCTAssertLessThan(Date().timeIntervalSince(started), 2.0)
+        XCTAssertEqual(stalledDirectService.pingCalls, 1)
+        XCTAssertEqual(stalledDirectService.removalCalls, 0)
+        XCTAssertNil(stalledDirectService.lastUsername)
+      }
     }
 
     private static func currentProcessCodeHash() throws -> String {
@@ -1317,6 +1372,7 @@
     private let lock = NSLock()
     private let replyMessage: String
     private let directEndpoint: NSXPCListenerEndpoint?
+    private let onPing: (@Sendable () -> Bool)?
     private let onRemovalEndpoint: (@Sendable () -> Void)?
     private let onRemoval: (@Sendable () -> Bool)?
     private let finalizationStatus: RemovalFinalization
@@ -1333,12 +1389,14 @@
     init(
       replyMessage: String,
       directEndpoint: NSXPCListenerEndpoint? = nil,
+      onPing: (@Sendable () -> Bool)? = nil,
       onRemovalEndpoint: (@Sendable () -> Void)? = nil,
       onRemoval: (@Sendable () -> Bool)? = nil,
       finalizationStatus: RemovalFinalization = .unknown
     ) {
       self.replyMessage = replyMessage
       self.directEndpoint = directEndpoint
+      self.onPing = onPing
       self.onRemovalEndpoint = onRemovalEndpoint
       self.onRemoval = onRemoval
       self.finalizationStatus = finalizationStatus
@@ -1346,6 +1404,9 @@
 
     func ping(reply: @escaping @Sendable (Bool) -> Void) {
       lock.withLock { _pingCalls += 1 }
+      if let onPing, !onPing() {
+        return
+      }
       reply(true)
     }
 

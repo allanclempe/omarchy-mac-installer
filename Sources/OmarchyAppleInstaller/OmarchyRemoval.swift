@@ -30,11 +30,15 @@
     public let notes: [String]
     /// Done before anything is deleted: macOS becomes the startup disk.
     public let startupDisk: OmarchyRemovalItem?
+    /// True only when the helper verified positive Omarchy provenance on the
+    /// ESP or startup container; nil for older helpers or generic Asahi installs.
+    public let verifiedOmarchy: Bool?
     public init(
       id: UUID, kind: OmarchyRemovalKind = .installation, reclaimBytes: UInt64,
       macOSBytesAfter: UInt64, deletions: [OmarchyRemovalItem] = [],
       kept: [OmarchyRemovalItem] = [], notes: [String] = [],
-      startupDisk: OmarchyRemovalItem? = nil
+      startupDisk: OmarchyRemovalItem? = nil,
+      verifiedOmarchy: Bool? = nil
     ) {
       self.id = id
       self.kind = kind
@@ -44,6 +48,7 @@
       self.kept = kept
       self.notes = notes
       self.startupDisk = startupDisk
+      self.verifiedOmarchy = verifiedOmarchy
     }
     /// A helper older than the app sends tickets without the plan fields.
     public init(from decoder: any Decoder) throws {
@@ -56,6 +61,7 @@
       kept = try values.decodeIfPresent([OmarchyRemovalItem].self, forKey: .kept) ?? []
       notes = try values.decodeIfPresent([String].self, forKey: .notes) ?? []
       startupDisk = try values.decodeIfPresent(OmarchyRemovalItem.self, forKey: .startupDisk)
+      verifiedOmarchy = try values.decodeIfPresent(Bool.self, forKey: .verifiedOmarchy)
     }
     public var confirmation: String {
       kind == .freeSpace ? Self.freeSpaceConfirmation : Self.confirmation
@@ -533,6 +539,9 @@
           OmarchyRemovalItem(
             title: "Set macOS “\(macOSName)” as the startup disk",
             detail: RemovalText.startupNow($0), bytes: 0)
+        },
+        verifiedOmarchy: installation.flatMap {
+          evidence?.provesOmarchy(for: $0) == true ? true : nil
         })
     }
 

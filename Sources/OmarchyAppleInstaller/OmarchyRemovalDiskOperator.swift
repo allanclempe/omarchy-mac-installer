@@ -268,7 +268,10 @@
         (
           try tree.read(["m1n1", "boot.bin"], limit: 64 << 20),
           try tree.read(["asahi", "stub_info.json"], limit: 1 << 20),
-          try tree.read(["asahi", "installer.log"], limit: 32 << 20)
+          try tree.read(["asahi", "installer.log"], limit: 32 << 20),
+          // Optional provenance marker: an unreadable, oversized, or wrong-type
+          // file degrades one-step eligibility without blocking manual removal.
+          (try? tree.read(["omarchy", "install.conf"], limit: 64 << 10)) ?? nil
         )
       }
       let stub = try withVolume(installation.system.identifier, uuid: installation.system.uuid) {
@@ -278,17 +281,46 @@
         }
         return stores == [installation.stub.identifier]
       } read: { tree in
-        (
+        let externalDataExists: Bool
+        do {
+          externalDataExists = try tree.exists(["Aurora", "Recovery", "InstallData"])
+        } catch {
+          // Match RecoveryInstallData.configuration: never fall back to legacy
+          // embedded config if the external data path cannot be verified absent.
+          externalDataExists = true
+        }
+        let installConfig: Data?
+        if externalDataExists {
+          installConfig =
+            (try? tree.read(
+              ["Aurora", "Recovery", "InstallData", "install-config.json"], limit: 64 << 10)) ?? nil
+        } else {
+          installConfig =
+            (try? tree.read(
+              [
+                InstallerProductIdentity.recoveryAppBundleName, "Contents", "Resources",
+                "install-config.json",
+              ], limit: 64 << 10)) ?? nil
+        }
+        let recoveryPlist =
+          (try? tree.read(
+            [InstallerProductIdentity.recoveryAppBundleName, "Contents", "Info.plist"],
+            limit: 64 << 10)) ?? nil
+        return (
           try tree.exists("Library"),
           try tree.read(
-            ["Finish Installation.app", "Contents", "Resources", "boot.bin"], limit: 64 << 20)
+            ["Finish Installation.app", "Contents", "Resources", "boot.bin"], limit: 64 << 20),
+          installConfig,
+          recoveryPlist
         )
       }
       return RemovalEvidence(
         files: RemovalInstallFiles(
           espBootObject: esp.0, stubInfo: esp.1, installerLog: esp.2, stubHasLibrary: stub.0,
           stubBootObject: stub.1,
-          interruptedInstalls: installJournals.map(readInterruptedInstalls) ?? []))
+          interruptedInstalls: installJournals.map(readInterruptedInstalls) ?? [],
+          espOmarchyInstallConf: esp.3, stubInstallConfig: stub.2,
+          stubRecoveryAppInfoPlist: stub.3))
     }
 
     /// Reads an EFI partition in place when macOS already mounted it, otherwise
@@ -751,6 +783,38 @@
       return false
     }
 
+    func exists(_ components: [String]) throws -> Bool {
+      guard !components.isEmpty else { return false }
+      let path = components.joined(separator: "/")
+      var directory = dup(root)
+      guard directory >= 0 else { throw Self.failure(path) }
+      defer { close(directory) }
+      for (index, component) in components.enumerated() {
+        let last = index == components.count - 1
+        if last {
+          var info = stat()
+          if fstatat(directory, component, &info, AT_SYMLINK_NOFOLLOW) == 0 { return true }
+          if errno == ENOENT { return false }
+          throw Self.failure(path)
+        }
+        let next = openat(directory, component, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_DIRECTORY)
+        if next < 0 {
+          if errno == ENOENT { return false }
+          throw Self.failure(path)
+        }
+        var info = stat()
+        guard fstat(next, &info) == 0, info.st_dev == device,
+          (info.st_mode & S_IFMT) == S_IFDIR
+        else {
+          close(next)
+          throw Self.failure(path)
+        }
+        close(directory)
+        directory = next
+      }
+      return false
+    }
+
     func read(_ components: [String], limit: Int) throws -> Data? {
       let path = components.joined(separator: "/")
       var directory = dup(root)
@@ -758,7 +822,7 @@
       defer { close(directory) }
       for (index, component) in components.enumerated() {
         let last = index == components.count - 1
-        let flags = O_RDONLY | O_NOFOLLOW | O_CLOEXEC | (last ? 0 : O_DIRECTORY)
+        let flags = O_RDONLY | O_NOFOLLOW | O_CLOEXEC | (last ? O_NONBLOCK : O_DIRECTORY)
         let next = openat(directory, component, flags)
         if next < 0 {
           if errno == ENOENT { return nil }

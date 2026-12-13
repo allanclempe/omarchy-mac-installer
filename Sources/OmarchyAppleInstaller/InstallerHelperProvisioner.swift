@@ -249,7 +249,13 @@
       } catch {
         return .credentialsRejected
       }
+      guard !Task.isCancelled else {
+        return .cancelled
+      }
       let status = await probeStatus()
+      guard !Task.isCancelled else {
+        return .cancelled
+      }
       switch status {
       case .current:
         return .alreadyCurrent
@@ -291,8 +297,14 @@
       default:
         clearance = .nothingInstalled
       }
+      guard !Task.isCancelled else {
+        await probe.cancelReplacement(token: token)
+        return .cancelled
+      }
       let confirm: @Sendable () async -> Bool = {
-        await Self.stillClear(clearance, probe: probe, token: token)
+        guard !Task.isCancelled else { return false }
+        let clear = await Self.stillClear(clearance, probe: probe, token: token)
+        return clear && !Task.isCancelled
       }
       let outcome = await bless(authorization, confirm: confirm)
       if !outcome.installed {
@@ -338,6 +350,7 @@
       _ authorization: MachineOwnerAuthorization,
       confirm: @escaping @Sendable () async -> Bool
     ) async -> InstallerHelperProvisioningOutcome {
+      guard !Task.isCancelled else { return .cancelled }
       switch await blesser.blessSilently(with: authorization, confirm: confirm) {
       case .blessed:
         return await confirmCurrent(.installedSilently)
@@ -348,10 +361,11 @@
       case .unavailable:
         return .unavailable
       case .declined:
-        return .busy
+        return Task.isCancelled ? .cancelled : .busy
       case .failed(let message):
         return .failed(message)
       }
+      guard !Task.isCancelled else { return .cancelled }
       switch await blesser.blessWithDialog(confirm: confirm) {
       case .blessed:
         return await confirmCurrent(.installedWithDialog)
@@ -360,7 +374,7 @@
       case .unavailable:
         return .unavailable
       case .declined:
-        return .busy
+        return Task.isCancelled ? .cancelled : .busy
       case .failed(let message):
         return .failed(message)
       }

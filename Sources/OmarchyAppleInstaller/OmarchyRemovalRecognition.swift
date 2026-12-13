@@ -278,6 +278,33 @@
     /// The helper's own records of installations that stopped while installing
     /// the startup container and ESP, before asahi/ on the ESP was written.
     var interruptedInstalls: [RemovalInterruptedInstall] = []
+    /// Positive Omarchy provenance markers (absent on generic Asahi / Fedora installs).
+    var espOmarchyInstallConf: Data? = nil
+    var stubInstallConfig: Data? = nil
+    var stubRecoveryAppInfoPlist: Data? = nil
+  }
+
+  /// Target-bound Omarchy Recovery metadata extracted from the stub volume's
+  /// `install-config.json` and the Recovery app bundle's `Contents/Info.plist`.
+  struct RemovalOmarchyBinding: Codable, Equatable, Sendable {
+    let volumeName: String
+    let systemUUID: String
+    let groupUUID: String
+    let espUUID: String
+
+    func matches(_ installation: RemovalInstallation) -> Bool {
+      guard volumeName == "Omarchy", installation.name == "Omarchy",
+        let configSystem = UUID(uuidString: systemUUID)?.uuidString,
+        let installSystem = UUID(uuidString: installation.system.uuid)?.uuidString,
+        let configGroup = UUID(uuidString: groupUUID)?.uuidString,
+        let rawInstallGroup = installation.system.group,
+        let installGroup = UUID(uuidString: rawInstallGroup)?.uuidString,
+        let configESP = UUID(uuidString: espUUID)?.uuidString,
+        let installESP = UUID(uuidString: installation.esp.uuid)?.uuidString
+      else { return false }
+      return configSystem == installSystem && configGroup == installGroup
+        && configESP == installESP
+    }
   }
 
   /// One partition as the engine recorded it right after creating it.
@@ -442,6 +469,12 @@
     let stubEFIPartitions: [String]?
     /// Optional so removal records saved before it existed still decode.
     let interruptedInstalls: [RemovalInterruptedInstall]?
+    /// Digest of a parsed `omarchy/install.conf` on the bound ESP; optional so
+    /// removal records saved before it existed still decode.
+    let espInstallConfDigest: SHA256Digest?
+    /// Target-bound Omarchy Recovery metadata on the stub volume; optional so
+    /// removal records saved before it existed still decode.
+    let recoveryConfigBinding: RemovalOmarchyBinding?
 
     init(files: RemovalInstallFiles) {
       espBootObject = files.espBootObject.map(SHA256Digest.init(hashing:))
@@ -462,6 +495,92 @@
         $0.journal.rawValue < $1.journal.rawValue
       }
       interruptedInstalls = interrupted.isEmpty ? nil : interrupted
+      if let confData = files.espOmarchyInstallConf, (try? InstallConf.parse(confData)) != nil {
+        espInstallConfDigest = SHA256Digest(hashing: confData)
+      } else {
+        espInstallConfDigest = nil
+      }
+      if let configData = files.stubInstallConfig, let plistData = files.stubRecoveryAppInfoPlist {
+        recoveryConfigBinding = Self.recoveryBinding(
+          installConfig: configData, infoPlist: plistData)
+      } else {
+        recoveryConfigBinding = nil
+      }
+    }
+
+    /// True only when validated, target-bound Omarchy provenance was found on
+    /// this installation rather than just a volume named "Omarchy".
+    func provesOmarchy(for installation: RemovalInstallation) -> Bool {
+      guard installation.name == "Omarchy", problem(for: installation) == nil else {
+        return false
+      }
+      if !provenByStoppedInstall(installation), espInstallConfDigest != nil {
+        return true
+      }
+      return recoveryConfigBinding?.matches(installation) == true
+    }
+
+    static func recoveryBinding(installConfig: Data, infoPlist: Data) -> RemovalOmarchyBinding? {
+      func canonicalUUID(_ value: Any?) -> String? {
+        guard let raw = value as? String,
+          let uuid = UUID(uuidString: raw),
+          uuid.uuidString == raw,
+          raw != "00000000-0000-0000-0000-000000000000"
+        else { return nil }
+        return raw
+      }
+      let requiredKeys: Set<String> = [
+        "schema", "volumeName", "systemUUID", "groupUUID", "prebootUUID", "espUUID",
+        "bootMode", "stage2Path", "bootstrap",
+      ]
+      guard
+        let plist = try? PropertyListSerialization.propertyList(
+          from: infoPlist, format: nil) as? [String: Any],
+        plist["CFBundleIdentifier"] as? String == RecoveryTemplateIdentity.identifier,
+        let object = try? JSONSerialization.jsonObject(with: installConfig) as? [String: Any],
+        Set(object.keys).subtracting(["allowCustomBootArguments"]) == requiredKeys,
+        let schema = object["schema"] as? NSNumber,
+        CFGetTypeID(schema as CFTypeRef) != CFBooleanGetTypeID(),
+        let exactSchema = Int64(exactly: schema.doubleValue),
+        exactSchema == 2,
+        schema.int64Value == 2,
+        let volumeName = object["volumeName"] as? String, volumeName == "Omarchy",
+        let systemUUID = canonicalUUID(object["systemUUID"]),
+        let groupUUID = canonicalUUID(object["groupUUID"]),
+        canonicalUUID(object["prebootUUID"]) != nil,
+        let espUUID = canonicalUUID(object["espUUID"]),
+        let bootMode = object["bootMode"] as? String,
+        let stage2Path = object["stage2Path"] as? String
+      else { return nil }
+      if let rawCustomArgs = object["allowCustomBootArguments"] {
+        guard let flag = rawCustomArgs as? NSNumber,
+          CFGetTypeID(flag as CFTypeRef) == CFBooleanGetTypeID()
+        else { return nil }
+      }
+      switch bootMode {
+      case "raw":
+        guard stage2Path == "m1n1/boot.bin" else { return nil }
+      case "macho":
+        guard stage2Path == "m1n1/boot-ctxr.bin" else { return nil }
+      default:
+        return nil
+      }
+      if !(object["bootstrap"] is NSNull) {
+        guard let bootstrap = object["bootstrap"] as? [String: Any],
+          Set(bootstrap.keys) == ["mode", "sourceSystemUUID", "sourceGroupUUID", "ownerUUIDs"],
+          bootstrap["mode"] as? String == "source-volume-owner",
+          let sourceSystemUUID = canonicalUUID(bootstrap["sourceSystemUUID"]),
+          let sourceGroupUUID = canonicalUUID(bootstrap["sourceGroupUUID"]),
+          sourceSystemUUID != systemUUID,
+          sourceGroupUUID != groupUUID,
+          let rawOwners = bootstrap["ownerUUIDs"] as? [String],
+          !rawOwners.isEmpty, rawOwners.count <= 32,
+          Set(rawOwners).count == rawOwners.count,
+          rawOwners.allSatisfy({ canonicalUUID($0) != nil })
+        else { return nil }
+      }
+      return RemovalOmarchyBinding(
+        volumeName: volumeName, systemUUID: systemUUID, groupUUID: groupUUID, espUUID: espUUID)
     }
 
     /// nil when every check passes; otherwise the first check that failed, as a phrase.

@@ -4,6 +4,13 @@ All notable changes to Omarchy Mac Installer are documented in this file.
 Future `vX.Y.Z` app releases automatically pull their matching section from here
 into the GitHub Release notes (`Packaging/release/publish-app`).
 
+## 2.4.1
+
+### Bug Fixes & UX
+
+- **Single-sheet Remove Omarchy flow:** Collapsed missing/outdated privileged helper setup and confirmation into one single Remove Omarchy sheet containing the confirmation phrase (`delete omarchy installation and data`) and macOS administrator credentials, executing directly for verified Omarchy installations without caution notes while pausing non-standard targets for review without re-prompting for credentials ([omacom/omarchy-mac-installer#305](https://github.com/omacom/omarchy-mac-installer/pull/305)).
+- **Break paired-1TR Recovery loop (`#287`):** Added a 20-second full-shutdown wait instruction in Stage 1, detected unpaired or ordinary `recoveryOS` when Omarchy is already the default startup disk to guide users via **Startup Options → Options → Continue → Utilities → Terminal** with UUID-first mount verification, staged a verified `/Volumes/Omarchy/setup` Terminal launcher with safe bundle-executable fallback, and fixed deferred-account repair transitions ([omacom/omarchy-mac-installer#304](https://github.com/omacom/omarchy-mac-installer/pull/304)).
+
 ## 2.4.0
 
 ### New Features & UI

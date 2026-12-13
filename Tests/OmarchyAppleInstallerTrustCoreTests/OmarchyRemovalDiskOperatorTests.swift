@@ -348,6 +348,110 @@
       XCTAssertEqual(fake.log.last, ["apfs", "resizeContainer", "disk0s2", "limits", "-plist"])
     }
 
+    func testOptionalOmarchyProvenanceErrorsNeverBlockManualRemoval() throws {
+      let model = F.converged()
+      let fake = FakeDiskutil(model)
+      let esp = try temporaryDirectory()
+      let stub = try temporaryDirectory()
+      defer {
+        try? FileManager.default.removeItem(at: esp)
+        try? FileManager.default.removeItem(at: stub)
+      }
+      try write(F.files(for: F.convergedInstall, in: model), esp: esp, stub: stub)
+      // Oversized (>64 KiB) omarchy/install.conf on ESP, a FIFO at the optional
+      // stub install-config path (must not hang), and a wrong-type directory at
+      // Info.plist on the stub.
+      let omarchyDir = esp.appendingPathComponent("omarchy", isDirectory: true)
+      try FileManager.default.createDirectory(at: omarchyDir, withIntermediateDirectories: true)
+      try Data(repeating: 0x41, count: (64 << 10) + 128).write(
+        to: omarchyDir.appendingPathComponent("install.conf"))
+      let installDataDir = stub.appendingPathComponent(
+        "Aurora/Recovery/InstallData", isDirectory: true)
+      try FileManager.default.createDirectory(at: installDataDir, withIntermediateDirectories: true)
+      XCTAssertEqual(
+        mkfifo(installDataDir.appendingPathComponent("install-config.json").path, 0o600), 0)
+      try FileManager.default.createDirectory(
+        at: stub.appendingPathComponent(
+          "\(InstallerProductIdentity.recoveryAppBundleName)/Contents/Info.plist"),
+        withIntermediateDirectories: true)
+      fake.mountPoints = ["disk0s4": esp.path, "disk4s2": stub.path]
+      let plan = try OmarchyRemovalPlan(disks: fake.makeOperator())
+      XCTAssertEqual(plan.installation?.name, "Omarchy")
+      XCTAssertNil(plan.ticket(id: UUID()).verifiedOmarchy)
+    }
+
+    func testExternalInstallDataDirectoryBlocksFallbackToLegacyEmbeddedConfig() throws {
+      let model = F.converged()
+      let fake = FakeDiskutil(model)
+      let esp = try temporaryDirectory()
+      let stub = try temporaryDirectory()
+      defer {
+        try? FileManager.default.removeItem(at: esp)
+        try? FileManager.default.removeItem(at: stub)
+      }
+      try write(F.files(for: F.convergedInstall, in: model), esp: esp, stub: stub)
+      let systemUUID = try XCTUnwrap(
+        model.containers.first { $0.storeUUID == F.convergedInstall.stub }?.volumes
+          .first { $0.roles == ["System"] }?.uuid)
+      let validConfig = Data(
+        """
+        {
+          "schema": 2,
+          "volumeName": "Omarchy",
+          "systemUUID": "\(systemUUID)",
+          "groupUUID": "\(F.convergedInstall.group)",
+          "prebootUUID": "\(F.id(714))",
+          "espUUID": "\(F.convergedInstall.esp)",
+          "bootMode": "raw",
+          "stage2Path": "m1n1/boot.bin",
+          "bootstrap": null
+        }
+        """.utf8)
+      let validPlist = Data(
+        """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+        <plist version="1.0">
+        <dict>
+          <key>CFBundleIdentifier</key>
+          <string>\(RecoveryTemplateIdentity.identifier)</string>
+        </dict>
+        </plist>
+        """.utf8)
+      let contentsDir = stub.appendingPathComponent(
+        "\(InstallerProductIdentity.recoveryAppBundleName)/Contents", isDirectory: true)
+      let resourcesDir = contentsDir.appendingPathComponent("Resources", isDirectory: true)
+      try FileManager.default.createDirectory(at: resourcesDir, withIntermediateDirectories: true)
+      try validPlist.write(to: contentsDir.appendingPathComponent("Info.plist"))
+      try validConfig.write(to: resourcesDir.appendingPathComponent("install-config.json"))
+      // Present Aurora/Recovery/InstallData without install-config.json:
+      // Recovery treats the external directory as authoritative, so removal
+      // must not fall back to the legacy embedded config.
+      try FileManager.default.createDirectory(
+        at: stub.appendingPathComponent("Aurora/Recovery/InstallData", isDirectory: true),
+        withIntermediateDirectories: true)
+      fake.mountPoints = ["disk0s4": esp.path, "disk4s2": stub.path]
+      let plan = try OmarchyRemovalPlan(disks: fake.makeOperator())
+      XCTAssertNil(plan.ticket(id: UUID()).verifiedOmarchy)
+    }
+
+    func testValidOmarchyProvenanceReadFromMountedESPProducesVerifiedTicket() throws {
+      let model = F.converged()
+      let fake = FakeDiskutil(model)
+      let esp = try temporaryDirectory()
+      let stub = try temporaryDirectory()
+      defer {
+        try? FileManager.default.removeItem(at: esp)
+        try? FileManager.default.removeItem(at: stub)
+      }
+      var files = F.files(for: F.convergedInstall, in: model)
+      files.espOmarchyInstallConf = try InstallConf(encrypt: true, lane: "stable").serializedData
+      try write(files, esp: esp, stub: stub)
+      fake.mountPoints = ["disk0s4": esp.path, "disk4s2": stub.path]
+      let plan = try OmarchyRemovalPlan(disks: fake.makeOperator())
+      XCTAssertEqual(plan.ticket(id: UUID()).verifiedOmarchy, true)
+    }
+
     func testSnapshotParsesCapacityCeilingAndResizeContainerPassesExactDecimalBytes() throws {
       let model = F.trappedSpace()
       let fake = FakeDiskutil(model)
@@ -765,6 +869,7 @@
         try put(files.espBootObject, esp, "m1n1/boot.bin")
         try put(files.stubInfo, esp, "asahi/stub_info.json")
         try put(files.installerLog, esp, "asahi/installer.log")
+        try put(files.espOmarchyInstallConf, esp, "omarchy/install.conf")
       }
       if let stub {
         try put(

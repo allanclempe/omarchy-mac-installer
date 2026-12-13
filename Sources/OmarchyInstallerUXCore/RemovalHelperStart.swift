@@ -39,6 +39,24 @@
     }
   }
 
+  /// Whether a newly scanned removal ticket matches the standard Omarchy
+  /// installation the person already confirmed in the single-step removal
+  /// sheet, so removal can run immediately without a second confirmation.
+  ///
+  /// Non-standard outcomes (free or trapped space only, older non-Omarchy
+  /// installations such as Arch Linux ARM, or tickets carrying extra caution
+  /// notes) pause so the person explicitly reviews the helper's summary first.
+  public enum RemovalOneStepPolicy {
+    public static let standardStartupContainerTitle = "Startup container “Omarchy”"
+
+    public static func canExecuteDirectly(ticket: OmarchyRemovalTicket) -> Bool {
+      ticket.kind == .installation
+        && ticket.verifiedOmarchy == true
+        && ticket.notes.isEmpty
+        && ticket.deletions.first?.title == standardStartupContainerTitle
+    }
+  }
+
   /// What a lost connection after a submitted removal means. It counts as
   /// done only when the outcome is proven: a helper the app installed itself
   /// has retired completely (it deletes its job file, binary and state only
@@ -136,7 +154,7 @@
     }
 
     public static let removalCredentialsFirst =
-      "To look for Omarchy on this Mac, enter your macOS administrator account. It sets up the removal service and approves the removal you’ll review next. macOS will show a notice that \(windowTitle) added a background item."
+      "Removing Omarchy permanently deletes it, restores macOS as the startup disk if needed, and reallocates the space back to macOS. macOS will show a notice that \(windowTitle) added a background item."
     public static let removalContinue = "Continue"
     public static let removalNotStarted =
       "The removal service didn’t answer, so removal didn’t start. No disk changes were made. Close this window and try again."

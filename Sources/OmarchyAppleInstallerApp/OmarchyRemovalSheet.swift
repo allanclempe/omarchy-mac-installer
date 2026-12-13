@@ -20,11 +20,20 @@ struct OmarchyRemovalSheet: View {
   @State private var completed = false
   @State private var message = "Checking for an existing Omarchy installation…"
   @State private var client: AuthenticatedEngineXPCSubmitter?
-  /// No helper is installed yet: the account is asked for first, to set it
-  /// up, and the same password then approves the removal.
+  /// No helper is installed yet: the sheet collects confirmation and account
+  /// credentials once, sets up the helper, scans, and removes in one step.
   @State private var needsAccountFirst = false
   /// The person switched the helper off; the account first turns it back on.
   @State private var reenablingHelper = false
+  /// True when the helper setup step already verified the typed credentials
+  /// during this sheet session, so a fallback review does not ask for them again.
+  @State private var accountVerifiedForSession = false
+  /// Distinguishes helper setup from scanning during the one-step flow.
+  @State private var scanningAfterHelperSetup = false
+  /// Invalidated when the sheet disappears so a pending helper-setup or
+  /// one-step task cannot submit a destructive RPC after teardown.
+  @State private var sheetActive = true
+  @State private var activeTask: Task<Void, Never>?
   @State private var contentHeight: CGFloat = 0
   @State private var footerHeight: CGFloat = 0
   @State private var measuredHeightCap: CGFloat?
@@ -60,15 +69,21 @@ struct OmarchyRemovalSheet: View {
     init(
       previewScenario: RemovalPreviewScenario, heightCap: CGFloat?,
       showsAccountFields: Bool = false, removing: Bool = false,
+      needsAccountFirst: Bool = false,
       onControlFrame: ((String, CGRect) -> Void)? = nil
     ) {
       self.init(
-        isSimulation: !showsAccountFields, onBusyChanged: { _ in }, onClose: {},
-        onRequiresReview: {})
-      let (ticket, message) = previewScenario.previewTicket
-      _scenario = State(initialValue: previewScenario)
-      _ticket = State(initialValue: ticket)
-      _message = State(initialValue: message)
+        isSimulation: !showsAccountFields && !needsAccountFirst,
+        onBusyChanged: { _ in }, onClose: {}, onRequiresReview: {})
+      if needsAccountFirst {
+        _needsAccountFirst = State(initialValue: true)
+        _message = State(initialValue: PlainLanguage.removalCredentialsFirst)
+      } else {
+        let (ticket, message) = previewScenario.previewTicket
+        _scenario = State(initialValue: previewScenario)
+        _ticket = State(initialValue: ticket)
+        _message = State(initialValue: message)
+      }
       _submitted = State(initialValue: removing)
       _busy = State(initialValue: removing)
       fixedHeightCap = heightCap
@@ -78,9 +93,30 @@ struct OmarchyRemovalSheet: View {
     }
   #endif
 
+  /// Missing/outdated helper: confirm and authenticate in one single sheet
+  /// instead of prompting for credentials first and again after scanning.
+  private var isOneStepRemoval: Bool {
+    needsAccountFirst && !reenablingHelper && ticket == nil && !submitted && !isSimulation
+  }
+
+  private var isReenablingHelper: Bool {
+    needsAccountFirst && reenablingHelper && ticket == nil && !submitted && !isSimulation
+  }
+
+  private var confirmationPhraseTarget: String? {
+    if let ticket, !submitted { return ticket.confirmation }
+    if isOneStepRemoval { return OmarchyRemovalTicket.confirmation }
+    return nil
+  }
+
   private var canRemove: Bool {
     ticket != nil && !busy && !submitted && phrase == ticket?.confirmation
       && (isSimulation || (!username.isEmpty && !password.isEmpty))
+  }
+
+  private var canRemoveOneStep: Bool {
+    isOneStepRemoval && !busy && phrase == OmarchyRemovalTicket.confirmation
+      && !username.isEmpty && !password.isEmpty
   }
 
   var body: some View {
@@ -116,7 +152,14 @@ struct OmarchyRemovalSheet: View {
     }
     .interactiveDismissDisabled(busy)
     .task { if !preloaded { await prepare() } }
-    .onDisappear { password = "" }
+    .onAppear { sheetActive = true }
+    .onDisappear {
+      sheetActive = false
+      activeTask?.cancel()
+      activeTask = nil
+      password = ""
+      accountVerifiedForSession = false
+    }
     .onChange(of: busy) { _, value in onBusyChanged(value) }
     .onChange(of: simulationScenario) { _, value in
       #if DEBUG
@@ -180,6 +223,11 @@ struct OmarchyRemovalSheet: View {
         .font(OmarchyTheme.detail)
         .foregroundStyle(OmarchyTheme.text)
         .fixedSize(horizontal: false, vertical: true)
+      } else if isOneStepRemoval, !busy {
+        Text("Your macOS files stay as they are. Removal can’t be undone.")
+          .font(OmarchyTheme.detail)
+          .foregroundStyle(OmarchyTheme.text)
+          .fixedSize(horizontal: false, vertical: true)
       }
     }
     .frame(maxWidth: .infinity, alignment: .leading)
@@ -189,35 +237,36 @@ struct OmarchyRemovalSheet: View {
 
   private var showsAccountFieldsForTicket: Bool {
     guard ticket != nil, !submitted else { return false }
-    return showsAccountFieldsOverride ?? true
+    if let showsAccountFieldsOverride { return showsAccountFieldsOverride }
+    return !isSimulation && !accountVerifiedForSession
   }
 
   private var footer: some View {
-    let hasForm =
-      (needsAccountFirst && ticket == nil && !isSimulation)
-      || (ticket != nil && !submitted)
+    let hasForm = isReenablingHelper || isOneStepRemoval || (ticket != nil && !submitted)
+    let showsClose = submitted || (ticket == nil && !isOneStepRemoval)
     return VStack(alignment: .leading, spacing: hasForm ? Space.xl + Space.s : Space.xl) {
       if hasForm {
         VStack(alignment: .leading, spacing: Space.xl) {
-          if needsAccountFirst && ticket == nil && !isSimulation {
+          if isReenablingHelper {
             accountFields
           }
-          if let ticket, !submitted {
+          if let targetPhrase = confirmationPhraseTarget {
             VStack(alignment: .leading, spacing: Space.s + Space.xxs) {
               VStack(alignment: .leading, spacing: Space.xs) {
                 Text("Type this to confirm:")
                   .font(OmarchyTheme.caption.weight(.medium))
                   .foregroundStyle(OmarchyTheme.secondaryText)
-                Text(ticket.confirmation)
+                Text(targetPhrase)
                   .font(OmarchyTheme.detail.weight(.semibold))
                   .foregroundStyle(OmarchyTheme.text)
                   .textSelection(.enabled)
                   .fixedSize(horizontal: false, vertical: true)
               }
-              TextField(ticket.confirmation, text: $phrase)
+              TextField(targetPhrase, text: $phrase)
                 .textFieldStyle(.roundedBorder)
                 .controlSize(.large)
                 .autocorrectionDisabled()
+                .disabled(busy)
                 .focused($phraseFocused)
                 .accessibilityLabel("Confirmation phrase")
                 .accessibilityIdentifier("removal-confirmation")
@@ -226,7 +275,7 @@ struct OmarchyRemovalSheet: View {
                 .padding(.trailing, 1)
             }
           }
-          if showsAccountFieldsForTicket {
+          if isOneStepRemoval || showsAccountFieldsForTicket {
             accountFields
           }
         }
@@ -242,40 +291,58 @@ struct OmarchyRemovalSheet: View {
       }
       HStack(spacing: Space.s) {
         Spacer(minLength: 0)
-        Button(submitted || ticket == nil ? "Close" : "Cancel") {
+        Button(showsClose ? "Close" : "Cancel") {
           password = ""
+          accountVerifiedForSession = false
           onClose()
         }
         .omarchySecondaryButton(size: .large)
         .keyboardShortcut(.cancelAction)
         .focusEffectDisabled()
         .disabled(busy)
-        if needsAccountFirst && ticket == nil && !isSimulation {
-          if reenablingHelper {
-            Button(PlainLanguage.openLoginItems) {
-              NSWorkspace.shared.open(PlainLanguage.loginItemsSettingsURL)
-            }
-            .omarchySecondaryButton(size: .large)
-            .focusEffectDisabled()
+        if isReenablingHelper {
+          Button(PlainLanguage.openLoginItems) {
+            NSWorkspace.shared.open(PlainLanguage.loginItemsSettingsURL)
           }
-          Button(continueTitle) { Task { await setUpHelperThenScan() } }
-            .omarchyPrimaryButton(size: .large)
-            .keyboardShortcut(.defaultAction)
-            .disabled(busy || username.isEmpty || password.isEmpty)
+          .omarchySecondaryButton(size: .large)
+          .focusEffectDisabled()
+          Button(continueTitle) {
+            activeTask?.cancel()
+            activeTask = Task { await setUpHelperThenScan() }
+          }
+          .omarchyPrimaryButton(size: .large)
+          .keyboardShortcut(.defaultAction)
+          .disabled(busy || username.isEmpty || password.isEmpty)
+        }
+        if isOneStepRemoval {
+          Button("Remove Omarchy", role: .destructive) {
+            activeTask?.cancel()
+            activeTask = Task { await oneStepRemove() }
+          }
+          .omarchyDangerButton(size: .large)
+          .disabled(!canRemoveOneStep)
+          .accessibilityIdentifier("remove-omarchy")
+          .reportsFrame("remove-omarchy", to: onControlFrame)
         }
         if let ticket, !submitted {
           if ticket.kind == .freeSpace {
-            Button("Return Space") { Task { await remove() } }
-              .omarchyPrimaryButton(size: .large)
-              .disabled(!canRemove)
-              .accessibilityIdentifier("remove-omarchy")
-              .reportsFrame("remove-omarchy", to: onControlFrame)
+            Button("Return Space") {
+              activeTask?.cancel()
+              activeTask = Task { await remove() }
+            }
+            .omarchyPrimaryButton(size: .large)
+            .disabled(!canRemove)
+            .accessibilityIdentifier("remove-omarchy")
+            .reportsFrame("remove-omarchy", to: onControlFrame)
           } else {
-            Button("Remove Omarchy", role: .destructive) { Task { await remove() } }
-              .omarchyDangerButton(size: .large)
-              .disabled(!canRemove)
-              .accessibilityIdentifier("remove-omarchy")
-              .reportsFrame("remove-omarchy", to: onControlFrame)
+            Button("Remove Omarchy", role: .destructive) {
+              activeTask?.cancel()
+              activeTask = Task { await remove() }
+            }
+            .omarchyDangerButton(size: .large)
+            .disabled(!canRemove)
+            .accessibilityIdentifier("remove-omarchy")
+            .reportsFrame("remove-omarchy", to: onControlFrame)
           }
         }
       }
@@ -287,6 +354,9 @@ struct OmarchyRemovalSheet: View {
     .onChange(of: ticket?.id) { _, id in
       if id != nil { phraseFocused = true }
     }
+    .onChange(of: isOneStepRemoval) { _, active in
+      if active { phraseFocused = true }
+    }
   }
 
   private var continueTitle: String {
@@ -295,6 +365,7 @@ struct OmarchyRemovalSheet: View {
 
   private var progressText: String {
     if submitted { return "Keep your Mac on until removal finishes." }
+    if scanningAfterHelperSetup { return "Looking for Omarchy…" }
     return needsAccountFirst ? "Setting up the removal service…" : "Looking for Omarchy…"
   }
 
@@ -310,7 +381,7 @@ struct OmarchyRemovalSheet: View {
           .textContentType(.username)
           .accessibilityLabel("Account name")
           .autocorrectionDisabled()
-          .disabled(isSimulation)
+          .disabled(isSimulation || busy)
           .reportsFrame("removal-account", to: onControlFrame)
       }
       FormField(
@@ -323,7 +394,7 @@ struct OmarchyRemovalSheet: View {
           .textContentType(.password)
           .accessibilityLabel(PlainLanguage.authorizePasswordLabel)
           .privacySensitive()
-          .disabled(isSimulation)
+          .disabled(isSimulation || busy)
       }
     }
   }
@@ -347,7 +418,11 @@ struct OmarchyRemovalSheet: View {
     defer { busy = false }
     ticket = nil
     phrase = ""
-    if !keepingAccount { password = "" }
+    if !keepingAccount {
+      password = ""
+      accountVerifiedForSession = false
+    }
+    scanningAfterHelperSetup = false
     submitted = false
     completed = false
     message = "Checking for an existing Omarchy installation…"
@@ -420,6 +495,11 @@ struct OmarchyRemovalSheet: View {
     do {
       let submitter = try InstallerHelperSetup.removalSubmitter()
       let reply = try await submitter.removal()
+      guard sheetActive, !Task.isCancelled else {
+        password = ""
+        accountVerifiedForSession = false
+        return
+      }
       client = submitter
       ticket = reply.ticket
       message = reply.message
@@ -432,24 +512,177 @@ struct OmarchyRemovalSheet: View {
         InstallerHelperSetup.canInstall
         ? PlainLanguage.removalServiceNotResponding : PlainLanguage.removalServiceMissing
     }
-    // Nothing to confirm, so nothing for the typed password to approve.
-    if ticket == nil {
+    guard sheetActive, !Task.isCancelled else {
       password = ""
+      accountVerifiedForSession = false
+      return
+    }
+    // Nothing to confirm, or credentials were cleared during teardown, so
+    // nothing for the typed password to approve.
+    if ticket == nil || password.isEmpty {
+      password = ""
+      accountVerifiedForSession = false
+    } else if keepingAccount {
+      accountVerifiedForSession = true
     }
   }
 
-  /// Sets the helper up with the typed account, then scans as usual.
-  @MainActor private func setUpHelperThenScan() async {
-    guard needsAccountFirst, !busy else { return }
+  /// Sets up the helper, scans, and removes immediately when the scanned ticket
+  /// matches the standard Omarchy installation already confirmed on this sheet.
+  /// Non-standard outcomes (no installation, free/trapped space, older non-Omarchy
+  /// installations, or extra caution notes) pause for explicit review without
+  /// asking for the administrator password again.
+  @MainActor private func oneStepRemove() async {
+    guard !preloaded, canRemoveOneStep else { return }
     let authorization: MachineOwnerAuthorization
     do {
       authorization = try MachineOwnerAuthorization(
         username: username, password: Data(password.utf8))
     } catch {
+      password = ""
+      accountVerifiedForSession = false
+      message = "Enter a valid macOS administrator account and password."
+      return
+    }
+    let confirmedPhrase = phrase
+    busy = true
+    scanningAfterHelperSetup = false
+    defer {
+      busy = false
+      scanningAfterHelperSetup = false
+      activeTask = nil
+    }
+    message = "Setting up the removal service…"
+    switch await removalStartPrecheck() {
+    case .proceedToProbe, .stoppedOutdatedHelperNeedsCredentials:
+      break
+    case .busy:
+      password = ""
+      accountVerifiedForSession = false
+      message = PlainLanguage.removalServiceBusy
+      return
+    case .helperWorkUnknown:
+      password = ""
+      accountVerifiedForSession = false
+      message = PlainLanguage.removalWorkStateUnknown
+      return
+    case .resizeStatusUnknown:
+      password = ""
+      accountVerifiedForSession = false
+      message = PlainLanguage.removalResizeStatusUnknown
+      return
+    }
+    guard sheetActive, !Task.isCancelled else {
+      password = ""
+      accountVerifiedForSession = false
+      return
+    }
+    do {
+      try await InstallerHelperSetup.ensure(authorization, reenablingSwitchedOff: false)
+    } catch {
+      password = ""
+      accountVerifiedForSession = false
+      if error as? InstallerHelperSetupError == .switchedOff {
+        reenablingHelper = true
+        message = PlainLanguage.removalSwitchedOff
+      } else {
+        message = PlainLanguage.removalHelperSetupMessage(for: error)
+      }
+      return
+    }
+    guard sheetActive, !Task.isCancelled else {
+      password = ""
+      accountVerifiedForSession = false
+      return
+    }
+    guard
+      RemovalSheetStartGate.canSendRemovalRPC(canInstall: InstallerHelperSetup.canInstall)
+    else {
+      password = ""
+      accountVerifiedForSession = false
+      needsAccountFirst = false
+      reenablingHelper = false
+      message = PlainLanguage.removalServiceMismatch
+      return
+    }
+    scanningAfterHelperSetup = true
+    message = "Checking for an existing Omarchy installation…"
+    let submitter: AuthenticatedEngineXPCSubmitter
+    let reply: OmarchyRemovalReply
+    do {
+      submitter = try InstallerHelperSetup.removalSubmitter()
+      reply = try await submitter.removal()
+    } catch EngineXPCSubmissionError.invalidCodeSigningRequirement {
+      password = ""
+      accountVerifiedForSession = false
+      needsAccountFirst = false
+      message = PlainLanguage.removalServiceMismatch
+      return
+    } catch EngineXPCSubmissionError.peerCodeSigningMismatch {
+      password = ""
+      accountVerifiedForSession = false
+      needsAccountFirst = false
+      message = PlainLanguage.removalRunningServiceMismatch
+      return
+    } catch {
+      password = ""
+      accountVerifiedForSession = false
+      needsAccountFirst = false
+      message =
+        InstallerHelperSetup.canInstall
+        ? PlainLanguage.removalServiceNotResponding : PlainLanguage.removalServiceMissing
+      return
+    }
+    guard sheetActive, !Task.isCancelled else {
+      password = ""
+      accountVerifiedForSession = false
+      return
+    }
+    client = submitter
+    needsAccountFirst = false
+    reenablingHelper = false
+    guard let scannedTicket = reply.ticket else {
+      password = ""
+      accountVerifiedForSession = false
+      message = reply.message
+      return
+    }
+    ticket = scannedTicket
+    message = reply.message
+    guard RemovalOneStepPolicy.canExecuteDirectly(ticket: scannedTicket),
+      confirmedPhrase == scannedTicket.confirmation
+    else {
+      // Non-standard target (free/trapped space, older non-Omarchy install, or
+      // extra notes): require fresh phrase confirmation of the exact summary,
+      // keeping the already-verified credentials so the person isn't prompted twice.
+      phrase = ""
+      accountVerifiedForSession = true
+      return
+    }
+    password = ""
+    accountVerifiedForSession = false
+    submitted = true
+    await executeRemoval(
+      ticket: scannedTicket, confirmation: confirmedPhrase, authorization: authorization,
+      submitter: submitter)
+  }
+
+  /// Sets the helper up with the typed account, then scans as usual (used when
+  /// re-enabling a helper that was switched off in Login Items).
+  @MainActor private func setUpHelperThenScan() async {
+    guard !preloaded, needsAccountFirst, !busy else { return }
+    let authorization: MachineOwnerAuthorization
+    do {
+      authorization = try MachineOwnerAuthorization(
+        username: username, password: Data(password.utf8))
+    } catch {
+      password = ""
+      accountVerifiedForSession = false
       message = "Enter a valid macOS administrator account and password."
       return
     }
     busy = true
+    defer { activeTask = nil }
     message = "Setting up the removal service…"
     switch await removalStartPrecheck() {
     case .proceedToProbe, .stoppedOutdatedHelperNeedsCredentials:
@@ -457,17 +690,26 @@ struct OmarchyRemovalSheet: View {
     case .busy:
       busy = false
       password = ""
+      accountVerifiedForSession = false
       message = PlainLanguage.removalServiceBusy
       return
     case .helperWorkUnknown:
       busy = false
       password = ""
+      accountVerifiedForSession = false
       message = PlainLanguage.removalWorkStateUnknown
       return
     case .resizeStatusUnknown:
       busy = false
       password = ""
+      accountVerifiedForSession = false
       message = PlainLanguage.removalResizeStatusUnknown
+      return
+    }
+    guard sheetActive, !Task.isCancelled else {
+      busy = false
+      password = ""
+      accountVerifiedForSession = false
       return
     }
     do {
@@ -476,7 +718,14 @@ struct OmarchyRemovalSheet: View {
     } catch {
       busy = false
       password = ""
+      accountVerifiedForSession = false
       message = PlainLanguage.removalHelperSetupMessage(for: error)
+      return
+    }
+    guard sheetActive, !Task.isCancelled else {
+      busy = false
+      password = ""
+      accountVerifiedForSession = false
       return
     }
     guard
@@ -484,6 +733,7 @@ struct OmarchyRemovalSheet: View {
     else {
       busy = false
       password = ""
+      accountVerifiedForSession = false
       needsAccountFirst = false
       reenablingHelper = false
       message = PlainLanguage.removalServiceMismatch
@@ -517,13 +767,20 @@ struct OmarchyRemovalSheet: View {
         isSimulation
         ? nil : try MachineOwnerAuthorization(username: username, password: Data(password.utf8))
     } catch {
+      password = ""
+      accountVerifiedForSession = false
       message = "Enter a valid macOS administrator account and password."
       return
     }
+    let confirmedPhrase = phrase
     password = ""
+    accountVerifiedForSession = false
     busy = true
     submitted = true
-    defer { busy = false }
+    defer {
+      busy = false
+      activeTask = nil
+    }
     #if DEBUG
       if isSimulation {
         try? await Task.sleep(for: .seconds(2))
@@ -542,26 +799,43 @@ struct OmarchyRemovalSheet: View {
       message = PlainLanguage.removalNotStarted
       return
     }
+    await executeRemoval(
+      ticket: ticket, confirmation: confirmedPhrase, authorization: authorization,
+      submitter: client)
+  }
+
+  @MainActor private func executeRemoval(
+    ticket: OmarchyRemovalTicket, confirmation: String,
+    authorization: MachineOwnerAuthorization?, submitter: AuthenticatedEngineXPCSubmitter
+  ) async {
+    guard sheetActive, !Task.isCancelled else {
+      submitted = false
+      accountVerifiedForSession = false
+      return
+    }
     guard
       RemovalSheetStartGate.canSendRemovalRPC(canInstall: InstallerHelperSetup.canInstall)
     else {
       submitted = false
+      accountVerifiedForSession = false
       message = PlainLanguage.removalServiceMismatch
       return
     }
     do {
-      let reply = try await client.removal(
-        ticket: ticket, confirmation: phrase, authorization: authorization)
+      let reply = try await submitter.removal(
+        ticket: ticket, confirmation: confirmation, authorization: authorization)
       completed = reply.completed
       if reply.requiresReview { onRequiresReview() }
       message = reply.message
     } catch EngineXPCSubmissionError.peerCodeSigningMismatch {
       // Rejected by XPC code-signing requirement before removal started.
       submitted = false
+      accountVerifiedForSession = false
       message = PlainLanguage.removalRunningServiceMismatch
     } catch EngineXPCSubmissionError.notSubmitted {
       // Never sent, so nothing started and nothing needs review.
       submitted = false
+      accountVerifiedForSession = false
       message = PlainLanguage.removalNotStarted
     } catch {
       let helperRetired = await RemovalOutcomeProbe.helperRetired()
@@ -573,7 +847,7 @@ struct OmarchyRemovalSheet: View {
         helperRetired
         ? nil
         : await RemovalOutcomeProbe.finalization {
-          await client.removalFinalization(ticket: ticket.id)
+          await submitter.removalFinalization(ticket: ticket.id)
         }
       // Skip diskutil when the helper explicitly reports .busy — a stalled
       // storage daemon can block diskutil and would confirm nothing anyway.

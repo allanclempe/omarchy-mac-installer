@@ -241,6 +241,45 @@
       XCTAssertEqual(probe.cancels, 1)
     }
 
+    func testCancelledTaskNeverRegistersTheHelper() async {
+      let probe = FakeProbe(registered: false, installsVersion: "28")
+      let blesser = FakeBlesser(silent: .blessed, installing: probe)
+      let service = provisioner(probe, blesser: blesser)
+      let authorization = owner
+      let task = Task<InstallerHelperProvisioningOutcome, Never> {
+        withUnsafeCurrentTask { $0?.cancel() }
+        return await service.ensureCurrent(authorization)
+      }
+      let outcome = await task.value
+      XCTAssertEqual(outcome, .cancelled)
+      XCTAssertEqual(blesser.calls, [])
+    }
+
+    func testCancellationDuringFinalHoldCheckDeclinesRegistrationAndReleasesHold() async {
+      let enteredSecondCheck = DispatchSemaphore(value: 0)
+      let releaseSecondCheck = DispatchSemaphore(value: 0)
+      let probe = FakeProbe(
+        registered: true, version: "27", installsVersion: "28", replacement: true,
+        laterReplacement: true,
+        onLaterReplacement: {
+          enteredSecondCheck.signal()
+          _ = releaseSecondCheck.wait(timeout: .now() + 5)
+        })
+      let blesser = FakeBlesser(silent: .blessed, installing: probe)
+      let service = provisioner(probe, blesser: blesser)
+      let authorization = owner
+      let task = Task<InstallerHelperProvisioningOutcome, Never> {
+        await service.ensureCurrent(authorization)
+      }
+      XCTAssertEqual(enteredSecondCheck.wait(timeout: .now() + 5), .success)
+      task.cancel()
+      releaseSecondCheck.signal()
+      let outcome = await task.value
+      XCTAssertEqual(outcome, .cancelled)
+      XCTAssertEqual(blesser.calls, [.silent("owner"), .declined])
+      XCTAssertEqual(probe.cancels, 1)
+    }
+
     func testAHoldWhoseReplyWasLostIsReleased() async {
       // Fourth review: the helper may have granted the hold before its reply
       // was lost; releasing by token keeps it from refusing work meanwhile.
@@ -480,6 +519,8 @@
     private var cancelled = 0
     private var version: String?
     private let installsVersion: String?
+    private let onLaterReplacement: (@Sendable () -> Void)?
+    private var replacementCalls = 0
     private var pingCount = 0
 
     /// - Parameter installsVersion: what a successful bless leaves running;
@@ -491,7 +532,8 @@
     init(
       registered: Bool, answering: Bool = true, loaded: Bool = false, slow: Bool = false,
       version: String? = nil, installsVersion: String? = nil, replacement: Bool? = nil,
-      laterReplacement: Bool?? = nil, work: InstallerHelperWorkObservation = .idle
+      laterReplacement: Bool?? = nil, work: InstallerHelperWorkObservation = .idle,
+      onLaterReplacement: (@Sendable () -> Void)? = nil
     ) {
       // The first answer is for the request; the next, if given, for the
       // check immediately before installing.
@@ -503,6 +545,7 @@
       self.answering = answering && registered
       self.version = version
       self.installsVersion = installsVersion
+      self.onLaterReplacement = onLaterReplacement
     }
 
     var pings: Int { lock.withLock { pingCount } }
@@ -520,7 +563,15 @@
     var cancels: Int { lock.withLock { cancelled } }
 
     func prepareForReplacement(token: String) async -> Bool? {
-      lock.withLock { replacement.count > 1 ? replacement.removeFirst() : replacement[0] }
+      let (callIndex, answer) = lock.withLock { () -> (Int, Bool?) in
+        replacementCalls += 1
+        let value = replacement.count > 1 ? replacement.removeFirst() : replacement[0]
+        return (replacementCalls, value)
+      }
+      if callIndex >= 2, let hook = onLaterReplacement {
+        await Task.detached { hook() }.value
+      }
+      return answer
     }
 
     func cancelReplacement(token: String) async {

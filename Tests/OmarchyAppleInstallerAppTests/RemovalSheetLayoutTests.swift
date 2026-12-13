@@ -110,7 +110,7 @@
 
       private func host(
         _ scenario: RemovalPreviewScenario, cap: CGFloat, showsAccountFields: Bool = false,
-        removing: Bool = false
+        removing: Bool = false, needsAccountFirst: Bool = false
       ) -> Hosted {
         let hosted = Hosted()
         hosted.window.isReleasedWhenClosed = false
@@ -118,7 +118,7 @@
         let view = NSHostingView(
           rootView: OmarchyRemovalSheet(
             previewScenario: scenario, heightCap: cap, showsAccountFields: showsAccountFields,
-            removing: removing,
+            removing: removing, needsAccountFirst: needsAccountFirst,
             onControlFrame: { [weak hosted] id, frame in hosted?.controls[id] = frame }
           )
           .environment(\.colorScheme, .light))
@@ -209,6 +209,27 @@
                 scenario, cap: placement.cap, name: placement.name,
                 showsAccountFields: showsAccountFields)
             }
+          }
+        }
+      }
+
+      func testOneStepRemovalSheetShowsConfirmationAndAccountFieldsTogether() throws {
+        for placement in RemovalSheetLayoutTests.placements {
+          let hosted = host(
+            .success, cap: placement.cap, showsAccountFields: true, needsAccountFirst: true)
+          defer { hosted.window.close() }
+          let size = hosted.size
+          XCTAssertGreaterThan(size.height, 160, placement.name)
+          XCTAssertLessThanOrEqual(size.height, placement.cap, placement.name)
+          let bounds = CGRect(origin: .zero, size: size)
+          for identifier in [
+            "removal-message", "removal-confirmation", "removal-account", "remove-omarchy",
+          ] {
+            let control = try XCTUnwrap(
+              hosted.controls[identifier], "\(placement.name): \(identifier)")
+            XCTAssertFalse(control.isEmpty, "\(placement.name): \(identifier)")
+            XCTAssertTrue(
+              bounds.contains(control), "\(placement.name): \(identifier) outside \(bounds)")
           }
         }
       }

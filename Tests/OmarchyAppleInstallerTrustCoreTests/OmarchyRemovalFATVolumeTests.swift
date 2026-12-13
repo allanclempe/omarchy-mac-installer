@@ -373,10 +373,14 @@
       if let boot = files.espBootObject { m1n1.append(("boot.bin", .file(boot))) }
       if let info = files.stubInfo { asahi.append(("stub_info.json", .file(info))) }
       if let log = files.installerLog { asahi.append(("installer.log", .file(log))) }
-      return builder.build([
+      var root: [(String, Node)] = [
         ("EFI", .directory([("BOOT", .directory([]))])), ("m1n1", .directory(m1n1)),
         ("asahi", .directory(asahi)),
-      ])
+      ]
+      if let conf = files.espOmarchyInstallConf {
+        root.append(("omarchy", .directory([("install.conf", .file(conf))])))
+      }
+      return builder.build(root)
     }
 
     private static func directoryClusters(

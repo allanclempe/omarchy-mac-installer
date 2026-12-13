@@ -396,9 +396,15 @@
       // listener endpoint first: unlike a Mach service name, an anonymous
       // endpoint dies permanently in the kernel if that peer exits and can
       // never reconnect to a replacement daemon.
+      guard !Task.isCancelled else {
+        throw EngineXPCSubmissionError.notSubmitted
+      }
       let connection: NSXPCConnection
       if requireDirectRemovalEndpoint {
         let directEndpoint = try await requestRemovalEndpoint()
+        guard !Task.isCancelled else {
+          throw EngineXPCSubmissionError.notSubmitted
+        }
         connection = makeEndpointConnection(directEndpoint)
       } else {
         connection = makeConnection()
@@ -418,48 +424,54 @@
       let handle = SendableXPCConnection(connection)
       defer { handle.invalidate() }
       let gate = EngineXPCEndpointGate()
-      let timer = Task {
-        try await Task.sleep(for: timeout)
+      let timer = Task<Void, Never> {
+        do { try await Task.sleep(for: timeout) } catch { return }
         gate.resume(throwing: EngineXPCSubmissionError.notSubmitted)
         handle.invalidate()
       }
       defer { timer.cancel() }
-      return try await withCheckedThrowingContinuation { continuation in
-        guard gate.begin(continuation: continuation) else {
-          continuation.resume(throwing: EngineXPCSubmissionError.notSubmitted)
-          return
-        }
-        connection.interruptionHandler = {
-          handle.invalidate()
-        }
-        connection.invalidationHandler = {
-          // Wait for `remoteObjectProxyWithErrorHandler` to report the exact
-          // NSError (including Cocoa error 4102 for code-signing failure)
-          // before falling back; the timer remains the backstop.
-        }
-        connection.activate()
-        guard
-          let proxy = connection.remoteObjectProxyWithErrorHandler({ error in
-            if Self.isCodeSigningFailure(error) {
-              gate.resume(throwing: EngineXPCSubmissionError.peerCodeSigningMismatch)
+      return try await withTaskCancellationHandler {
+        try await withCheckedThrowingContinuation { continuation in
+          guard !Task.isCancelled, gate.begin(continuation: continuation) else {
+            continuation.resume(throwing: EngineXPCSubmissionError.notSubmitted)
+            handle.invalidate()
+            return
+          }
+          connection.interruptionHandler = {
+            handle.invalidate()
+          }
+          connection.invalidationHandler = {
+            // Wait for `remoteObjectProxyWithErrorHandler` to report the exact
+            // NSError (including Cocoa error 4102 for code-signing failure)
+            // before falling back; the timer remains the backstop.
+          }
+          connection.activate()
+          guard
+            let proxy = connection.remoteObjectProxyWithErrorHandler({ error in
+              if Self.isCodeSigningFailure(error) {
+                gate.resume(throwing: EngineXPCSubmissionError.peerCodeSigningMismatch)
+              } else {
+                gate.resume(throwing: EngineXPCSubmissionError.notSubmitted)
+              }
+              handle.invalidate()
+            }) as? ClosedEngineXPCService
+          else {
+            gate.resume(throwing: EngineXPCSubmissionError.notSubmitted)
+            handle.invalidate()
+            return
+          }
+          proxy.removalEndpoint { endpoint in
+            if let endpoint {
+              gate.resume(returning: endpoint)
             } else {
               gate.resume(throwing: EngineXPCSubmissionError.notSubmitted)
             }
             handle.invalidate()
-          }) as? ClosedEngineXPCService
-        else {
-          gate.resume(throwing: EngineXPCSubmissionError.notSubmitted)
-          handle.invalidate()
-          return
-        }
-        proxy.removalEndpoint { endpoint in
-          if let endpoint {
-            gate.resume(returning: endpoint)
-          } else {
-            gate.resume(throwing: EngineXPCSubmissionError.notSubmitted)
           }
-          handle.invalidate()
         }
+      } onCancel: {
+        gate.resume(throwing: EngineXPCSubmissionError.notSubmitted)
+        handle.invalidate()
       }
     }
 
@@ -484,88 +496,99 @@
       }
       connection.activate()
 
-      let pingTimer = Task {
-        try await Task.sleep(for: pingTimeout)
-        session.finishPing(throwing: EngineXPCSubmissionError.notSubmitted)
-        handle.invalidate()
+      guard !Task.isCancelled else {
+        throw EngineXPCSubmissionError.notSubmitted
       }
-      let pingAnswered: Bool
-      do {
-        pingAnswered = try await withCheckedThrowingContinuation { continuation in
-          guard session.beginPing(continuation: continuation) else {
-            continuation.resume(throwing: EngineXPCSubmissionError.notSubmitted)
-            return
-          }
-          guard
-            let proxy = connection.remoteObjectProxyWithErrorHandler({ error in
-              if Self.isCodeSigningFailure(error) {
-                session.finishPing(throwing: EngineXPCSubmissionError.peerCodeSigningMismatch)
-              } else {
-                session.finishPing(throwing: EngineXPCSubmissionError.notSubmitted)
-              }
+      return try await withTaskCancellationHandler {
+        let pingTimer = Task<Void, Never> {
+          do { try await Task.sleep(for: pingTimeout) } catch { return }
+          session.finishPing(throwing: EngineXPCSubmissionError.notSubmitted)
+          handle.invalidate()
+        }
+        let pingAnswered: Bool
+        do {
+          pingAnswered = try await withCheckedThrowingContinuation { continuation in
+            guard !Task.isCancelled, session.beginPing(continuation: continuation) else {
+              continuation.resume(throwing: EngineXPCSubmissionError.notSubmitted)
               handle.invalidate()
-            }) as? ClosedEngineXPCService
+              return
+            }
+            guard
+              let proxy = connection.remoteObjectProxyWithErrorHandler({ error in
+                if Self.isCodeSigningFailure(error) {
+                  session.finishPing(throwing: EngineXPCSubmissionError.peerCodeSigningMismatch)
+                } else {
+                  session.finishPing(throwing: EngineXPCSubmissionError.notSubmitted)
+                }
+                handle.invalidate()
+              }) as? ClosedEngineXPCService
+            else {
+              session.finishPing(throwing: EngineXPCSubmissionError.notSubmitted)
+              handle.invalidate()
+              return
+            }
+            proxy.ping { answer in
+              session.finishPing(returning: answer)
+            }
+          }
+        } catch {
+          pingTimer.cancel()
+          if let submissionError = error as? EngineXPCSubmissionError,
+            submissionError == .peerCodeSigningMismatch
+          {
+            throw submissionError
+          }
+          throw EngineXPCSubmissionError.notSubmitted
+        }
+        pingTimer.cancel()
+        guard pingAnswered, !Task.isCancelled else {
+          throw EngineXPCSubmissionError.notSubmitted
+        }
+
+        // Reuse this same verified connection so credentials are sent only to
+        // the peer that supplied the authenticated `ping` reply.
+        let verifiedPID = connection.processIdentifier
+        guard verifiedPID > 0 else {
+          throw EngineXPCSubmissionError.notSubmitted
+        }
+        guard
+          let proxy = connection.remoteObjectProxyWithErrorHandler({ _ in
+            session.finishRemoval(throwing: EngineXPCSubmissionError.connectionFailed)
+            handle.invalidate()
+          }) as? ClosedEngineXPCService
+        else {
+          throw EngineXPCSubmissionError.notSubmitted
+        }
+        let data: Data = try await withCheckedThrowingContinuation { continuation in
+          guard
+            !Task.isCancelled,
+            connection.processIdentifier == verifiedPID,
+            session.beginRemoval(continuation: continuation)
           else {
-            session.finishPing(throwing: EngineXPCSubmissionError.notSubmitted)
+            continuation.resume(throwing: EngineXPCSubmissionError.notSubmitted)
             handle.invalidate()
             return
           }
-          proxy.ping { answer in
-            session.finishPing(returning: answer)
+          proxy.removal(
+            ticket: ticket?.id.uuidString ?? "", confirmation: confirmation,
+            machineOwner: authorization?.username ?? "", password: authorization?.password ?? Data()
+          ) { response, error in
+            defer { handle.invalidate() }
+            if let error {
+              session.finishRemoval(throwing: error)
+            } else if let response {
+              session.finishRemoval(returning: response)
+            } else {
+              session.finishRemoval(throwing: EngineXPCSubmissionError.emptyResponse)
+            }
           }
         }
-      } catch {
-        pingTimer.cancel()
-        if let submissionError = error as? EngineXPCSubmissionError,
-          submissionError == .peerCodeSigningMismatch
-        {
-          throw submissionError
-        }
-        throw EngineXPCSubmissionError.notSubmitted
-      }
-      pingTimer.cancel()
-      guard pingAnswered else {
-        throw EngineXPCSubmissionError.notSubmitted
-      }
-
-      // Reuse this same verified connection so credentials are sent only to
-      // the peer that supplied the authenticated `ping` reply.
-      let verifiedPID = connection.processIdentifier
-      guard verifiedPID > 0 else {
-        throw EngineXPCSubmissionError.notSubmitted
-      }
-      guard
-        let proxy = connection.remoteObjectProxyWithErrorHandler({ _ in
-          session.finishRemoval(throwing: EngineXPCSubmissionError.connectionFailed)
+        return try JSONDecoder().decode(OmarchyRemovalReply.self, from: data)
+      } onCancel: {
+        if session.cancelBeforeRemoval() {
           handle.invalidate()
-        }) as? ClosedEngineXPCService
-      else {
-        throw EngineXPCSubmissionError.notSubmitted
-      }
-      let data: Data = try await withCheckedThrowingContinuation { continuation in
-        guard
-          connection.processIdentifier == verifiedPID,
-          session.beginRemoval(continuation: continuation)
-        else {
-          continuation.resume(throwing: EngineXPCSubmissionError.notSubmitted)
-          handle.invalidate()
-          return
-        }
-        proxy.removal(
-          ticket: ticket?.id.uuidString ?? "", confirmation: confirmation,
-          machineOwner: authorization?.username ?? "", password: authorization?.password ?? Data()
-        ) { response, error in
-          defer { handle.invalidate() }
-          if let error {
-            session.finishRemoval(throwing: error)
-          } else if let response {
-            session.finishRemoval(returning: response)
-          } else {
-            session.finishRemoval(throwing: EngineXPCSubmissionError.emptyResponse)
-          }
         }
       }
-      return try JSONDecoder().decode(OmarchyRemovalReply.self, from: data)
     }
 
     public func recoveryAccount(
@@ -1103,8 +1126,24 @@
   private final class RemovalConnectionSession: @unchecked Sendable {
     private let lock = NSLock()
     private var disconnected = false
+    private var removalCommitted = false
     private var pingContinuation: CheckedContinuation<Bool, any Error>?
     private var removalContinuation: CheckedContinuation<Data, any Error>?
+
+    /// Cancels before `removal` is committed; returns true if cancellation won
+    /// the race against `beginRemoval` so the caller should invalidate the XPC
+    /// connection, or false if `removal` was already committed.
+    func cancelBeforeRemoval() -> Bool {
+      let result = lock.withLock { () -> (Bool, CheckedContinuation<Bool, any Error>?) in
+        if removalCommitted { return (false, nil) }
+        disconnected = true
+        let candidate = pingContinuation
+        pingContinuation = nil
+        return (true, candidate)
+      }
+      result.1?.resume(throwing: EngineXPCSubmissionError.notSubmitted)
+      return result.0
+    }
 
     func markDisconnected() {
       let pendingRemoval = lock.withLock { () -> CheckedContinuation<Data, any Error>? in
@@ -1145,6 +1184,7 @@
     func beginRemoval(continuation: CheckedContinuation<Data, any Error>) -> Bool {
       lock.withLock {
         guard !disconnected else { return false }
+        removalCommitted = true
         removalContinuation = continuation
         return true
       }

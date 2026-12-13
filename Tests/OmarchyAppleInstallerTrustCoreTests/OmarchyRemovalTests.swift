@@ -182,6 +182,170 @@
       XCTAssertEqual(plan.members.count, 4)
       XCTAssertEqual(
         plan.reclaimBytes, 2_499_805_184 + 524_288_000 + 1_073_741_824 + 70_000_000_000)
+      XCTAssertNil(plan.ticket(id: UUID()).verifiedOmarchy)
+    }
+
+    func testVerifiedOmarchyProvenanceRequiresValidatedBoundMarkersNotJustVolumeName() throws {
+      let validConf = try InstallConf(encrypt: true, lane: "stable").serializedData
+      let validRecoveryPlist = Data(
+        """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+        <plist version="1.0">
+        <dict>
+          <key>CFBundleIdentifier</key>
+          <string>\(RecoveryTemplateIdentity.identifier)</string>
+        </dict>
+        </plist>
+        """.utf8)
+      let wrongBundlePlist = Data(
+        """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+        <plist version="1.0">
+        <dict>
+          <key>CFBundleIdentifier</key>
+          <string>com.example.other.recovery</string>
+        </dict>
+        </plist>
+        """.utf8)
+
+      func installConfig(
+        volumeName: String = "Omarchy",
+        systemUUID: String,
+        groupUUID: String,
+        espUUID: String
+      ) -> Data {
+        Data(
+          """
+          {
+            "schema": 2,
+            "volumeName": "\(volumeName)",
+            "systemUUID": "\(systemUUID)",
+            "groupUUID": "\(groupUUID)",
+            "prebootUUID": "\(F.id(714))",
+            "espUUID": "\(espUUID)",
+            "bootMode": "raw",
+            "stage2Path": "m1n1/boot.bin",
+            "bootstrap": null
+          }
+          """.utf8)
+      }
+
+      let convergedSystemUUID = try XCTUnwrap(
+        F.converged().containers.first { $0.storeUUID == F.convergedInstall.stub }?.volumes
+          .first { $0.roles == ["System"] }?.uuid)
+      let validStubConfig = installConfig(
+        systemUUID: convergedSystemUUID,
+        groupUUID: F.convergedInstall.group,
+        espUUID: F.convergedInstall.esp)
+
+      // 1. A generic Asahi install whose APFS volume is named "Omarchy" has no
+      //    Omarchy ESP config or Recovery app, so verifiedOmarchy stays nil.
+      let genericNamedOmarchy = FakeRemovalDisk()
+      XCTAssertNil(
+        try OmarchyRemovalPlan(disks: genericNamedOmarchy).ticket(id: UUID()).verifiedOmarchy)
+
+      // 2. Garbage / unparseable omarchy/install.conf must not qualify.
+      let garbageESPConfig = FakeRemovalDisk()
+      garbageESPConfig.files?.espOmarchyInstallConf = Data(
+        "step2.sh=/Volumes/EFI/omarchy/step2.sh\n".utf8)
+      XCTAssertNil(
+        try OmarchyRemovalPlan(disks: garbageESPConfig).ticket(id: UUID()).verifiedOmarchy)
+
+      // 3. Valid InstallConf on the bound ESP proves Omarchy provenance.
+      let withESPConfig = FakeRemovalDisk()
+      withESPConfig.files?.espOmarchyInstallConf = validConf
+      XCTAssertEqual(
+        try OmarchyRemovalPlan(disks: withESPConfig).ticket(id: UUID()).verifiedOmarchy, true)
+
+      // 4. Target-bound install-config.json + Omarchy Recovery Info.plist proves provenance.
+      let withRecoveryApp = FakeRemovalDisk()
+      withRecoveryApp.files?.stubInstallConfig = validStubConfig
+      withRecoveryApp.files?.stubRecoveryAppInfoPlist = validRecoveryPlist
+      XCTAssertEqual(
+        try OmarchyRemovalPlan(disks: withRecoveryApp).ticket(id: UUID()).verifiedOmarchy, true)
+
+      // 5. Mismatched UUIDs in install-config.json (copied/stale app) must NOT qualify.
+      for mismatched in [
+        installConfig(
+          systemUUID: F.id(999), groupUUID: F.convergedInstall.group,
+          espUUID: F.convergedInstall.esp),
+        installConfig(
+          systemUUID: convergedSystemUUID, groupUUID: F.id(999), espUUID: F.convergedInstall.esp),
+        installConfig(
+          systemUUID: convergedSystemUUID, groupUUID: F.convergedInstall.group, espUUID: F.id(999)),
+      ] {
+        let stale = FakeRemovalDisk()
+        stale.files?.stubInstallConfig = mismatched
+        stale.files?.stubRecoveryAppInfoPlist = validRecoveryPlist
+        XCTAssertNil(try OmarchyRemovalPlan(disks: stale).ticket(id: UUID()).verifiedOmarchy)
+      }
+
+      // 6. Missing or wrong CFBundleIdentifier in Info.plist must NOT qualify.
+      let missingPlist = FakeRemovalDisk()
+      missingPlist.files?.stubInstallConfig = validStubConfig
+      XCTAssertNil(
+        try OmarchyRemovalPlan(disks: missingPlist).ticket(id: UUID()).verifiedOmarchy)
+
+      let wrongPlist = FakeRemovalDisk()
+      wrongPlist.files?.stubInstallConfig = validStubConfig
+      wrongPlist.files?.stubRecoveryAppInfoPlist = wrongBundlePlist
+      XCTAssertNil(
+        try OmarchyRemovalPlan(disks: wrongPlist).ticket(id: UUID()).verifiedOmarchy)
+
+      // 7. Malformed schema-2 install-config.json (fractional schema 2.5, missing
+      //    required fields, mismatched stage2Path) must NOT qualify.
+      let fractionalSchema = Data(
+        """
+        {
+          "schema": 2.5,
+          "volumeName": "Omarchy",
+          "systemUUID": "\(convergedSystemUUID)",
+          "groupUUID": "\(F.convergedInstall.group)",
+          "prebootUUID": "\(F.id(714))",
+          "espUUID": "\(F.convergedInstall.esp)",
+          "bootMode": "raw",
+          "stage2Path": "m1n1/boot.bin",
+          "bootstrap": null
+        }
+        """.utf8)
+      let missingRequiredFields = Data(
+        """
+        {
+          "schema": 2,
+          "volumeName": "Omarchy",
+          "systemUUID": "\(convergedSystemUUID)",
+          "groupUUID": "\(F.convergedInstall.group)",
+          "espUUID": "\(F.convergedInstall.esp)"
+        }
+        """.utf8)
+      let wrongStage2 = Data(
+        """
+        {
+          "schema": 2,
+          "volumeName": "Omarchy",
+          "systemUUID": "\(convergedSystemUUID)",
+          "groupUUID": "\(F.convergedInstall.group)",
+          "prebootUUID": "\(F.id(714))",
+          "espUUID": "\(F.convergedInstall.esp)",
+          "bootMode": "raw",
+          "stage2Path": "m1n1/boot-ctxr.bin",
+          "bootstrap": null
+        }
+        """.utf8)
+      for malformed in [fractionalSchema, missingRequiredFields, wrongStage2] {
+        let disk = FakeRemovalDisk()
+        disk.files?.stubInstallConfig = malformed
+        disk.files?.stubRecoveryAppInfoPlist = validRecoveryPlist
+        XCTAssertNil(try OmarchyRemovalPlan(disks: disk).ticket(id: UUID()).verifiedOmarchy)
+      }
+
+      // 8. A non-Omarchy volume name still leaves verifiedOmarchy nil even with valid ESP config.
+      let alarmWithMarker = FakeRemovalDisk(F.alarm(), install: F.alarmInstall)
+      alarmWithMarker.files?.espOmarchyInstallConf = validConf
+      XCTAssertNil(
+        try OmarchyRemovalPlan(disks: alarmWithMarker).ticket(id: UUID()).verifiedOmarchy)
     }
 
     func testUEFIOnlyInstallIsRemovableAndWarnsAboutExternalSystems() throws {
