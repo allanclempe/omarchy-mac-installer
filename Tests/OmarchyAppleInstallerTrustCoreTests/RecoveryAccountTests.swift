@@ -588,5 +588,60 @@
         RecoveryAccountReply.self, from: Data(#"{"ticket":"t"}"#.utf8))
       XCTAssertNil(older.accountDeferred)
     }
+
+    func testManualSetupLauncherIsExecutableAndReplacesSymlinksSafely() throws {
+      let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+      try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+      defer { try? FileManager.default.removeItem(at: root) }
+      let decoy = root.appendingPathComponent("decoy")
+      try Data("untouched".utf8).write(to: decoy)
+      let setup = root.appendingPathComponent(RecoveryAccountHandoff.manualSetupLauncherName)
+      try FileManager.default.createSymbolicLink(at: setup, withDestinationURL: decoy)
+
+      try RecoveryAccountHandoff.writeManualSetupLauncher(in: root)
+
+      var info = stat()
+      XCTAssertEqual(lstat(setup.path, &info), 0)
+      XCTAssertEqual(info.st_mode & S_IFMT, S_IFREG)
+      XCTAssertEqual(info.st_mode & 0o777, 0o755)
+      XCTAssertEqual(try Data(contentsOf: decoy), Data("untouched".utf8))
+      let writtenBytes = try Data(contentsOf: setup)
+      // Enforce true cross-package byte-for-byte parity between the helper's
+      // launcher writer and Recovery's `EnrollmentGate.expectedSetupLauncherScript`.
+      let enrollmentGateSource = try String(
+        contentsOf: URL(fileURLWithPath: #filePath)
+          .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+          .appendingPathComponent("Recovery/Sources/EnrollmentGate.swift"),
+        encoding: .utf8)
+      let marker = "static let expectedSetupLauncherScript ="
+      let markerRange = try XCTUnwrap(enrollmentGateSource.range(of: marker))
+      let afterMarker = enrollmentGateSource[markerRange.upperBound...]
+      let openTriple = try XCTUnwrap(afterMarker.range(of: "\"\"\"\n"))
+      let afterOpen = afterMarker[openTriple.upperBound...]
+      let closeTriple = try XCTUnwrap(afterOpen.range(of: "\"\"\" + \"\\n\""))
+      let rawBlock = String(afterOpen[..<closeTriple.lowerBound])
+      let blockLines = rawBlock.split(separator: "\n", omittingEmptySubsequences: false)
+      let closingIndent = String(blockLines.last ?? "")
+      let verifiedLines = blockLines.dropLast().map { line -> String in
+        XCTAssertTrue(line.hasPrefix(closingIndent), "Unexpected indentation in EnrollmentGate")
+        return String(line.dropFirst(closingIndent.count))
+      }
+      let verifierExpectedBytes = Data((verifiedLines.joined(separator: "\n") + "\n").utf8)
+      XCTAssertEqual(writtenBytes, verifierExpectedBytes)
+      XCTAssertEqual(
+        Data(RecoveryAccountHandoff.manualSetupLauncherScript.utf8), verifierExpectedBytes)
+    }
+
+    func testManualSetupLauncherObstacleThrowsAndCleansUpTempFile() throws {
+      let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+      try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+      defer { try? FileManager.default.removeItem(at: root) }
+      let obstacle = root.appendingPathComponent(RecoveryAccountHandoff.manualSetupLauncherName)
+      try FileManager.default.createDirectory(at: obstacle, withIntermediateDirectories: false)
+
+      XCTAssertThrowsError(try RecoveryAccountHandoff.writeManualSetupLauncher(in: root))
+      let entries = try FileManager.default.contentsOfDirectory(atPath: root.path)
+      XCTAssertEqual(entries, [RecoveryAccountHandoff.manualSetupLauncherName])
+    }
   }
 #endif

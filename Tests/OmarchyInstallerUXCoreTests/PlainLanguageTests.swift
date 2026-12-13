@@ -372,8 +372,11 @@
       XCTAssertEqual(steps.count, 3)
       XCTAssertEqual(steps.map(\.number), [1, 2, 3])
       XCTAssertTrue(steps.allSatisfy { !($0.detail ?? "").isEmpty })
+      XCTAssertTrue((steps[0].detail ?? "").contains("20 seconds"))
       XCTAssertEqual(steps[1].title, "Hold the power button")
-      XCTAssertEqual(steps[1].detail, "Hold until “Loading startup options” appears.")
+      XCTAssertEqual(
+        steps[1].detail,
+        "Press and hold once continuously until “Loading startup options” appears.")
       XCTAssertEqual(
         steps[2].detail, "Choose Omarchy, click Continue, then sign in with your macOS account.")
 

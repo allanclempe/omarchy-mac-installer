@@ -208,16 +208,17 @@ final class InstallerView: NSViewController, NSTextFieldDelegate, NSMenuItemVali
     if !model.accountOffered {
       skipButton?.title = model.restartingWithoutAccount ? "Restarting…" : "Skip, Restart Now"
     }
-    skipButton?.isEnabled = !model.creatingAccount && !model.restartingWithoutAccount
+    let accountEditable =
+      !model.creatingAccount && !model.restartingWithoutAccount && !model.checkingEnvironment
+    skipButton?.isEnabled = accountEditable
     if let field = accountUsernameField {
-      field.isEnabled =
-        !model.accountAlreadyStarted && !model.creatingAccount && !model.restartingWithoutAccount
+      field.isEnabled = !model.accountAlreadyStarted && accountEditable
       if field.currentEditor() == nil && field.stringValue != model.accountUsername {
         field.stringValue = model.accountUsername
       }
     }
-    accountPasswordField?.isEnabled = !model.creatingAccount && !model.restartingWithoutAccount
-    accountConfirmationField?.isEnabled = !model.creatingAccount && !model.restartingWithoutAccount
+    accountPasswordField?.isEnabled = accountEditable
+    accountConfirmationField?.isEnabled = accountEditable
     // The model drops typed passwords on Skip and failures; keep the native fields in step.
     for (field, value) in [
       (accountPasswordField, model.accountPassword),
@@ -695,7 +696,7 @@ final class InstallerView: NSViewController, NSTextFieldDelegate, NSMenuItemVali
         title: "Cancel", target: self, action: #selector(issueCancelPressed), compact: true)
       cancel.keyEquivalent = "\u{1b}"
       let repair = RecoveryPrimaryButton(
-        title: "Set Startup Disk and Shut Down", target: self,
+        title: issue?.repairButtonTitle ?? "Set Startup Disk and Shut Down", target: self,
         action: #selector(issueRepairPressed), compact: true)
       buttons = [cancel, repair]
     } else {
@@ -707,7 +708,10 @@ final class InstallerView: NSViewController, NSTextFieldDelegate, NSMenuItemVali
     }
     let panel = RecoverySheet(
       title: issue?.title ?? "Setup could not finish",
-      message: issue?.message ?? model.failure ?? "",
+      message: issue?.message(
+        volumePath: RecoveryActions.volume.path,
+        systemUUID: RecoveryActions.systemUUID,
+        hasSetupLauncher: RecoveryActions.hasVerifiedSetupLauncher) ?? model.failure ?? "",
       width: 460, body: NSView(), bodyHeight: 0, buttons: buttons)
     issueShowing = present(panel)
   }

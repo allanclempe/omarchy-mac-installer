@@ -40,7 +40,9 @@
       volumeName: String, holdInstruction: String, resuming: Bool
     ) -> [RecoveryStep] {
       var steps = [
-        RecoveryStep(number: 1, title: "Shut down completely."),
+        RecoveryStep(
+          number: 1,
+          title: "Shut down completely and wait about 20 seconds after the screen turns off."),
         RecoveryStep(number: 2, title: holdInstruction),
         RecoveryStep(
           number: 3,
@@ -333,8 +335,12 @@
         number += 1
       }
       func enterRecovery() {
-        append("Shut down this Mac", "Save your work first.")
-        append("Hold the power button", "Hold until “Loading startup options” appears.")
+        append(
+          "Shut down this Mac",
+          "Save your work first, then wait about 20 seconds after the screen turns off.")
+        append(
+          "Hold the power button",
+          "Press and hold once continuously until “Loading startup options” appears.")
       }
       func authenticate() {
         append(

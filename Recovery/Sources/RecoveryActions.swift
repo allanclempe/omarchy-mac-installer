@@ -48,6 +48,9 @@ enum RecoveryActions {
       return false
     #endif
   }
+  static var hasVerifiedSetupLauncher: Bool {
+    EnrollmentGate.hasVerifiedSetupLauncher(at: volume)
+  }
   static func requireEnrollmentEnvironment() throws {
     // Check cheap prerequisites before querying a target policy.
     if !inRecovery { throw EnrollmentGateIssue.notRecovery }
@@ -57,11 +60,26 @@ enum RecoveryActions {
     do { report = try run("/usr/bin/bputil", ["-d", "-v", groupUUID]) } catch {
       throw EnrollmentGateIssue.cannotVerify
     }
-    if let issue = EnrollmentGate.issue(
-      isRecovery: true, isRoot: true,
-      policy: String(decoding: report, as: UTF8.self))
-    {
-      InstallerLog.shared.append("Recovery environment rejected: \(issue.title). \(issue.message)")
+    let policy = String(decoding: report, as: UTF8.self)
+    if var issue = EnrollmentGate.issue(isRecovery: true, isRoot: true, policy: policy) {
+      let targetIsDefault: Bool?
+      if issue.canRepairStartupSelection {
+        targetIsDefault = try? targetIsDefaultBoot()
+        issue =
+          EnrollmentGate.issue(
+            isRecovery: true, isRoot: true, policy: policy, targetIsDefault: targetIsDefault)
+          ?? issue
+      } else {
+        targetIsDefault = nil
+      }
+      let summary = EnrollmentGate.diagnosticSummary(policy: policy)
+      let defaultState = targetIsDefault.map(String.init(describing:)) ?? "unknown"
+      let detail = issue.message(
+        volumePath: volume.path, systemUUID: systemUUID,
+        hasSetupLauncher: hasVerifiedSetupLauncher)
+      InstallerLog.shared.append(
+        "Recovery environment rejected (\(summary), targetIsDefault=\(defaultState)): \(issue.title). \(detail)"
+      )
       throw issue
     }
   }
@@ -597,7 +615,16 @@ enum RecoveryActions {
       throw RecoveryFailure(
         message: "Couldn’t read the default startup volume. The Mac has not been shut down.")
     }
-    return (try disk(boot)["APFSVolumeGroupID"] as? String)?.uppercased() == groupUUID
+    guard
+      let expectedGroup = UUID(uuidString: groupUUID)?.uuidString,
+      let rawGroup = try disk(boot)["APFSVolumeGroupID"] as? String,
+      let parsedGroup = UUID(uuidString: rawGroup)
+    else {
+      throw RecoveryFailure(
+        message: "Couldn’t verify the default startup volume group. The Mac has not been shut down."
+      )
+    }
+    return parsedGroup.uuidString == expectedGroup
   }
 
   // Returns false when owner authorization is needed. This repair deliberately

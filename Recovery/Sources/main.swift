@@ -44,9 +44,20 @@ final class InstallerModel {
   var previewNotice: (title: String, message: String)? { didSet { changed() } }
   private var checkingAccount = false
   private var awaitingStartupDiskReturn = false
+  private var returnStageAfterRepair: Stage = .welcome
+
+  private func errorMessage(for error: Error) -> String {
+    if let issue = error as? EnrollmentGateIssue {
+      return issue.message(
+        volumePath: RecoveryActions.volume.path,
+        systemUUID: RecoveryActions.systemUUID,
+        hasSetupLauncher: RecoveryActions.hasVerifiedSetupLauncher)
+    }
+    return error.localizedDescription
+  }
 
   var canCreateAccount: Bool {
-    !creatingAccount && !restartingWithoutAccount
+    !creatingAccount && !restartingWithoutAccount && !checkingEnvironment
       && RecoveryAccountInstaller.validName(accountUsername)
       && !accountPassword.isEmpty && accountPassword == accountConfirmation
       && (try? RecoveryAccountInstaller.validatePassword(Data(accountPassword.utf8))) != nil
@@ -66,7 +77,7 @@ final class InstallerModel {
 
   /// The finished screen can still open the optional account form.
   var canShowRecoveryAccountForm: Bool {
-    stage == .complete && accountOffered && !restartingWithoutAccount
+    stage == .complete && accountOffered && !restartingWithoutAccount && !checkingEnvironment
   }
 
   func showRecoveryAccountForm() {
@@ -75,7 +86,9 @@ final class InstallerModel {
   }
 
   func returnToCompletion() {
-    guard stage == .account, accountOffered, !creatingAccount, !restartingWithoutAccount else {
+    guard stage == .account, accountOffered, !creatingAccount, !restartingWithoutAccount,
+      !checkingEnvironment
+    else {
       return
     }
     accountPassword = ""
@@ -141,10 +154,15 @@ final class InstallerModel {
           self.stage = .complete
         }
       } catch {
-        InstallerLog.shared.append("Recovery account setup failed: " + error.localizedDescription)
+        InstallerLog.shared.append(
+          "Recovery account setup failed: " + self.errorMessage(for: error))
         DispatchQueue.main.async {
           self.creatingAccount = false
-          self.failure = error.localizedDescription
+          if let issue = error as? EnrollmentGateIssue {
+            self.environmentIssue = issue
+          } else {
+            self.failure = error.localizedDescription
+          }
         }
       }
     }
@@ -152,7 +170,7 @@ final class InstallerModel {
 
   func skipRecoveryAccountAndRestart() {
     guard stage == .account || (stage == .complete && accountOffered), !creatingAccount,
-      !restartingWithoutAccount, !checkingAccount
+      !restartingWithoutAccount, !checkingAccount, !checkingEnvironment
     else {
       return
     }
@@ -224,7 +242,7 @@ final class InstallerModel {
           ready()
         }
       } catch {
-        InstallerLog.shared.append("Recovery preflight failed: " + error.localizedDescription)
+        InstallerLog.shared.append("Recovery preflight failed: " + self.errorMessage(for: error))
         DispatchQueue.main.async {
           self.checkingEnvironment = false
           self.password.removeAll(keepingCapacity: false)
@@ -279,14 +297,20 @@ final class InstallerModel {
   }
 
   private func requestRepairPassword(_ rejection: String?) {
+    if authorizationPurpose != .repair {
+      returnStageAfterRepair = stage
+    }
     authorizationPurpose = .repair
     authorizationRejection = rejection
+    stage = .welcome
   }
 
   func cancelStartupDiskRepair() {
     guard authorizationPurpose == .repair, !checkingEnvironment else { return }
     authorizationPurpose = .install
     authorizationRejection = nil
+    stage = returnStageAfterRepair
+    returnStageAfterRepair = .welcome
   }
 
   /// `needsPassword` receives the reason when a password was refused.
@@ -300,8 +324,8 @@ final class InstallerModel {
           password: password, owner: previousOwner)
         let owner = complete ? nil : try RecoveryActions.resolveOwner()
         DispatchQueue.main.async {
-          self.checkingEnvironment = false
           if !complete {
+            self.checkingEnvironment = false
             self.authorizationOwner = owner
             needsPassword(nil)
           }
@@ -402,7 +426,7 @@ final class InstallerModel {
           let account = try RecoveryActions.recoveryAccount()
           DispatchQueue.main.async { self.showAccountStep(account) }
         } catch {
-          InstallerLog.shared.append("Setup failed: " + error.localizedDescription)
+          InstallerLog.shared.append("Setup failed: " + self.errorMessage(for: error))
           DispatchQueue.main.async {
             if let issue = error as? EnrollmentGateIssue {
               self.environmentIssue = issue
@@ -439,6 +463,7 @@ final class InstallerModel {
   }
 
   func finishSetup() {
+    guard !checkingEnvironment else { return }
     if !accountNeedsAuthorization {
       if RecoveryActions.isPreview {
         previewNotice = ("Restart simulated", "This preview does not restart your Mac.")

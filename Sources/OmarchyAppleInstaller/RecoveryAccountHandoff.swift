@@ -1,5 +1,6 @@
 #if os(macOS)
   import CryptoKit
+  import Darwin
   import Foundation
   import RecoveryAccountCore
   import Security
@@ -183,6 +184,58 @@
       return path as URL
     }
 
+    static let manualSetupLauncherName = "setup"
+    static let manualSetupLauncherScript =
+      """
+      #!/bin/sh
+      set -eu
+      root=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+      exec "$root/\(InstallerProductIdentity.recoveryAppBundleName)/Contents/MacOS/OmarchyRecovery" "$@"
+      """ + "\n"
+
+    /// Stages a short executable `/Volumes/<stub>/setup` launcher so users who
+    /// enter paired 1TR via Startup Options → Options → Utilities → Terminal
+    /// only have to run `/Volumes/Omarchy/setup`.
+    static func writeManualSetupLauncher(in system: URL) throws {
+      let target = system.appendingPathComponent(manualSetupLauncherName)
+      let bytes = Data(manualSetupLauncherScript.utf8)
+      let temp = system.appendingPathComponent(".omarchy-setup-\(UUID().uuidString)")
+      let fd = open(temp.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o755)
+      guard fd >= 0 else {
+        throw AccountSetupFailure("Cannot create the Recovery Terminal launcher.")
+      }
+      var closed = false
+      defer {
+        if !closed { close(fd) }
+        try? FileManager.default.removeItem(at: temp)
+      }
+      try bytes.withUnsafeBytes { raw in
+        var remaining = raw.count
+        var offset = 0
+        while remaining > 0 {
+          let written = Darwin.write(fd, raw.baseAddress!.advanced(by: offset), remaining)
+          if written <= 0 {
+            if errno == EINTR { continue }
+            throw AccountSetupFailure("Cannot write the Recovery Terminal launcher.")
+          }
+          offset += written
+          remaining -= written
+        }
+      }
+      guard fchmod(fd, 0o755) == 0, fsync(fd) == 0 else {
+        throw AccountSetupFailure("Cannot flush the Recovery Terminal launcher.")
+      }
+      guard close(fd) == 0 else {
+        closed = true
+        throw AccountSetupFailure("Cannot close the Recovery Terminal launcher.")
+      }
+      closed = true
+      guard rename(temp.path, target.path) == 0 else {
+        throw AccountSetupFailure("Cannot publish the Recovery Terminal launcher.")
+      }
+      try RecoveryFileTransaction.flushDirectory(system)
+    }
+
     static func updateRecoveryApp(for target: RecoveryAccountTarget, clientBundle: URL?) throws {
       let fm = FileManager.default
       let found = recoveryTemplateCandidates(clientBundle: clientBundle)
@@ -311,6 +364,11 @@
         try resumeAppUpdate(system: system, target: target)
         throw original
       }
+      // Publish the convenience Terminal launcher only after the app update
+      // transaction has committed, so a rollback never leaves a stray launcher.
+      // This launcher is optional (Recovery falls back to the exact executable
+      // path), so a failure here must not abort backup pruning or block shutdown.
+      try? writeManualSetupLauncher(in: system)
       // Keep two previous GUI versions. Per-install inputs stay in InstallData.
       let backups = backup.deletingLastPathComponent()
       let versions = try fm.contentsOfDirectory(

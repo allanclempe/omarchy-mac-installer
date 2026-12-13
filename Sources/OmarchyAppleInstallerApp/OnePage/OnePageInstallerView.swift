@@ -695,7 +695,9 @@ struct OnePageInstallerView: View {
     return HandoffDisplay(
       headline: "Finish the installation in Recovery",
       steps: [
-        RecoveryStep(number: 1, title: "Shut down completely."),
+        RecoveryStep(
+          number: 1,
+          title: "Shut down completely and wait about 20 seconds after the screen turns off."),
         RecoveryStep(number: 2, title: guide.holdInstruction),
         RecoveryStep(
           number: 3,
