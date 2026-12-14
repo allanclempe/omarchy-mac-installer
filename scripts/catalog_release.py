@@ -469,6 +469,7 @@ def build_catalog(
     evidence: object,
     installer: dict,
     now: datetime.datetime,
+    sequence: int | None = None,
 ) -> dict:
     check_channel(channel)
     check_image_name(image, channel)
@@ -513,13 +514,22 @@ def build_catalog(
             # An app that does not show notes ignores the key.
             model["previewNote"] = notes[identifier]
         models.append(model)
+    now_sequence = int(now.timestamp())
+    if sequence is not None:
+        if isinstance(sequence, bool) or not isinstance(sequence, int) or sequence < 1:
+            raise Refusal(f"sequence must be a positive integer, not {sequence!r}")
+        if sequence > now_sequence + 60:
+            raise Refusal(f"sequence {sequence} is ahead of current UTC time {now_sequence}")
+        catalog_sequence = sequence
+    else:
+        catalog_sequence = now_sequence
     catalog = {
         "schemaVersion": SCHEMA_VERSION,
         # The channel this catalog is signed for. The app checks it against the
         # channel URL it fetched from, so an envelope published to the wrong
         # channel is refused rather than installed.
         "channel": channel,
-        "sequence": int(now.timestamp()),
+        "sequence": catalog_sequence,
         "issuedAt": now.strftime("%Y-%m-%dT%H:%M:%SZ"),
     }
     catalog["installer"] = installer
@@ -1259,7 +1269,14 @@ def command_prepare(arguments) -> None:
     metadata = load_json(arguments.installer_data, "installer_data")
     evidence = load_json(arguments.evidence, "evidence") if arguments.evidence else None
     installer = load_json(arguments.installer, "installer")
-    catalog = build_catalog(channel, arguments.image, payload, engine, metadata, evidence, installer, now)
+    sequence = None
+    if arguments.sequence:
+        if not re.fullmatch(r"[1-9][0-9]*", arguments.sequence):
+            raise Refusal(f"--sequence must be a positive integer, not {arguments.sequence!r}")
+        sequence = int(arguments.sequence)
+    catalog = build_catalog(
+        channel, arguments.image, payload, engine, metadata, evidence, installer, now, sequence=sequence
+    )
     if arguments.verify_remote:
         verify_remote_artifact(check_artifact(payload, "payload", True), "payload")
         verify_remote_artifact(check_engine(engine)["artifact"], "engine")
@@ -1533,6 +1550,7 @@ def parse_arguments(argv: list[str]):
     prepare.add_argument("--host", default="github-release")
     prepare.add_argument("--trust-root", type=Path, default=DEFAULT_TRUST_ROOT)
     prepare.add_argument("--now", help="YYYY-MM-DDTHH:MM:SSZ (tests only)")
+    prepare.add_argument("--sequence", default="", help="Optional UTC unix timestamp sequence bound to build order")
     prepare.add_argument("--out", type=Path, required=True)
 
     promote = commands.add_parser("promote")

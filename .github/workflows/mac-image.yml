@@ -51,6 +51,10 @@ on:
         description: An rc or stable respin's main commit (full sha) whose image-builder builds the image; empty for this checkout's
         type: string
         default: ''
+      dry-run:
+        description: Dry-run build (uses a run-scoped concurrency group so dry runs never evict real builds)
+        type: boolean
+        default: false
     outputs:
       name:
         description: The image name and artifact name, omarchy-mac-edge-<YYYY.MM.DD>-<package set id>-<image id> or omarchy-mac-<X.Y.Z[-rcN]>-r<revision>-<YYYY.MM.DD>-<package set id>
@@ -61,6 +65,9 @@ on:
       sha256:
         description: The image zip's sha256
         value: ${{ jobs.build.outputs.sha256 }}
+      built-at:
+        description: UTC unix timestamp when the image build completed (monotonic per lane)
+        value: ${{ jobs.build.outputs.built-at }}
   workflow_dispatch:
     inputs:
       lane:
@@ -80,12 +87,16 @@ on:
         description: An rc or stable respin's main commit (full sha) whose image-builder builds the image; empty for this checkout's
         type: string
         default: ''
+      dry-run:
+        description: Dry-run build (uses a run-scoped concurrency group so dry runs never evict real builds)
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
 concurrency:
-  group: mac-image-${{ inputs.lane || 'edge' }}
+  group: mac-image-${{ inputs.lane || 'edge' }}${{ inputs.dry-run && format('-dryrun-{0}', github.run_id) || '' }}
   cancel-in-progress: false
 
 defaults:
@@ -156,6 +167,7 @@ jobs:
       name: ${{ steps.stage.outputs.name }}
       payload: ${{ steps.stage.outputs.payload }}
       sha256: ${{ steps.stage.outputs.sha256 }}
+      built-at: ${{ steps.stage.outputs.built-at }}
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
@@ -286,6 +298,7 @@ jobs:
             echo "stage=$stage"
             echo "payload=$zip"
             echo "sha256=$sha256"
+            echo "built-at=$(date -u +%s)"
           } >>"$GITHUB_OUTPUT"
           {
             echo "### \`$name\`"

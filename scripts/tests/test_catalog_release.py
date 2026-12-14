@@ -658,6 +658,43 @@ class CatalogReleaseTests(ReleaseTestCase):
         (scratch / "catalog-edge.signed.json").write_text("{}")
         self.assert_refused(publish(newer), "does not verify")
 
+    def test_build_bound_sequence_prevents_stalled_older_build_overtaking_newer_catalog(self) -> None:
+        scratch = self.directory / "scratch-interleaved"
+        # Newer build B (built at SEQUENCE) prepares and publishes first.
+        res_b = self.prepare("default", None, "interleaved-newer", "--sequence", str(SEQUENCE))
+        self.assertEqual(res_b.returncode, 0, res_b.stderr)
+        newer_catalog = self.directory / "interleaved-newer" / "catalog-edge.json"
+        self.assertEqual(json.loads(newer_catalog.read_text())["sequence"], SEQUENCE)
+        sign_b = self.sign(newer_catalog, out="interleaved-newer-signed")
+        self.assertEqual(sign_b.returncode, 0, sign_b.stderr)
+        pub_b = self.publish_to(self.directory / "interleaved-newer-signed" / "catalog-edge.signed.json", scratch)
+        self.assertEqual(pub_b.returncode, 0, pub_b.stderr)
+        # Older build A (built 600 s earlier) finishes upload later (now = +1h),
+        # yet its build-bound sequence is refused by both prepare --check-live and publish.
+        older_seq = SEQUENCE - 600
+        later_now = "2026-10-14T01:00:00Z"
+        older_check = self.prepare(
+            "default", None, "interleaved-older-live",
+            "--now", later_now, "--sequence", str(older_seq),
+            "--check-live", "--host", f"scratch:{scratch}", "--trust-root", str(self.trust_root),
+        )
+        self.assert_refused(older_check, f"sequence {older_seq} does not follow the published {SEQUENCE}")
+        res_a = self.prepare(
+            "default", None, "interleaved-older",
+            "--now", later_now, "--sequence", str(older_seq),
+        )
+        self.assertEqual(res_a.returncode, 0, res_a.stderr)
+        older_catalog = self.directory / "interleaved-older" / "catalog-edge.json"
+        self.assertEqual(json.loads(older_catalog.read_text())["sequence"], older_seq)
+        self.assertEqual(self.sign(older_catalog, out="interleaved-older-signed").returncode, 0)
+        pub_a = self.publish_to(self.directory / "interleaved-older-signed" / "catalog-edge.signed.json", scratch)
+        self.assert_refused(pub_a, f"sequence {older_seq} does not follow the published {SEQUENCE}")
+        # Future or malformed --sequence values are refused.
+        for bad, expected in ((str(SEQUENCE + 3600), "ahead of current UTC time"), ("0", "positive integer"), ("abc", "positive integer")):
+            with self.subTest(bad=bad):
+                res = self.prepare("default", None, f"bad-seq-{bad}", "--sequence", bad)
+                self.assert_refused(res, expected)
+
     def publish_to(self, envelope: Path, *hosts: Path) -> subprocess.CompletedProcess:
         return self.run_tool("publish", "--channel", "edge", "--envelope", str(envelope),
                              "--host", ",".join(f"scratch:{host}" for host in hosts), "--trust-root", str(self.trust_root))

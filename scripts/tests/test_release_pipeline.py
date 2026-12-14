@@ -148,7 +148,7 @@ class Ordering(unittest.TestCase):
         self.assertEqual(list(self.jobs), ["plan", "build", "acceptance", "catalog-inputs", "upload", "catalog"])
         self.assertEqual(field(self.jobs["build"], "needs"), "plan")
         self.assertEqual(field(self.jobs["acceptance"], "needs"), "build")
-        self.assertEqual(field(self.jobs["upload"], "needs"), "[build, acceptance, catalog-inputs]")
+        self.assertEqual(field(self.jobs["upload"], "needs"), "[plan, build, acceptance, catalog-inputs]")
         self.assertEqual(field(self.jobs["catalog-inputs"], "needs"), "[plan, acceptance]")
         self.assertEqual(field(self.jobs["catalog"], "needs"), "[plan, build, acceptance, upload, catalog-inputs]")
         for job, workflow in (("build", "mac-image"), ("acceptance", "mac-acceptance"), ("upload", "mac-upload"),
@@ -182,17 +182,113 @@ class Ordering(unittest.TestCase):
         for line in ("image: ${{ needs.build.outputs.name }}", "payload: ${{ needs.upload.outputs.payload }}",
                      "installer-data: ${{ needs.upload.outputs.installer-data }}",
                      "evidence: ${{ needs.upload.outputs.evidence }}", "channel: ${{ needs.plan.outputs.lane }}",
-                     "dry-run: false"):
+                     "sequence: ${{ needs.build.outputs.built-at }}", "dry-run: false"):
             self.assertIn(line, catalog_job)
 
     def test_called_workflows_declare_what_the_pipeline_reads(self):
-        for workflow, outputs in (("mac-image.yml", ("name", "payload", "sha256")),
+        for workflow, outputs in (("mac-image.yml", ("name", "payload", "sha256", "built-at")),
                                   ("mac-acceptance.yml", ("result", "evidence-artifact", "evidence-run-id")),
                                   ("mac-upload.yml", ("payload", "installer-data", "evidence"))):
             for output in outputs:
                 with self.subTest(f"{workflow} {output}"):
                     self.assertRegex(text(WORKFLOWS / workflow),
                                      rf"\n      {re.escape(output)}:\n        description: [^\n]*\n        value: \$\{{\{{ jobs\.")
+
+    def test_pipeline_concurrency_is_job_scoped_so_catalog_approval_never_blocks_builds(self):
+        # Workflow-level concurrency holds the lane while a run sits waiting on
+        # catalog-release approval, starving newer runs on that lane.
+        self.assertNotRegex("\n".join(lines(PIPELINE)), r"""(?m)^["']?concurrency["']?\s*:""")
+        build_job = self.jobs["build"]
+        self.assertIn(
+            "group: mac-release-pipeline-build-${{ needs.plan.outputs.lane }}${{ inputs.dry-run && format('-dryrun-{0}', github.run_id) || '' }}",
+            build_job,
+        )
+        self.assertIn("dry-run: ${{ inputs.dry-run }}", build_job)
+        self.assertIn("cancel-in-progress: false", build_job)
+        self.assertIn(
+            "group: mac-image-${{ inputs.lane || 'edge' }}${{ inputs.dry-run && format('-dryrun-{0}', github.run_id) || '' }}",
+            text(IMAGE),
+        )
+        upload_job = self.jobs["upload"]
+        self.assertIn(
+            "group: mac-release-pipeline-upload-${{ needs.plan.outputs.lane }}${{ inputs.dry-run && format('-dryrun-{0}', github.run_id) || '' }}",
+            upload_job,
+        )
+        self.assertIn("cancel-in-progress: false", upload_job)
+        acceptance_job = jobs(ACCEPTANCE)["acceptance"]
+        group_match = re.search(r"^\s*group:\s*(.+)$", acceptance_job, re.M)
+        self.assertIsNotNone(group_match)
+        group_template = group_match.group(1).strip()
+        self.assertTrue(group_template.startswith("mac-acceptance-vm${{"))
+        expr_match = re.fullmatch(r"mac-acceptance-vm\$\{\{\s*(.+?)\s*\}\}", group_template)
+        self.assertIsNotNone(expr_match)
+
+        def eval_gha_expr(expr: str, runner: str, dry_run: bool, artifact: str, run_id: str) -> str:
+            # Evaluate the workflow's actual GitHub Actions expression using GHA
+            # truthiness (empty string is falsy) so faulty `cond && '' || x` fails.
+            py_expr = expr
+            py_expr = py_expr.replace("needs.guard.outputs.runner", "runner")
+            py_expr = py_expr.replace("inputs.dry-run", "dry_run")
+            py_expr = py_expr.replace("inputs.image-artifact", "artifact")
+            py_expr = py_expr.replace("github.run_id", "run_id")
+            py_expr = py_expr.replace("&&", " and ").replace("||", " or ")
+            return "mac-acceptance-vm" + str(
+                eval(
+                    py_expr,
+                    {"__builtins__": {}},
+                    {
+                        "runner": runner,
+                        "dry_run": dry_run,
+                        "artifact": artifact,
+                        "run_id": run_id,
+                        "format": lambda fmt, *args: fmt.format(*args),
+                        "startsWith": lambda s, prefix: s.lower().startswith(prefix.lower()),
+                        "contains": lambda s, needle: needle.lower() in s.lower(),
+                    },
+                )
+            )
+
+        ns = '["namespace-profile-arm64-linux-apple-12x32"]'
+        custom = '["self-hosted","linux","arm64","mac-acceptance"]'
+        self.assertEqual(
+            eval_gha_expr(expr_match.group(1), ns, False, "omarchy-mac-edge-2026.12.14", "99"),
+            "mac-acceptance-vm-edge",
+        )
+        self.assertEqual(
+            eval_gha_expr(expr_match.group(1), ns, False, "omarchy-mac-4.6.1-rc1-2026.12.14", "99"),
+            "mac-acceptance-vm-rc",
+        )
+        self.assertEqual(
+            eval_gha_expr(expr_match.group(1), ns, False, "omarchy-mac-4.6.1-r1-2026.12.14", "99"),
+            "mac-acceptance-vm-stable",
+        )
+        self.assertEqual(
+            eval_gha_expr(expr_match.group(1), ns, True, "omarchy-mac-edge-2026.12.14", "99"),
+            "mac-acceptance-vm-dryrun-99",
+        )
+        self.assertEqual(
+            eval_gha_expr(expr_match.group(1), ns, True, "omarchy-mac-edge-2026.12.14", "100"),
+            "mac-acceptance-vm-dryrun-100",
+        )
+        for dry_run in (False, True):
+            for artifact in (
+                "omarchy-mac-edge-2026.12.14",
+                "omarchy-mac-4.6.1-rc1-2026.12.14",
+                "omarchy-mac-4.6.1-r1-2026.12.14",
+            ):
+                self.assertEqual(
+                    eval_gha_expr(expr_match.group(1), custom, dry_run, artifact, "99"),
+                    "mac-acceptance-vm",
+                )
+        prepare_job = jobs(WORKFLOWS / "mac-catalog.yml")["prepare"]
+        self.assertIn(
+            "group: mac-catalog-prepare-${{ inputs.channel }}${{ inputs.dry-run && format('-dryrun-{0}', github.run_id) || '' }}",
+            prepare_job,
+        )
+        self.assertIn("cancel-in-progress: false", prepare_job)
+        sign_jobs = jobs(WORKFLOWS / "mac-catalog-sign.yml")
+        self.assertIn("group: mac-catalog-sign-${{ inputs.channel }}", sign_jobs["sign"])
+        self.assertIn("group: mac-catalog-publish-${{ inputs.channel }}", sign_jobs["publish"])
 
 
 class Lanes(unittest.TestCase):

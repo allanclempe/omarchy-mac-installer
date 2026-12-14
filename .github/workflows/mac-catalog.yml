@@ -59,6 +59,10 @@ on:
         description: Where the signed catalog goes, in order (mac-catalog-sign.yml)
         type: string
         default: github-release
+      sequence:
+        description: Optional UTC unix timestamp sequence bound to the image's build order (empty uses current UTC time)
+        type: string
+        default: ''
     secrets:
       # The sign job reads the catalog-release environment's secret, which a
       # caller must still pass: call with `secrets: inherit`. Callers must be
@@ -121,6 +125,10 @@ on:
         type: choice
         options: [github-release, 'r2,github-release']
         default: github-release
+      sequence:
+        description: Optional UTC unix timestamp sequence bound to the image's build order (empty uses current UTC time)
+        type: string
+        default: ''
 
 permissions: {}
 
@@ -138,6 +146,9 @@ jobs:
     timeout-minutes: 60
     permissions:
       contents: read
+    concurrency:
+      group: mac-catalog-prepare-${{ inputs.channel }}${{ inputs.dry-run && format('-dryrun-{0}', github.run_id) || '' }}
+      cancel-in-progress: false
     outputs:
       catalog-sha256: ${{ steps.build.outputs.catalog-sha256 }}
     steps:
@@ -155,6 +166,7 @@ jobs:
           INSTALLER: ${{ inputs.installer }}
           CHANNEL: ${{ inputs.channel }}
           DRY_RUN: ${{ inputs.dry-run }}
+          SEQUENCE: ${{ inputs.sequence }}
         run: |
           set -euo pipefail
           inputs=$RUNNER_TEMP/catalog-inputs
@@ -166,6 +178,7 @@ jobs:
           printf '%s\n' "$INSTALLER_DATA" >"$inputs/installer-data.json"
           printf '%s\n' "$EVIDENCE" >"$inputs/evidence.json"
           printf '%s\n' "$INSTALLER" >"$inputs/installer.json"
+          printf '%s' "$SEQUENCE" >"$inputs/sequence"
           {
             git rev-parse HEAD
             openssl version
@@ -183,11 +196,13 @@ jobs:
         run: |
           set -euo pipefail
           inputs=$RUNNER_TEMP/catalog-inputs
+          sequence=$(<"$inputs/sequence")
           python3 scripts/catalog_release.py prepare \
             --channel "$(<"$inputs/channel")" --image "$(<"$inputs/image")" \
             --payload "$inputs/payload.json" --engine "$inputs/engine.json" \
             --installer-data "$inputs/installer-data.json" --evidence "$inputs/evidence.json" \
             --installer "$inputs/installer.json" --verify-remote --check-live --host github-release \
+            ${sequence:+--sequence "$sequence"} \
             --out "$inputs" | tee "$inputs/prepare.log"
           echo "catalog-sha256=$(sed -n 's/^catalog_sha256=//p' "$inputs/prepare.log")" >>"$GITHUB_OUTPUT"
           {

@@ -62,6 +62,11 @@ on:
         type: string
         required: false
         default: fresh-install
+      dry-run:
+        description: Dry-run pipeline call (uses a run-scoped concurrency group on Namespace so dry runs never evict real runs)
+        type: boolean
+        required: false
+        default: false
     outputs:
       result:
         description: pass or fail
@@ -94,6 +99,10 @@ on:
         description: Harness scenarios, comma-separated
         type: string
         default: fresh-install
+      dry-run:
+        description: Dry-run call (uses a run-scoped concurrency group on Namespace so dry runs never evict real runs)
+        type: boolean
+        default: false
 
 permissions: {}
 
@@ -171,7 +180,11 @@ jobs:
     environment: acceptance
     timeout-minutes: 300
     concurrency:
-      group: mac-acceptance-vm
+      # Serialize per lane on Namespace's ephemeral runners (and isolate dry
+      # runs) so an edge or dry-run acceptance job never evicts a pending rc or
+      # stable run, while keeping the legacy mac-acceptance-vm lock for custom
+      # self-hosted hosts across rollouts.
+      group: mac-acceptance-vm${{ needs.guard.outputs.runner == '["namespace-profile-arm64-linux-apple-12x32"]' && format('-{0}', inputs.dry-run && format('dryrun-{0}', github.run_id) || (startsWith(inputs.image-artifact, 'omarchy-mac-edge-') && 'edge' || (contains(inputs.image-artifact, '-rc') && 'rc' || 'stable'))) || '' }}
       cancel-in-progress: false
     permissions:
       contents: read
