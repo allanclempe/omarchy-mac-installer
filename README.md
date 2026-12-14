@@ -2,7 +2,7 @@
 
 A macOS app that installs [Omarchy](https://github.com/omacom/omarchy) on an Apple Silicon Mac, next to macOS. The app is named **Omarchy Installer** and uses the `org.omarchy.installer` identifiers (`Packaging/identity.conf`). It was extracted from [maralcbr/omarchy-mx-mac](https://github.com/maralcbr/omarchy-mx-mac) into [omacom/omarchy-mac-installer](https://github.com/omacom/omarchy-mac-installer); the Git history and attribution are preserved (see [extraction provenance](docs/extraction.md)).
 
-Status: every published installer release is a GitHub pre-release; the current notarized app is [Omarchy Installer 2.4.1](https://github.com/omacom/omarchy-mac-installer/releases/tag/v2.4.1); it is the version the signed stable catalog offers. Newer releases on the [releases page](https://github.com/omacom/omarchy-mac-installer/releases) may be edge-only builds that stable hasn't promoted yet (see [CHANGELOG.md](CHANGELOG.md) for full release notes). Since installer 2.3.14 the app opens on the stable channel by default, which offers Omarchy 4.6. See [Release channels](#release-channels).
+Status: every published installer release is a GitHub pre-release; the current notarized app is [Omarchy Installer 2.4.2](https://github.com/omacom/omarchy-mac-installer/releases/tag/v2.4.2); it is the version the signed stable catalog offers. Newer releases on the [releases page](https://github.com/omacom/omarchy-mac-installer/releases) may be edge-only builds that stable hasn't promoted yet (see [CHANGELOG.md](CHANGELOG.md) for full release notes). Since installer 2.3.14 the app opens on the stable channel by default, which offers Omarchy 4.6. See [Release channels](#release-channels).
 
 Installing Omarchy changes the partition layout of your Mac's internal disk and its boot policy. Read [Before you install](#before-you-install) first.
 
@@ -68,14 +68,14 @@ This installs **Omarchy Installer** into `/Applications` and opens it; continue 
 
 To install from the disk image instead:
 
-1. Download [`Omarchy-Mac-Installer-2.4.1.dmg`](https://github.com/omacom/omarchy-mac-installer/releases/download/v2.4.1/Omarchy-Mac-Installer-2.4.1.dmg) and [`Omarchy-Mac-Installer-2.4.1.dmg.sha256`](https://github.com/omacom/omarchy-mac-installer/releases/download/v2.4.1/Omarchy-Mac-Installer-2.4.1.dmg.sha256) from the [2.4.1 release](https://github.com/omacom/omarchy-mac-installer/releases/tag/v2.4.1). This is the version the stable catalog offers, the same one [omarchy.org](https://omarchy.org/) and Homebrew install. A newer `Omarchy Installer <version>` release on the [releases page](https://github.com/omacom/omarchy-mac-installer/releases) may be an edge-only build; take it only to test edge. Ignore the `catalog-*` and `engine-*` pre-releases: they hold data the app reads, not the app.
+1. Download [`Omarchy-Mac-Installer-2.4.2.dmg`](https://github.com/omacom/omarchy-mac-installer/releases/download/v2.4.2/Omarchy-Mac-Installer-2.4.2.dmg) and [`Omarchy-Mac-Installer-2.4.2.dmg.sha256`](https://github.com/omacom/omarchy-mac-installer/releases/download/v2.4.2/Omarchy-Mac-Installer-2.4.2.dmg.sha256) from the [2.4.2 release](https://github.com/omacom/omarchy-mac-installer/releases/tag/v2.4.2). This is the version the stable catalog offers, the same one [omarchy.org](https://omarchy.org/) and Homebrew install. A newer `Omarchy Installer <version>` release on the [releases page](https://github.com/omacom/omarchy-mac-installer/releases) may be an edge-only build; take it only to test edge. Ignore the `catalog-*` and `engine-*` pre-releases: they hold data the app reads, not the app.
 2. Check the download. From the folder that holds both files:
 
    ```sh
-   shasum -a 256 -c Omarchy-Mac-Installer-2.4.1.dmg.sha256
+   shasum -a 256 -c Omarchy-Mac-Installer-2.4.2.dmg.sha256
    ```
 
-   Each release's notes also give the digest; for 2.4.1 it is `727b9bb7f7d3d4d97b7aa2163ba678b9000c3973ae52ee89409636761fa8ccca`.
+   Each release's notes also give the digest; for 2.4.2 it is `266721113ecb86dad7fa2e4109f788352b2518148c1441d7a9eb3e8533390248`.
 3. Open the disk image and move **Omarchy Installer** to `/Applications`. The disk image holds the app and an `/Applications` link.
 4. Open the app. It checks the Mac model, macOS version, power, FileVault and free disk space, then shows the plan. Choose the disk size, tick the backup box, click **Install**, and enter your macOS administrator account and password when asked. Allow the app to add its helper if macOS asks. The helper shows up under Login Items in System Settings.
 5. Keep the Mac awake and plugged in until the app says the first stage is done. Then follow the on-screen **Finish setup** steps in Recovery (see [What the installer does](#what-the-installer-does)).
