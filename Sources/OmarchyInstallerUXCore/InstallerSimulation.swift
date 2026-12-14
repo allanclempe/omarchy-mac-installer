@@ -93,7 +93,7 @@
       case .modelNotOnChannel:
         "The test channel's signed catalog lists other Macs only. Its channel label says Not available for this Mac, and Continue names this Mac and the models the channel supports."
       case .skippedRecoveryAccount:
-        "Recovery finished but the optional recovery account was skipped. The page says Omarchy is already installed with an Optional note. Installation → Set Up Recovery Password… shows the Recovery steps with Shut down, which shows the simulated shutdown message, and Cancel returns."
+        "Recovery finished but the optional recovery account was skipped. The page says Omarchy is already installed without an inline recovery-password note. Installation → Set Up Recovery Password… shows the Recovery steps with Shut down, which shows the simulated shutdown message, and Cancel returns."
       case .startedRecoveryAccount:
         "Recovery finished and a recovery account was started but never authorized. The page says Omarchy is already installed with an Optional note about finishing it. Installation → Finish Recovery Password… shows the resume and authorize steps with Shut down, and Cancel returns."
       case .channelUnreachable:

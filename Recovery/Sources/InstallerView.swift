@@ -25,13 +25,16 @@ final class InstallerView: NSViewController, NSTextFieldDelegate, NSMenuItemVali
   private var skipButton: NSButton?
   private var issueShowing = false
   private var issueRepair = false
+  private var detailsCoordinator = DetailsSheetCoordinator()
+  private var suppressIssueRestore = false
   private let sheets = SheetPresenter()
   private var authorizationMessage: NSTextField?
   private var authorizationField: NSSecureTextField?
   private var cancelRepairButton: NSButton?
+  private var detailsSheet: RecoverySheet?
   private var detailsViewer: LogTextView?
   private var copyButton: NSButton?
-  private var copyingLog = false
+  private var detailsDoneButton: NSButton?
   /// Modifiers held in the key window; they pick the finished screen's action.
   private var heldModifiers: NSEvent.ModifierFlags = []
   private var modifierMonitor: Any?
@@ -42,9 +45,32 @@ final class InstallerView: NSViewController, NSTextFieldDelegate, NSMenuItemVali
     model.onChange = { [weak self] in self?.refresh() }
     log.onChange = { [weak self] in self?.refresh() }
     sheets.onDismiss = { [weak self] in
-      self?.detailsViewer = nil
-      self?.copyButton = nil
-      self?.refresh()
+      guard let self else { return }
+      self.detailsSheet = nil
+      self.detailsViewer = nil
+      self.copyButton = nil
+      self.detailsDoneButton = nil
+      if self.detailsCoordinator.detailsShowing {
+        let outcome = self.detailsCoordinator.didDismissDetails(
+          hasPendingIssue: self.model.environmentIssue != nil,
+          hasPendingFailure: self.model.failure != nil)
+        if case .restoreRepairIssue(let issue) = outcome {
+          self.model.environmentIssue = issue
+          return
+        }
+      } else if self.sheets.active == nil {
+        self.issueShowing = false
+        self.issueRepair = false
+        if !self.suppressIssueRestore,
+          let issue = self.detailsCoordinator.takeSuspendedRepairIssueIfUnblocked(
+            hasPendingIssue: self.model.environmentIssue != nil,
+            hasPendingFailure: self.model.failure != nil)
+        {
+          self.model.environmentIssue = issue
+          return
+        }
+      }
+      self.refresh()
     }
   }
 
@@ -226,8 +252,9 @@ final class InstallerView: NSViewController, NSTextFieldDelegate, NSMenuItemVali
     ] where value.isEmpty && field?.stringValue.isEmpty == false {
       field?.stringValue = ""
     }
-    copyButton?.title = copyingLog ? "Copying…" : "Copy Log"
-    copyButton?.isEnabled = !copyingLog
+    copyButton?.title = detailsCoordinator.copyingLog ? "Copying…" : "Copy Log"
+    copyButton?.isEnabled = !detailsCoordinator.copyingLog
+    detailsDoneButton?.isEnabled = detailsCoordinator.canDismissDetails
     detailsViewer?.update(
       text: log.text.isEmpty ? model.operations.joined(separator: "\n") : log.text)
     if (model.environmentIssue != nil || model.failure != nil) && !issueShowing
@@ -614,18 +641,30 @@ final class InstallerView: NSViewController, NSTextFieldDelegate, NSMenuItemVali
 
   private func closePanel() { sheets.close() }
 
-  /// Utilities → Show Details. A failure sheet gives way to the details, as
-  /// its own Show details button once did; any other sheet keeps it disabled.
+  /// Utilities → Show Details. Failure sheets give way to the log; pairing and
+  /// startup-disk repair sheets return once the log closes.
   @objc func showDetails(_ sender: Any?) {
     guard canShowDetails else { return }
+    let suspendedIssue = detailsCoordinator.beginPresentingDetails(
+      from: model.environmentIssue, isRepair: issueShowing && issueRepair)
+    suppressIssueRestore = true
     if issueShowing { issueCancelPressed() }
-    presentDetails()
+    suppressIssueRestore = false
+    let shown = presentDetails()
+    if let restoreIssue = detailsCoordinator.finishPresentingDetails(
+      shown: shown, suspendedIssue: suspendedIssue),
+      model.environmentIssue == nil, model.failure == nil
+    {
+      model.environmentIssue = restoreIssue
+    }
   }
 
   private var canShowDetails: Bool {
-    // There is nothing to show before the first attempt has logged anything.
-    guard model.stage != .welcome || !log.text.isEmpty else { return false }
-    return sheets.active == nil || (issueShowing && !issueRepair)
+    DetailsSheetCoordinator.canShowDetails(
+      isWelcome: model.stage == .welcome,
+      hasLogOutput: !log.text.isEmpty,
+      hasActiveSheet: sheets.active != nil,
+      issueShowing: issueShowing)
   }
 
   func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
@@ -637,7 +676,19 @@ final class InstallerView: NSViewController, NSTextFieldDelegate, NSMenuItemVali
     }
   }
 
-  private func presentDetails() {
+  private var detailsMessage: String {
+    var text =
+      "Boot security is reduced only for this Omarchy installation. Your macOS security settings are unchanged."
+    if log.truncated {
+      text += " Showing recent output. Copy Log includes this attempt’s full log."
+    }
+    if let error = detailsCoordinator.copyError {
+      text += "\nCould not copy the log: \(error)"
+    }
+    return text
+  }
+
+  @discardableResult private func presentDetails() -> Bool {
     let viewer = LogTextView(
       text: log.text.isEmpty ? model.operations.joined(separator: "\n") : log.text)
     viewer.translatesAutoresizingMaskIntoConstraints = false
@@ -649,40 +700,53 @@ final class InstallerView: NSViewController, NSTextFieldDelegate, NSMenuItemVali
     let done = RecoveryPrimaryButton(
       title: "Done", target: self, action: #selector(donePanelPressed), compact: true)
     done.keyEquivalent = "\r"
+    detailsDoneButton = done
     let panel = RecoverySheet(
       title: "Installation details",
-      message:
-        "Boot security is reduced only for this Omarchy installation. Your macOS security settings are unchanged."
-        + (log.truncated
-          ? " Showing recent output. Copy Log includes this attempt’s full log." : ""),
+      message: detailsMessage,
       width: 550, body: viewer,
       bodyHeight: RecoveryWindowLayout.detailsLogHeight(
         windowHeight: view.window?.frame.height ?? RecoveryWindowLayout.compactHeight),
       buttons: [copy, done])
-    present(panel)
+    detailsSheet = panel
+    let shown = present(panel)
+    if !shown {
+      detailsSheet = nil
+      detailsViewer = nil
+      copyButton = nil
+      detailsDoneButton = nil
+    }
+    return shown
   }
 
   @objc private func copyLogPressed() {
-    guard !copyingLog else { return }
-    copyingLog = true
+    guard detailsCoordinator.startCopyLog() else { return }
+    detailsSheet?.updateMessage(detailsMessage)
     refresh()
     DispatchQueue.global(qos: .userInitiated).async { [weak self] in
       guard let self else { return }
       let result = Result { try self.log.fullText() }
       DispatchQueue.main.async {
-        self.copyingLog = false
-        self.refresh()
+        let errorMessage: String?
         switch result {
         case .success(let text):
           NSPasteboard.general.clearContents()
-          NSPasteboard.general.setString(text, forType: .string)
-        case .failure(let error): self.model.failure = error.localizedDescription
+          errorMessage =
+            NSPasteboard.general.setString(text, forType: .string)
+            ? nil : "The clipboard could not be updated."
+        case .failure(let error):
+          errorMessage = error.localizedDescription
         }
+        if self.detailsCoordinator.finishCopyLog(error: errorMessage) {
+          self.detailsSheet?.updateMessage(self.detailsMessage)
+        }
+        self.refresh()
       }
     }
   }
 
   @objc private func donePanelPressed() {
+    guard detailsCoordinator.canDismissDetails else { return }
     model.previewNotice = nil
     closePanel()
   }
@@ -710,14 +774,18 @@ final class InstallerView: NSViewController, NSTextFieldDelegate, NSMenuItemVali
       title: issue?.title ?? "Setup could not finish",
       message: issue?.message(
         volumePath: RecoveryActions.volume.path,
+        volumeName: RecoveryActions.volumeName,
         systemUUID: RecoveryActions.systemUUID,
         hasSetupLauncher: RecoveryActions.hasVerifiedSetupLauncher) ?? model.failure ?? "",
       width: 460, body: NSView(), bodyHeight: 0, buttons: buttons)
     issueShowing = present(panel)
+    if !issueShowing { issueRepair = false }
   }
 
   @objc private func issueRepairPressed() {
     issueShowing = false
+    issueRepair = false
+    detailsCoordinator.clearSuspendedRepairIssue()
     model.environmentIssue = nil
     model.failure = nil
     closePanel()
@@ -726,6 +794,7 @@ final class InstallerView: NSViewController, NSTextFieldDelegate, NSMenuItemVali
 
   @objc private func issueCancelPressed() {
     issueShowing = false
+    issueRepair = false
     model.environmentIssue = nil
     model.failure = nil
     closePanel()

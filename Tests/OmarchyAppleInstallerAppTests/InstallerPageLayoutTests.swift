@@ -1,6 +1,8 @@
 #if os(macOS)
   import AppKit
+  import OmarchyAppleInstallerTrustCore
   import OmarchyInstallerUXCore
+  import RecoveryAccountCore
   import SwiftUI
   import XCTest
   @testable import OmarchyAppleInstallerApp
@@ -126,6 +128,40 @@
       XCTAssertGreaterThan(host.fittingSize.height, 120)
     }
 
+    func testExistingInstallPanelOmitsInlineNoteWhenRecoveryAccountWasSkipped() async {
+      let target = RecoveryAccountTarget(
+        volumeName: "Omarchy",
+        systemUUID: "11111111-1111-4111-8111-111111111111",
+        dataUUID: "22222222-2222-4222-8222-222222222222",
+        groupUUID: "33333333-3333-4333-8333-333333333333",
+        prebootUUID: "44444444-4444-4444-8444-444444444444")
+
+      let skipped = InstallerSession(
+        environment: MockExistingInstallEnvironment(
+          accountReply: RecoveryAccountReply(
+            ticket: "skipped-ticket", target: target, accountDeferred: true)))
+      await skipped.inspect()
+      XCTAssertTrue(skipped.recoveryAccountDeferred)
+      XCTAssertFalse(skipped.recoveryAccountStarted)
+      XCTAssertTrue(skipped.canSetUpRecoveryAccount)
+      XCTAssertNil(OnePageInstallerView.existingInstallRecoveryNote(for: skipped))
+
+      let startedRecord = RecoveryAccountRecord(
+        target: target, username: "omarchy-owner",
+        generatedUID: "55555555-5555-4555-8555-555555555555", phase: "awaiting-ownership")
+      let started = InstallerSession(
+        environment: MockExistingInstallEnvironment(
+          accountReply: RecoveryAccountReply(
+            ticket: "started-ticket", target: target, record: startedRecord,
+            accountDeferred: true)))
+      await started.inspect()
+      XCTAssertTrue(started.recoveryAccountDeferred)
+      XCTAssertTrue(started.recoveryAccountStarted)
+      XCTAssertEqual(
+        OnePageInstallerView.existingInstallRecoveryNote(for: started),
+        PlainLanguage.recoveryAccountStartedNote)
+    }
+
     private func hostLayout(
       contentAlignment: Alignment,
       rowCount: Int
@@ -180,5 +216,66 @@
         try XCTUnwrap(footerFrame, "Footer was not laid out")
       )
     }
+  }
+
+  private final class MockExistingInstallEnvironment: InstallerEnvironment, @unchecked Sendable {
+    private let accountReply: RecoveryAccountReply
+
+    init(accountReply: RecoveryAccountReply) {
+      self.accountReply = accountReply
+    }
+
+    var installationBlocked: Bool { false }
+    var engineSupported: Bool { true }
+    var hasApprovedPlan: Bool { false }
+    var helperStatus: HelperDisplay { HelperDisplay(status: .current, canInstall: true) }
+    var payloadPrefetchState: PayloadPrefetchState { .idle }
+
+    func inspectRecoveryAccount() async throws -> RecoveryAccountReply? { accountReply }
+
+    func inspect() async throws -> HostDisplay {
+      HostDisplay(
+        chipAndSpace: "Apple M2 · 133 GB free",
+        supported: true,
+        existingInstalls: [
+          ExistingInstallDisplay(sourceIdentifier: "disk0s3", sizeDescription: "89 GB")
+        ])
+    }
+
+    func preparePlan(
+      omarchyBytes: UInt64?,
+      progress: @escaping @Sendable (AssetProgressUpdate) -> Void
+    ) async throws -> PlanPreparationDisplay {
+      .existingInstallChoice([
+        ExistingInstallDisplay(sourceIdentifier: "disk0s3", sizeDescription: "89 GB")
+      ])
+    }
+
+    func approve() throws {}
+    func discardApproval() {}
+    func refreshHelperStatus() -> HelperDisplay {
+      HelperDisplay(status: .current, canInstall: true)
+    }
+    func probeHelperStatus() async -> HelperDisplay {
+      HelperDisplay(status: .current, canInstall: true)
+    }
+    func ensureHelper(
+      _ authorization: MachineOwnerAuthorization, reenablingSwitchedOff: Bool
+    ) async throws {}
+    func execute(
+      operation: InstallOperationKind,
+      authorization: MachineOwnerAuthorization,
+      encryptLinuxDisk: Bool,
+      journal: @escaping @Sendable (Data) -> Void
+    ) async throws -> CompletionDisplay {
+      fatalError("execute should not be called for an existing installation")
+    }
+    func prefetchPayload(
+      progress: @escaping @Sendable (PayloadPrefetchState) -> Void
+    ) async throws {}
+    func waitUntilPayloadVerified() async throws {}
+    func cancelPayloadPrefetch() {}
+    func restartPayloadPrefetch() {}
+    func channelAvailability() async -> [ReleaseChannel: ReleaseChannelAvailability] { [:] }
   }
 #endif

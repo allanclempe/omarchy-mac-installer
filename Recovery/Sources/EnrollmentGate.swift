@@ -19,11 +19,14 @@ enum EnrollmentGateIssue: String, Error, Identifiable, LocalizedError {
     }
   }
   var message: String {
-    message(volumePath: "/Volumes/Omarchy", systemUUID: "", hasSetupLauncher: false)
+    message(
+      volumePath: "/Volumes/Omarchy", volumeName: "Omarchy", systemUUID: "",
+      hasSetupLauncher: false)
   }
 
   func message(
-    volumePath: String, systemUUID: String = "", hasSetupLauncher: Bool = false
+    volumePath: String, volumeName: String = "", systemUUID: String = "",
+    hasSetupLauncher: Bool = false
   ) -> String {
     switch self {
     case .notRecovery:
@@ -41,16 +44,26 @@ enum EnrollmentGateIssue: String, Error, Identifiable, LocalizedError {
     case .optionsRecoveryRequired:
       let primaryCommand = EnrollmentGate.manualSetupCommand(
         volumePath: volumePath, hasSetupLauncher: hasSetupLauncher)
+      if EnrollmentGate.usesSimpleVolumeMount(volumePath: volumePath, volumeName: volumeName) {
+        let mountTarget = EnrollmentGate.shellQuote(volumeName)
+        let duplicateGuidance =
+          systemUUID.isEmpty
+          ? "If another drive or volume is also named \(volumeName), disconnect it first."
+          : "If another drive or volume is also named \(volumeName), disconnect it first or open Utilities → Show Details for this volume’s UUID mount commands."
+        return
+          "Omarchy is already set as the startup disk, but this Recovery is not Omarchy’s paired power-button Recovery (1TR). Shut down, wait about 20 seconds until your Mac is completely off, then hold the power button continuously until Startup Options appears. Choose Options (not Omarchy), click Continue, open Utilities → Terminal, and run:\n\n\(primaryCommand)\n\nIf it isn’t mounted yet, mount it first and run that command again:\ndiskutil mount \(mountTarget)\n\n\(duplicateGuidance)"
+      }
       guard !systemUUID.isEmpty else {
         return
           "Omarchy is already set as the startup disk, but this Recovery is not Omarchy’s paired power-button Recovery (1TR). Shut down, wait about 20 seconds until your Mac is completely off, then hold the power button continuously until Startup Options appears. Choose Options (not Omarchy), click Continue, open Utilities → Terminal, and run:\n\n\(primaryCommand)"
       }
+      let uuidArg = EnrollmentGate.shellQuote(systemUUID)
       let relativeCommand =
         hasSetupLauncher
         ? "./setup"
         : "'./Omarchy Installer.app/Contents/MacOS/OmarchyRecovery'"
       return
-        "Omarchy is already set as the startup disk, but this Recovery is not Omarchy’s paired power-button Recovery (1TR). Shut down, wait about 20 seconds until your Mac is completely off, then hold the power button continuously until Startup Options appears. Choose Options (not Omarchy), click Continue, open Utilities → Terminal, and first verify Omarchy’s mount point:\n\ndiskutil mount \(systemUUID)\ndiskutil info \(systemUUID) | grep \"Mount Point\"\n\nIf Mount Point is \(volumePath), run:\n\(primaryCommand)\n\nIf Mount Point is different, cd into that Mount Point and run:\n\(relativeCommand)"
+        "Omarchy is already set as the startup disk, but this Recovery is not Omarchy’s paired power-button Recovery (1TR). Shut down, wait about 20 seconds until your Mac is completely off, then hold the power button continuously until Startup Options appears. Choose Options (not Omarchy), click Continue, open Utilities → Terminal, and first verify Omarchy’s mount point:\n\ndiskutil mount \(uuidArg)\ndiskutil info \(uuidArg) | grep \"Mount Point\"\n\nIf Mount Point is \(volumePath), run:\n\(primaryCommand)\n\nIf Mount Point is different, cd into that Mount Point and run:\n\(relativeCommand)"
     case .cannotVerify:
       return
         "Aurora could not confirm that this is Omarchy’s paired power-button Recovery. No installation changes have been made. Restart into that Recovery and try again."
@@ -139,6 +152,71 @@ enum EnrollmentGate {
     return lines.isEmpty ? "no environment/pairing fields" : lines.joined(separator: ", ")
   }
 
+  /// Non-secret diagnostic record appended to the Recovery installer log on
+  /// preflight rejection, always preserving volume path, `systemUUID`, and
+  /// UUID-based mount commands for `.optionsRecoveryRequired`.
+  static func diagnosticLogLine(
+    policy: String, targetIsDefault: Bool?, issue: EnrollmentGateIssue,
+    volumePath: String, volumeName: String, systemUUID: String, hasSetupLauncher: Bool
+  ) -> String {
+    let summary = diagnosticSummary(policy: policy)
+    let defaultState = targetIsDefault.map(String.init(describing:)) ?? "unknown"
+    let detail = issue.message(
+      volumePath: volumePath, volumeName: volumeName, systemUUID: systemUUID,
+      hasSetupLauncher: hasSetupLauncher)
+    var line =
+      "Recovery environment rejected (\(summary), targetIsDefault=\(defaultState), volume=\(volumePath), systemUUID=\(systemUUID)): \(issue.title). \(detail)"
+    if issue == .optionsRecoveryRequired, !systemUUID.isEmpty,
+      usesSimpleVolumeMount(volumePath: volumePath, volumeName: volumeName)
+    {
+      let uuidArg = shellQuote(systemUUID)
+      line +=
+        " UUID mount fallback: diskutil mount \(uuidArg) && diskutil info \(uuidArg) | grep \"Mount Point\""
+    }
+    return line
+  }
+
+  static func usesSimpleVolumeMount(volumePath: String, volumeName: String) -> Bool {
+    isSafeSimpleVolumeName(volumeName)
+      && volumePath.utf8.elementsEqual("/Volumes/\(volumeName)".utf8)
+  }
+
+  private static func asciiLowercased(_ value: String) -> [UInt8] {
+    value.utf8.map { byte in
+      byte >= UInt8(ascii: "A") && byte <= UInt8(ascii: "Z") ? byte + 32 : byte
+    }
+  }
+
+  /// Returns true only when `name` is unambiguously interpreted by
+  /// `diskutil mount <name>` as a volume name rather than a flag, reserved
+  /// option keyword, path, BSD device identifier, or UUID.
+  static func isSafeSimpleVolumeName(_ name: String) -> Bool {
+    let bytes = asciiLowercased(name)
+    guard !bytes.isEmpty,
+      bytes[0] != UInt8(ascii: "-"),
+      !bytes.contains(UInt8(ascii: "/")),
+      name.unicodeScalars.allSatisfy({ !CharacterSet.controlCharacters.contains($0) })
+    else { return false }
+    if bytes == Array("readonly".utf8) || bytes == Array("nobrowse".utf8) { return false }
+    if UUID(uuidString: name) != nil { return false }
+    let diskPrefix = Array("disk".utf8)
+    let rdiskPrefix = Array("rdisk".utf8)
+    let digitIndex: Int?
+    if bytes.starts(with: rdiskPrefix) {
+      digitIndex = rdiskPrefix.count
+    } else if bytes.starts(with: diskPrefix) {
+      digitIndex = diskPrefix.count
+    } else {
+      digitIndex = nil
+    }
+    if let index = digitIndex, index < bytes.count,
+      bytes[index] >= UInt8(ascii: "0") && bytes[index] <= UInt8(ascii: "9")
+    {
+      return false
+    }
+    return true
+  }
+
   /// Verifies that `<volume>/setup` is an executable, non-group/world-writable
   /// regular file owned by root or the current user (never a symlink, FIFO, or
   /// directory) containing the exact Omarchy Recovery launcher.
@@ -176,14 +254,27 @@ enum EnrollmentGate {
       hasSetupLauncher
       ? "\(volumePath)/setup"
       : "\(volumePath)/Omarchy Installer.app/Contents/MacOS/OmarchyRecovery"
+    return shellQuote(path)
+  }
+
+  static func shellQuote(_ value: String) -> String {
     let safe =
-      !path.isEmpty
-      && path.unicodeScalars.allSatisfy {
+      !value.isEmpty
+      && value.unicodeScalars.allSatisfy {
         ("a"..."z").contains($0) || ("A"..."Z").contains($0) || ("0"..."9").contains($0)
           || $0 == "/" || $0 == "_" || $0 == "." || $0 == "-"
       }
-    if safe { return path }
-    return "'" + path.replacingOccurrences(of: "'", with: "'\\''") + "'"
+    if safe { return value }
+    var quoted = "'"
+    for scalar in value.unicodeScalars {
+      if scalar == "'" {
+        quoted += "'\\''"
+      } else {
+        quoted.unicodeScalars.append(scalar)
+      }
+    }
+    quoted += "'"
+    return quoted
   }
 }
 

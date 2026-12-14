@@ -72,13 +72,11 @@ enum RecoveryActions {
       } else {
         targetIsDefault = nil
       }
-      let summary = EnrollmentGate.diagnosticSummary(policy: policy)
-      let defaultState = targetIsDefault.map(String.init(describing:)) ?? "unknown"
-      let detail = issue.message(
-        volumePath: volume.path, systemUUID: systemUUID,
-        hasSetupLauncher: hasVerifiedSetupLauncher)
       InstallerLog.shared.append(
-        "Recovery environment rejected (\(summary), targetIsDefault=\(defaultState)): \(issue.title). \(detail)"
+        EnrollmentGate.diagnosticLogLine(
+          policy: policy, targetIsDefault: targetIsDefault, issue: issue,
+          volumePath: volume.path, volumeName: volumeName, systemUUID: systemUUID,
+          hasSetupLauncher: hasVerifiedSetupLauncher)
       )
       throw issue
     }
@@ -898,8 +896,8 @@ extension RecoveryActions {
     guard let executable = Bundle.main.executableURL else {
       throw InstallConfigurationError.invalid
     }
-    // Single-quote the runtime path; volume names may contain shell metacharacters.
-    let command = "'" + executable.path.replacingOccurrences(of: "'", with: "'\\''") + "'"
+    // Quote the runtime path at scalar granularity; volume names may contain shell metacharacters.
+    let command = EnrollmentGate.shellQuote(executable.path)
     let script =
       "#!/bin/sh\nif [ \"$#\" -eq 0 ]; then\n  exec \(command)\nfi\nexec \(command) --aura-command \"$@\"\n"
     let persistent = volume.appendingPathComponent("aura")

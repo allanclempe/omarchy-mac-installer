@@ -50,6 +50,7 @@ final class InstallerModel {
     if let issue = error as? EnrollmentGateIssue {
       return issue.message(
         volumePath: RecoveryActions.volume.path,
+        volumeName: RecoveryActions.volumeName,
         systemUUID: RecoveryActions.systemUUID,
         hasSetupLauncher: RecoveryActions.hasVerifiedSetupLauncher)
     }

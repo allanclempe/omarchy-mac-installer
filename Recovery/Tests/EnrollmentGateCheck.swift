@@ -52,33 +52,143 @@ import Foundation
       EnrollmentGateIssue.wrongPair.repairButtonTitle == "Set Startup Disk and Shut Down")
     let verifiedOptionsMessage = EnrollmentGateIssue.optionsRecoveryRequired.message(
       volumePath: "/Volumes/Omarchy",
+      volumeName: "Omarchy",
       systemUUID: "11111111-1111-4111-8111-111111111111",
       hasSetupLauncher: true)
     precondition(verifiedOptionsMessage.contains("Choose Options (not Omarchy)"))
-    let mountIdx = verifiedOptionsMessage.range(
-      of: "diskutil mount 11111111-1111-4111-8111-111111111111")!.lowerBound
-    let infoIdx = verifiedOptionsMessage.range(
-      of: "diskutil info 11111111-1111-4111-8111-111111111111 | grep \"Mount Point\"")!.lowerBound
     let cmdIdx = verifiedOptionsMessage.range(of: "/Volumes/Omarchy/setup")!.lowerBound
-    precondition(mountIdx < infoIdx && infoIdx < cmdIdx)
-    precondition(verifiedOptionsMessage.contains("If Mount Point is /Volumes/Omarchy"))
+    let mountIdx = verifiedOptionsMessage.range(of: "diskutil mount Omarchy")!.lowerBound
+    precondition(cmdIdx < mountIdx)
+    precondition(!verifiedOptionsMessage.contains("11111111-1111-4111-8111-111111111111"))
     precondition(
       verifiedOptionsMessage.contains(
+        "If another drive or volume is also named Omarchy, disconnect it first or open Utilities → Show Details for this volume’s UUID mount commands."
+      ))
+
+    // Without a systemUUID, duplicate-volume guidance does not promise UUID commands in Show Details.
+    let noUUIDSimpleMessage = EnrollmentGateIssue.optionsRecoveryRequired.message(
+      volumePath: "/Volumes/Omarchy",
+      volumeName: "Omarchy",
+      systemUUID: "",
+      hasSetupLauncher: true)
+    precondition(
+      noUUIDSimpleMessage.contains(
+        "If another drive or volume is also named Omarchy, disconnect it first."))
+    precondition(!noUUIDSimpleMessage.contains("Show Details"))
+
+    // Diagnostic log always retains systemUUID, actual volume path, and UUID mount fallback.
+    let logLine = EnrollmentGate.diagnosticLogLine(
+      policy: "OS Type: ordinary recoveryOS\nOS Pairing Status: Not Paired",
+      targetIsDefault: true,
+      issue: .optionsRecoveryRequired,
+      volumePath: "/Volumes/Omarchy",
+      volumeName: "Omarchy",
+      systemUUID: "11111111-1111-4111-8111-111111111111",
+      hasSetupLauncher: true)
+    precondition(logLine.contains("volume=/Volumes/Omarchy"))
+    precondition(logLine.contains("systemUUID=11111111-1111-4111-8111-111111111111"))
+    precondition(
+      logLine.contains(
+        "diskutil mount 11111111-1111-4111-8111-111111111111 && diskutil info 11111111-1111-4111-8111-111111111111 | grep \"Mount Point\""
+      ))
+    // Even if a volume name embeds the UUID, the diagnostic log still appends the UUID mount fallback.
+    let uuidNamedLog = EnrollmentGate.diagnosticLogLine(
+      policy: "OS Type: ordinary recoveryOS\nOS Pairing Status: Not Paired",
+      targetIsDefault: true,
+      issue: .optionsRecoveryRequired,
+      volumePath: "/Volumes/Backup-11111111-1111-4111-8111-111111111111",
+      volumeName: "Backup-11111111-1111-4111-8111-111111111111",
+      systemUUID: "11111111-1111-4111-8111-111111111111",
+      hasSetupLauncher: true)
+    precondition(
+      uuidNamedLog.contains(
+        "UUID mount fallback: diskutil mount 11111111-1111-4111-8111-111111111111 && diskutil info 11111111-1111-4111-8111-111111111111 | grep \"Mount Point\""
+      ))
+
+    // Custom volume names matching /Volumes/<name> keep the short flow with scalar-exact shell quoting,
+    // including apostrophes followed by Unicode combining marks.
+    let quotedOptionsMessage = EnrollmentGateIssue.optionsRecoveryRequired.message(
+      volumePath: "/Volumes/A'B",
+      volumeName: "A'B",
+      systemUUID: "11111111-1111-4111-8111-111111111111",
+      hasSetupLauncher: true)
+    precondition(quotedOptionsMessage.contains("'/Volumes/A'\\''B/setup'"))
+    precondition(quotedOptionsMessage.contains("diskutil mount 'A'\\''B'"))
+    precondition(!quotedOptionsMessage.contains("11111111-1111-4111-8111-111111111111"))
+
+    for combining in ["\u{0301}", "\u{0308}"] {
+      let input = "A'\(combining)B"
+      let expected = "'A'\\''\(combining)B'"
+      precondition(
+        Array(EnrollmentGate.shellQuote(input).utf8) == Array(expected.utf8),
+        "Combining mark broke ASCII apostrophe shell quoting")
+    }
+
+    // Suffixed/colliding mount points or ambiguous diskutil operands fall back to UUID verification.
+    let collidingOptionsMessage = EnrollmentGateIssue.optionsRecoveryRequired.message(
+      volumePath: "/Volumes/Omarchy 1",
+      volumeName: "Omarchy",
+      systemUUID: "11111111-1111-4111-8111-111111111111",
+      hasSetupLauncher: true)
+    let uuidMountIdx = collidingOptionsMessage.range(
+      of: "diskutil mount 11111111-1111-4111-8111-111111111111")!.lowerBound
+    let uuidInfoIdx = collidingOptionsMessage.range(
+      of: "diskutil info 11111111-1111-4111-8111-111111111111 | grep \"Mount Point\"")!.lowerBound
+    let uuidCmdIdx = collidingOptionsMessage.range(of: "'/Volumes/Omarchy 1/setup'")!.lowerBound
+    precondition(uuidMountIdx < uuidInfoIdx && uuidInfoIdx < uuidCmdIdx)
+    precondition(collidingOptionsMessage.contains("If Mount Point is /Volumes/Omarchy 1"))
+    precondition(
+      collidingOptionsMessage.contains(
         "If Mount Point is different, cd into that Mount Point and run:\n./setup"))
+
+    for unsafeName in [
+      "-weird", "-\u{0301}weird", "a/b", "bad\nname", "readOnly", "nobrowse", "NOBROWSE",
+      "disk1s9", "rdisk0s1", "DISK3", "22222222-2222-4222-8222-222222222222",
+    ] {
+      precondition(!EnrollmentGate.isSafeSimpleVolumeName(unsafeName), unsafeName)
+      let fallbackMessage = EnrollmentGateIssue.optionsRecoveryRequired.message(
+        volumePath: "/Volumes/\(unsafeName)",
+        volumeName: unsafeName,
+        systemUUID: "11111111-1111-4111-8111-111111111111",
+        hasSetupLauncher: true)
+      precondition(
+        fallbackMessage.contains("diskutil mount 11111111-1111-4111-8111-111111111111"),
+        unsafeName)
+    }
+    // Canonically equivalent but byte-distinct NFC vs NFD mount path falls back to UUID verification.
+    let nfdFallback = EnrollmentGateIssue.optionsRecoveryRequired.message(
+      volumePath: "/Volumes/Cafe\u{0301}",
+      volumeName: "Caf\u{00E9}",
+      systemUUID: "11111111-1111-4111-8111-111111111111",
+      hasSetupLauncher: true)
+    precondition(nfdFallback.contains("diskutil mount 11111111-1111-4111-8111-111111111111"))
 
     // When the launcher fails verification, the message must NEVER direct the
     // user to run `setup` (neither primary nor remount fallback).
-    let unverifiedOptionsMessage = EnrollmentGateIssue.optionsRecoveryRequired.message(
+    let unverifiedSimpleMessage = EnrollmentGateIssue.optionsRecoveryRequired.message(
       volumePath: "/Volumes/Omarchy",
+      volumeName: "Omarchy",
       systemUUID: "11111111-1111-4111-8111-111111111111",
       hasSetupLauncher: false)
-    precondition(!unverifiedOptionsMessage.contains("/setup"))
-    precondition(!unverifiedOptionsMessage.contains("./setup"))
+    precondition(!unverifiedSimpleMessage.contains("/setup"))
+    precondition(!unverifiedSimpleMessage.contains("./setup"))
     precondition(
-      unverifiedOptionsMessage.contains(
+      unverifiedSimpleMessage.contains(
         "'/Volumes/Omarchy/Omarchy Installer.app/Contents/MacOS/OmarchyRecovery'"))
+    precondition(unverifiedSimpleMessage.contains("diskutil mount Omarchy"))
+
+    let unverifiedCollidingMessage = EnrollmentGateIssue.optionsRecoveryRequired.message(
+      volumePath: "/Volumes/Omarchy 1",
+      volumeName: "Omarchy",
+      systemUUID: "11111111-1111-4111-8111-111111111111",
+      hasSetupLauncher: false)
+    precondition(!unverifiedCollidingMessage.contains("/setup"))
+    precondition(!unverifiedCollidingMessage.contains("./setup"))
     precondition(
-      unverifiedOptionsMessage.contains(
+      unverifiedCollidingMessage.contains(
+        "'/Volumes/Omarchy 1/Omarchy Installer.app/Contents/MacOS/OmarchyRecovery'"))
+    precondition(
+      unverifiedCollidingMessage.contains(
         "If Mount Point is different, cd into that Mount Point and run:\n'./Omarchy Installer.app/Contents/MacOS/OmarchyRecovery'"
       ))
     // Default `.message` fails closed to the bundle executable too.

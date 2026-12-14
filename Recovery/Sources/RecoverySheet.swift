@@ -2,10 +2,14 @@ import AppKit
 
 /// A fixed-size, keyboard-modal AppKit sheet styled like the Recovery window.
 final class RecoverySheet: NSPanel {
+  let messageLabel: NSTextField
+
   init(
     title: String, message: String, width: CGFloat,
     body: NSView, bodyHeight: CGFloat, buttons: [NSButton]
   ) {
+    let explanation = NSTextField(labelWithString: message)
+    self.messageLabel = explanation
     super.init(
       contentRect: NSRect(x: 0, y: 0, width: width, height: 200),
       styleMask: [.titled], backing: .buffered, defer: false)
@@ -36,7 +40,6 @@ final class RecoverySheet: NSPanel {
     heading.translatesAutoresizingMaskIntoConstraints = false
     root.addSubview(heading)
 
-    let explanation = NSTextField(labelWithString: message)
     explanation.font = OmarchyTheme.control
     explanation.textColor = OmarchyTheme.secondaryText
     explanation.lineBreakMode = .byWordWrapping
@@ -76,5 +79,13 @@ final class RecoverySheet: NSPanel {
     ])
     // Size to the wrapped message so short notices stay compact and failures never overflow.
     setContentSize(NSSize(width: width, height: root.fittingSize.height))
+  }
+
+  func updateMessage(_ text: String) {
+    messageLabel.stringValue = text
+    messageLabel.invalidateIntrinsicContentSize()
+    guard let root = contentView else { return }
+    root.layoutSubtreeIfNeeded()
+    setContentSize(NSSize(width: root.fittingSize.width, height: root.fittingSize.height))
   }
 }

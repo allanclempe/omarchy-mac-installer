@@ -25,8 +25,6 @@
 
     public static let existingInstallHeadline = "Omarchy is already installed"
     public static let setUpRecoveryAccount = "Set Up Recovery Password…"
-    public static let recoveryAccountDeferredNote =
-      "Optional: you can set up a recovery password that lets you change Omarchy’s startup settings without your macOS password. To set one up, select Installation → Set Up Recovery Password… from the menu bar."
     public static let recoveryAccountSetupHeadline = "Set up a recovery password"
     public static let finishRecoveryAccount = "Finish Recovery Password…"
     public static let recoveryAccountStartedNote =

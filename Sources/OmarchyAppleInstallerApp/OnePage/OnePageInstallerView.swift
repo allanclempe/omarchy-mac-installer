@@ -581,17 +581,17 @@ struct OnePageInstallerView: View {
       .font(OmarchyTheme.body)
       .foregroundStyle(OmarchyTheme.secondaryText)
       .fixedSize(horizontal: false, vertical: true)
-      if session.recoveryAccountDeferred {
-        Label(
-          session.recoveryAccountStarted
-            ? PlainLanguage.recoveryAccountStartedNote : PlainLanguage.recoveryAccountDeferredNote,
-          systemImage: "info.circle"
-        )
-        .omarchyHelpText()
-        .fixedSize(horizontal: false, vertical: true)
-        .padding(.top, Space.xs)
+      if let note = Self.existingInstallRecoveryNote(for: session) {
+        Label(note, systemImage: "info.circle")
+          .omarchyHelpText()
+          .fixedSize(horizontal: false, vertical: true)
+          .padding(.top, Space.xs)
       }
     }
+  }
+
+  static func existingInstallRecoveryNote(for session: InstallerSession) -> String? {
+    session.recoveryAccountStarted ? PlainLanguage.recoveryAccountStartedNote : nil
   }
 
   /// The tick and its text. Both are inert while a re-plan runs so a tick
