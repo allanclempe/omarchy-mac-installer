@@ -4,6 +4,17 @@ All notable changes to Omarchy Mac Installer are documented in this file.
 Future `vX.Y.Z` app releases automatically pull their matching section from here
 into the GitHub Release notes (`Packaging/release/publish-app`).
 
+## 2.4.2
+
+### Bug Fixes & UX
+
+- **Fix Recovery password-rejection hang & resumed log persistence:** Fixed the PTY teardown deadlock in Stage 2 Recovery when `bputil` rejects a password so Recovery returns immediately to the password prompt instead of hanging, persisted resumed setup logs by safely appending to existing log files, and separated password-rejection text onto a clean line ([omacom/omarchy-mac-installer#309](https://github.com/omacom/omarchy-mac-installer/pull/309)).
+- **Recovery Show Details on pairing/repair alerts, simpler Options prompt & cleaner installed card:** Enabled **Utilities → Show Details** while pairing/startup-disk repair sheets are open (returning to the repair sheet on **Done** and showing Copy Log errors inline without dropping the alert), simplified the **Open Omarchy’s paired Recovery via Options** prompt to lead with `/Volumes/Omarchy/setup` and `diskutil mount Omarchy` while keeping `systemUUID` mount commands in **Show Details** and automatic UUID verification for colliding/ambiguous mount paths, and removed the unstarted `"Optional:"` recovery-password paragraph from the `"Omarchy is already installed"` card while keeping `Installation → Set Up Recovery Password…` in the menu bar ([omacom/omarchy-mac-installer#311](https://github.com/omacom/omarchy-mac-installer/pull/311)).
+
+### Pipeline & CI
+
+- **Per-stage release pipeline concurrency:** Scoped `Mac release pipeline` concurrency per stage (`image`, `acceptance`, `catalog`) instead of locking the entire channel run across pending catalog approval gates, so waiting approvals no longer block fresh builds ([omacom/omarchy-mac-installer#310](https://github.com/omacom/omarchy-mac-installer/pull/310)).
+
 ## 2.4.1
 
 ### Bug Fixes & UX
