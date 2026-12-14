@@ -22,12 +22,12 @@ import Foundation
     rejected.rejection = refused
     precondition(
       rejected.message
-        == "The password for jane was not accepted. Enter it again, or choose Utilities → Show Details.\n\nUse your existing macOS owner’s password to set up Omarchy.",
+        == "The password for jane was not accepted.\nEnter it again, or choose Utilities → Show Details.\n\nUse your existing macOS owner’s password to set up Omarchy.",
       rejected.message)
     target.rejection = refused
     precondition(
       target.message
-        == "The password for jane was not accepted. Enter it again, or choose Utilities → Show Details.",
+        == "The password for jane was not accepted.\nEnter it again, or choose Utilities → Show Details.",
       target.message)
 
     // Repairing the startup disk shuts down; the setup sentence does not apply.
@@ -39,7 +39,7 @@ import Foundation
     repair.rejection = refused
     precondition(
       repair.message
-        == "The password for jane was not accepted. Enter it again, or choose Utilities → Show Details.",
+        == "The password for jane was not accepted.\nEnter it again, or choose Utilities → Show Details.",
       repair.message)
     print(
       "PASS authorization prompt: install, target owner, rejection retry and startup-disk repair copy"

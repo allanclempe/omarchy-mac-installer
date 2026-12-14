@@ -21,7 +21,7 @@ struct AuthorizationPrompt: Equatable {
 
   var message: String {
     if let rejection {
-      var text = rejection + " Enter it again, or choose Utilities → Show Details."
+      var text = rejection + "\nEnter it again, or choose Utilities → Show Details."
       if purpose == .install && macOSOwner {
         text += "\n\nUse your existing macOS owner’s password to set up Omarchy."
       }

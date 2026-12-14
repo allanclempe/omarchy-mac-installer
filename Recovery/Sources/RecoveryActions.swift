@@ -341,17 +341,19 @@ enum RecoveryActions {
     let context = Unmanaged.passUnretained(log).toOpaque()
     let argv = ([executable] + arguments).map { strdup($0) } + [nil]
     defer { for p in argv { if let p { free(p) } } }
-    let result = argv.withUnsafeBufferPointer { pointers in
-      executable.withCString { command in
-        owner.username.withCString { user in
-          password.withCString { secret in
-            aurora_authorized_command_logged(
-              command, pointers.baseAddress, user, secret,
-              { text, context in
-                guard let text, let context else { return }
-                Unmanaged<CommandLog>.fromOpaque(context).takeUnretainedValue().output(
-                  String(cString: text))
-              }, context)
+    let result = withExtendedLifetime(log) {
+      argv.withUnsafeBufferPointer { pointers in
+        executable.withCString { command in
+          owner.username.withCString { user in
+            password.withCString { secret in
+              aurora_authorized_command_logged(
+                command, pointers.baseAddress, user, secret,
+                { text, context in
+                  guard let text, let context else { return }
+                  Unmanaged<CommandLog>.fromOpaque(context).takeUnretainedValue().output(
+                    String(cString: text))
+                }, context)
+            }
           }
         }
       }

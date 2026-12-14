@@ -51,23 +51,22 @@ const char *aurora_authorization_failure(int result)
     }
 }
 
-/* The command refused the password. For bputil, REPEATED_PASSWORD is usually
- * not a second prompt: its "failed to set credential: ... Password rejected"
- * line contains a colon and "password", so it reads as one. Keep this case if
- * the prompt matcher is ever tightened. */
+/* The command refused the password, either by exiting with a known refusal
+ * diagnostic or by prompting for the password a second time. */
 int aurora_authorization_password_rejected(int result)
 {
     return result==REPEATED_PASSWORD || result==PASSWORD_REJECTED;
 }
 
-/* bputil reports LocalAuthentication's refusal with these lines. They are
- * matched in the raw output: redaction would hide them whenever the typed
- * password is a substring of them. */
+/* bputil and kmutil report LocalAuthentication's refusal with these lines.
+ * They are matched in the raw output: redaction would hide them whenever the
+ * typed password is a substring of them. */
 static bool rejection_output(const char *raw, size_t length)
 {
     static const char *const markers[]={
         "password rejected",
         "failed to create acm context with provided username and password",
+        "unable to set credentials, possibly wrong name or password",
     };
     for(size_t m=0;m<sizeof(markers)/sizeof(*markers);m++) {
         size_t size=strlen(markers[m]);
@@ -165,7 +164,7 @@ static int authorization_run_logged(const char *executable, char *const argument
     }
     close(slave);
     int status=0,result=TIMED_OUT;
-    bool exited=false,truncated=false,password_waiting=false;
+    bool exited=false,truncated=false,password_waiting=false,saw_rejection=false;
     unsigned user_sent=0,password_sent=0,confirmation_sent=0;
     char pending[4096]={0}, line[4096]={0}, raw[LOG_LIMIT];
     size_t used=0,raw_used=0;
@@ -201,12 +200,13 @@ static int authorization_run_logged(const char *executable, char *const argument
         memcpy(raw+raw_used,bytes,take);raw_used+=take;
         if(take<(size_t)n)truncated=true;
         output_snapshot(raw,raw_used,password,truncated,output,context);
-        if(exited)continue; /* Drain the final error output before returning. */
         if(used+(size_t)n>=sizeof(pending)) {
             memmove(pending,pending+used/2,used-used/2);used-=used/2;
         }
         for(ssize_t i=0;i<n;i++)pending[used++]=(char)tolower((unsigned char)bytes[i]);
         pending[used]=0;
+        if(!saw_rejection && rejection_output(pending,used))saw_rejection=true;
+        if(exited)continue; /* Drain the final error output before returning. */
         /* Swift's kmutil prints its confirmation with a newline. Inspect the
          * last non-empty line without deleting whitespace from pending: a
          * later read may continue a prompt split at a space or punctuation. */
@@ -214,18 +214,24 @@ static int authorization_run_logged(const char *executable, char *const argument
         while(end && isspace((unsigned char)pending[end-1]))end--;
         size_t start=end;
         while(start && pending[start-1]!='\n' && pending[start-1]!='\r')start--;
-        memcpy(line,pending+start,end-start);line[end-start]=0;
+        size_t line_len=end-start;
+        memcpy(line,pending+start,line_len);line[line_len]=0;
+        /* Only lines ending in ':' (excluding known refusal diagnostics such as
+         * bputil's "failed to set credential: ... Password rejected: ...") are
+         * interactive prompts. Misclassifying a diagnostic line as a repeated
+         * prompt aborts output draining prematurely. */
+        bool prompt_line=line_len>0 && line[line_len-1]==':' && !rejection_output(line,line_len);
         const char *response=NULL;
         if(strstr(line,"[y/n]") || strstr(line,"(y/n)") ||
            strstr(line,"(enter y or n)")) {
             if(!confirm_boot_object) { result=UNEXPECTED_CONFIRMATION;break; }
             if(confirmation_sent++) { result=REPEATED_CONFIRMATION;break; }
             response="y";
-        } else if(strchr(line,':') && strstr(line,"password")) {
+        } else if(prompt_line && strstr(line,"password")) {
             if(password_sent++) { result=REPEATED_PASSWORD;break; }
             password_waiting=true;
             used=0;pending[0]=0;
-        } else if(strchr(line,':') && (strstr(line,"username") || strstr(line,"user name") ||
+        } else if(prompt_line && (strstr(line,"username") || strstr(line,"user name") ||
                   strstr(line,"authorized user"))) {
             /* bputil asks "Authorized user:" before its password prompt. */
             if(user_sent++) { result=REPEATED_USERNAME;break; }
@@ -237,16 +243,21 @@ static int authorization_run_logged(const char *executable, char *const argument
         }
     }
     /* The session belongs exclusively to this launch. Also terminate a helper
-     * holding the PTY after its direct parent has already exited. */
+     * holding the PTY after its direct parent has already exited. Close the
+     * PTY master before waiting: on macOS, an exiting session leader with
+     * unread PTY output blocks inside XNU's ttywait() until the master drains
+     * or closes, and SIGKILL cannot interrupt exit1(). */
     kill(-child,SIGKILL);
-    if(!exited) { kill(child,SIGKILL);while(waitpid(child,&status,0)<0 && errno==EINTR){} }
+    if(!exited)kill(child,SIGKILL);
+    close(master);
+    if(!exited) { while(waitpid(child,&status,0)<0 && errno==EINTR){} }
     output_snapshot(raw,raw_used,password,truncated,output,context);
     /* Only a command that failed can have refused the password. */
-    if(result>0 && rejection_output(raw,raw_used))result=PASSWORD_REJECTED;
+    if(result>0 && (saw_rejection || rejection_output(raw,raw_used)))result=PASSWORD_REJECTED;
     volatile char *wipe=pending;for(size_t i=0;i<sizeof(pending);i++)wipe[i]=0;
     wipe=line;for(size_t i=0;i<sizeof(line);i++)wipe[i]=0;
     wipe=raw;for(size_t i=0;i<raw_used;i++)wipe[i]=0;
-    close(master);return result;
+    return result;
 }
 
 static bool allowed(const char *executable)
