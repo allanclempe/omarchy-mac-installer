@@ -119,6 +119,34 @@
       detect().hasActiveOrUnknownResize
     }
 
+    /// Returns true when process inspection fails, any `diskutil` process has
+    /// unreadable argv (`(diskutil)`), or any mutating `diskutil` command used
+    /// by `prepare_target` (`apfs resizeContainer`, `addPartition`, or
+    /// `apfs updatePreboot`) is currently running.
+    public func hasActiveAPFSPreparationProcess() -> Bool {
+      guard let output = try? runPS() else {
+        return true
+      }
+      let trimmed = output.trimmingCharacters(in: .whitespacesAndNewlines)
+      guard !trimmed.isEmpty else {
+        return true
+      }
+      let entries = Self.parseProcessEntries(output)
+      guard !entries.isEmpty else {
+        return true
+      }
+      for entry in entries {
+        if Self.parseMutatingResizeArguments(entry.arguments) != nil
+          || Self.isMutatingAddPartitionArguments(entry.arguments)
+          || Self.isMutatingUpdatePrebootArguments(entry.arguments)
+          || Self.isUnreadableDiskutilCommand(entry.arguments)
+        {
+          return true
+        }
+      }
+      return false
+    }
+
     private static func isUnreadableDiskutilCommand(_ commandLine: String) -> Bool {
       commandLine.trimmingCharacters(in: .whitespaces) == "(diskutil)"
     }
@@ -199,6 +227,38 @@
         targetBytes = nil
       }
       return (storeIdentifier, targetBytes)
+    }
+
+    /// Matches tokenized argv of a mutating `diskutil [quiet] addPartition`
+    /// invocation.
+    public static func isMutatingAddPartitionArguments(_ commandLine: String) -> Bool {
+      let tokens = commandLine.split(whereSeparator: \.isWhitespace).map(String.init)
+      guard tokens.count >= 2 else { return false }
+      let executableName = tokens[0].split(separator: "/").last.map(String.init) ?? tokens[0]
+      guard executableName == "diskutil" else { return false }
+      var index = 1
+      if index < tokens.count && tokens[index].lowercased() == "quiet" {
+        index += 1
+      }
+      guard index < tokens.count else { return false }
+      return tokens[index].lowercased() == "addpartition"
+    }
+
+    /// Matches tokenized argv of a mutating `diskutil [quiet] apfs|ap updatePreboot`
+    /// invocation.
+    public static func isMutatingUpdatePrebootArguments(_ commandLine: String) -> Bool {
+      let tokens = commandLine.split(whereSeparator: \.isWhitespace).map(String.init)
+      guard tokens.count >= 3 else { return false }
+      let executableName = tokens[0].split(separator: "/").last.map(String.init) ?? tokens[0]
+      guard executableName == "diskutil" else { return false }
+      var index = 1
+      if index < tokens.count && tokens[index].lowercased() == "quiet" {
+        index += 1
+      }
+      guard tokens.count >= index + 2 else { return false }
+      let verb = tokens[index].lowercased()
+      guard verb == "apfs" || verb == "ap" else { return false }
+      return tokens[index + 1].lowercased() == "updatepreboot"
     }
   }
 #endif

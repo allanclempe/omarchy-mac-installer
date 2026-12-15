@@ -466,12 +466,35 @@
       guard let bootSessionUUID = currentBootSessionUUID() else {
         throw ClosedEngineHelperError.bootSessionUnavailable
       }
-      do {
-        try InstallBootSessionMarker.clearTrappedObservation(in: workingDirectory)
-        try InstallBootSessionMarker.clearInterruptedTightNotch(in: workingDirectory)
-        try InstallBootSessionMarker.write(uuid: bootSessionUUID, in: workingDirectory)
-      } catch {
-        throw ClosedEngineHelperError.bootSessionUnavailable
+
+      var reconciliationOutcome: UncommittedAPFSJournalReconciler.Outcome = .notApplicable
+      if operation == .install {
+        let directory = workingDirectory
+        let disks = removalDisks
+        do {
+          reconciliationOutcome = try await Task.detached {
+            try UncommittedAPFSJournalReconciler.reconcileIfUnchanged(
+              package: package,
+              workingDirectory: directory,
+              disks: disks
+            )
+          }.value
+        } catch {
+          throw ClosedEngineHelperError.earlierInstallRecordUncleared
+        }
+      }
+
+      // Preserve prior-boot recovery evidence (trapped-space observations,
+      // tight-notch checkpoints, boot-session marker) when reconciliation
+      // explicitly refused an uncommitted APFS journal.
+      if reconciliationOutcome != .leftInPlace {
+        do {
+          try InstallBootSessionMarker.clearTrappedObservation(in: workingDirectory)
+          try InstallBootSessionMarker.clearInterruptedTightNotch(in: workingDirectory)
+          try InstallBootSessionMarker.write(uuid: bootSessionUUID, in: workingDirectory)
+        } catch {
+          throw ClosedEngineHelperError.bootSessionUnavailable
+        }
       }
 
       var tailer: EngineJournalTailer?

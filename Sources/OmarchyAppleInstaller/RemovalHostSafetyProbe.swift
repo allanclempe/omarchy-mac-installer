@@ -528,6 +528,7 @@
   /// resizes and same-boot trapped-space repair attempts.
   protocol RemovalHostSafetyProbing: Sendable {
     func hasActiveResizeProcess() -> Bool
+    func hasActiveAPFSPreparationProcess() -> Bool
     func requireRebootBeforeTrappedSpaceRecovery(
       for geometry: TrappedSpaceGeometry,
       allowRecordingObservation: Bool
@@ -543,6 +544,10 @@
   }
 
   extension RemovalHostSafetyProbing {
+    func hasActiveAPFSPreparationProcess() -> Bool {
+      hasActiveResizeProcess()
+    }
+
     func requireRebootBeforeTrappedSpaceRecovery(for geometry: TrappedSpaceGeometry) throws {
       try requireRebootBeforeTrappedSpaceRecovery(for: geometry, allowRecordingObservation: true)
     }
@@ -612,6 +617,10 @@
 
     func hasActiveResizeProcess() -> Bool {
       activeResizeDetector.hasActiveResizeProcess()
+    }
+
+    func hasActiveAPFSPreparationProcess() -> Bool {
+      activeResizeDetector.hasActiveAPFSPreparationProcess()
     }
 
     func clearTrappedObservation() throws {

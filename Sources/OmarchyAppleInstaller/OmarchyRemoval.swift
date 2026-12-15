@@ -683,6 +683,7 @@
 
   protocol RemovalDiskOperating: Sendable {
     func hasActiveResizeProcess() -> Bool
+    func hasActiveAPFSPreparationProcess() -> Bool
     func requireRebootBeforeTrappedSpaceRecovery(
       for geometry: TrappedSpaceGeometry,
       allowRecordingObservation: Bool
@@ -723,6 +724,7 @@
 
   extension RemovalDiskOperating {
     func hasActiveResizeProcess() -> Bool { false }
+    func hasActiveAPFSPreparationProcess() -> Bool { hasActiveResizeProcess() }
     func requireRebootBeforeTrappedSpaceRecovery(
       for geometry: TrappedSpaceGeometry,
       allowRecordingObservation: Bool

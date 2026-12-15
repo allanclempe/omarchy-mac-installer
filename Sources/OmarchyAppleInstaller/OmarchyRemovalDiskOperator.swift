@@ -53,6 +53,10 @@
       effectiveSafetyProbe.hasActiveResizeProcess()
     }
 
+    func hasActiveAPFSPreparationProcess() -> Bool {
+      effectiveSafetyProbe.hasActiveAPFSPreparationProcess()
+    }
+
     func requireRebootBeforeTrappedSpaceRecovery(
       for geometry: TrappedSpaceGeometry,
       allowRecordingObservation: Bool
