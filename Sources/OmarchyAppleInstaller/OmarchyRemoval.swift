@@ -234,6 +234,24 @@
     }
   }
 
+  /// A single bare APFS startup container (`Omarchy`, one un-roled volume) left
+  /// behind when `prepare_target` created the stub and stopped before creating
+  /// the ESP or Linux partitions.
+  struct RemovalBareStub: Codable, Equatable, Sendable {
+    let name: String
+    let stub: RemovalPartition
+    let volume: RemovalVolume
+    var members: [RemovalPartition] { [stub] }
+
+    func live(in snapshot: RemovalSnapshot) -> RemovalBareStub? {
+      guard let stub = snapshot.partitions.first(where: { $0 == self.stub }),
+        let volume = snapshot.containers.first(where: { $0.storeUUID == stub.uuid })?.volumes
+          .first(where: { $0 == self.volume })
+      else { return nil }
+      return RemovalBareStub(name: name, stub: stub, volume: volume)
+    }
+  }
+
   enum RemovalStartup: Codable, Equatable, Sendable {
     case macOS
     case other(String)
@@ -255,6 +273,8 @@
     let snapshot: RemovalSnapshot
     let installation: RemovalInstallation?
     let evidence: RemovalEvidence?
+    let bareStub: RemovalBareStub?
+    let bareStubEvidence: RemovalBareStubEvidence?
     let members: [RemovalPartition]
     let macOS: RemovalPartition
     let targetMacOSBytes: UInt64
@@ -374,6 +394,8 @@
         kind = .freeSpace
         installation = nil
         evidence = nil
+        bareStub = nil
+        bareStubEvidence = nil
         members = []
         self.macOS = macOS
         targetMacOSBytes = target
@@ -392,6 +414,8 @@
         kind = .freeSpace
         installation = nil
         evidence = nil
+        bareStub = nil
+        bareStubEvidence = nil
         members = []
         self.macOS = macOS
         targetMacOSBytes = target
@@ -422,6 +446,48 @@
         kind = .installation
         installation = found
         self.evidence = evidence
+        bareStub = nil
+        bareStubEvidence = nil
+        members = found.members
+        self.macOS = macOS
+        targetMacOSBytes = target
+        self.startup = startup == .macOS ? nil : startup
+        trappedSpace = trappedCeiling.map {
+          TrappedSpacePlan(initialCeiling: $0, notchBytes: nil)
+        }
+        tightNotchResumeCheckpoint = nil
+      case .bareStub(let found, let macOS, let target, let trappedCeiling):
+        if let trappedCeiling {
+          try disks.requireRebootBeforeTrappedSpaceRecovery(
+            for: Self.trappedGeometry(in: snapshot, macOS: macOS, ceiling: trappedCeiling)
+          )
+        }
+        guard !disks.hasActiveAPFSPreparationProcess() else {
+          throw RemovalFailure(message: RemovalText.activeResizeRunning)
+        }
+        let sortedParts = snapshot.partitions.sorted { $0.offset < $1.offset }
+        guard let recovery = sortedParts.last else {
+          throw RemovalFailure(message: RemovalText.inconsistent(sortedParts, snapshot))
+        }
+        let bareEvidence: RemovalBareStubEvidence
+        do { bareEvidence = try disks.bareStubEvidence(for: found, disk: snapshot.disk) } catch {
+          let detail = (error as? RemovalFailure)?.message ?? "macOS couldn't read it"
+          throw RemovalFailure(message: RemovalText.unreadableBareStub(found, detail: detail))
+        }
+        if let reason = bareEvidence.problem(
+          for: found, macOS: macOS, recovery: recovery, disk: snapshot.disk)
+        {
+          throw RemovalFailure(message: RemovalText.unconfirmedBareStub(found, reason: reason))
+        }
+        guard !disks.hasActiveAPFSPreparationProcess() else {
+          throw RemovalFailure(message: RemovalText.activeResizeRunning)
+        }
+        let startup = try disks.startup(snapshot)
+        kind = .installation
+        installation = nil
+        evidence = nil
+        bareStub = found
+        bareStubEvidence = bareEvidence
         members = found.members
         self.macOS = macOS
         targetMacOSBytes = target
@@ -448,6 +514,14 @@
         }
         return
           "The \(installation.name) installation was found. Removing it deletes it permanently and reallocates the space back to macOS."
+      }
+      if let bareStub {
+        if startup != nil {
+          return
+            "An unfinished \(bareStub.name) startup partition was found. Removing it first sets macOS as the startup disk, then deletes the empty partition and reallocates the space back to macOS."
+        }
+        return
+          "An unfinished \(bareStub.name) startup partition was found. Removing it deletes the empty partition and reallocates the space back to macOS."
       }
       if isTrappedSpaceRecovery, let trappedSpace {
         let ceiling = trappedSpace.initialCeiling
@@ -496,6 +570,14 @@
             "An earlier install stopped partway, before it finished writing to its EFI partition. This installer’s own record of that install identifies these partitions."
           )
         }
+      } else if let bareStub {
+        deletions.append(
+          OmarchyRemovalItem(
+            title: "Unfinished startup container “\(bareStub.name)”",
+            detail: "\(bareStub.stub.identifier) · empty APFS", bytes: bareStub.stub.size))
+        notes.append(
+          "An earlier install stopped right after creating this empty startup container, before creating the EFI or Linux partitions. This installer’s own record confirms it."
+        )
       } else if isTrappedSpaceRecovery, let trappedSpace {
         let ceiling = trappedSpace.initialCeiling
         let trapped = macOS.size > ceiling ? macOS.size - ceiling : 0
@@ -540,9 +622,11 @@
             title: "Set macOS “\(macOSName)” as the startup disk",
             detail: RemovalText.startupNow($0), bytes: 0)
         },
-        verifiedOmarchy: installation.flatMap {
-          evidence?.provesOmarchy(for: $0) == true ? true : nil
-        })
+        verifiedOmarchy: bareStub != nil
+          ? true
+          : installation.flatMap {
+            evidence?.provesOmarchy(for: $0) == true ? true : nil
+          })
     }
 
     var macOSName: String {
@@ -698,6 +782,11 @@
     ) -> InterruptedTightNotchMatchState
     func snapshot() throws -> RemovalSnapshot
     func evidence(for installation: RemovalInstallation, disk: String) throws -> RemovalEvidence
+    func bareStubEvidence(for bareStub: RemovalBareStub, disk: String) throws
+      -> RemovalBareStubEvidence
+    func bareStubEvidence(
+      for bareStub: RemovalBareStub, disk: String, requireUnmounted: Bool
+    ) throws -> RemovalBareStubEvidence
     func startup(_ snapshot: RemovalSnapshot) throws -> RemovalStartup
     /// Makes the running macOS the startup disk (`nextOnly`: for the next
     /// restart only), authorized by a local owner.
@@ -705,6 +794,8 @@
       _ snapshot: RemovalSnapshot, nextOnly: Bool, authorization: MachineOwnerAuthorization)
       throws
     func growLimit(_ macOS: RemovalPartition, disk: String) throws -> UInt64
+    func unmountBareStubVolume(_ bareStub: RemovalBareStub, disk: String) throws
+    func deleteBareStubContainer(_ bareStub: RemovalBareStub, disk: String) throws
     func deleteContainer(_ stub: RemovalPartition, disk: String) throws
     func erasePartition(_ partition: RemovalPartition, disk: String) throws
     func resizeContainer(
@@ -725,6 +816,25 @@
   extension RemovalDiskOperating {
     func hasActiveResizeProcess() -> Bool { false }
     func hasActiveAPFSPreparationProcess() -> Bool { hasActiveResizeProcess() }
+    func bareStubEvidence(for bareStub: RemovalBareStub, disk: String) throws
+      -> RemovalBareStubEvidence
+    {
+      _ = (bareStub, disk)
+      throw RemovalFailure(
+        message: "Unfinished startup container verification is unsupported here.")
+    }
+    func bareStubEvidence(
+      for bareStub: RemovalBareStub, disk: String, requireUnmounted: Bool
+    ) throws -> RemovalBareStubEvidence {
+      _ = requireUnmounted
+      return try bareStubEvidence(for: bareStub, disk: disk)
+    }
+    func unmountBareStubVolume(_ bareStub: RemovalBareStub, disk: String) throws {
+      _ = (bareStub, disk)
+    }
+    func deleteBareStubContainer(_ bareStub: RemovalBareStub, disk: String) throws {
+      try deleteContainer(bareStub.stub, disk: disk)
+    }
     func requireRebootBeforeTrappedSpaceRecovery(
       for geometry: TrappedSpaceGeometry,
       allowRecordingObservation: Bool
@@ -828,41 +938,82 @@
         guard !disks.hasActiveResizeProcess() else {
           throw RemovalFailure(message: RemovalText.activeResizeRunning)
         }
-        let startup = try disks.startup(first)
-        if startup != .macOS {
-          guard let reviewed = plan.startup, startup == reviewed else {
-            throw RemovalFailure(message: RemovalText.startupChanged)
-          }
-          guard let authorization else {
-            throw RemovalFailure(
-              message: "A macOS administrator account is needed to set the startup disk.")
-          }
-          guard !disks.hasActiveResizeProcess() else {
-            throw RemovalFailure(message: RemovalText.activeResizeRunning)
-          }
-          try setMacOSStartup(plan, snapshot: first, authorization: authorization)
-          var recorded = false
-          do {
-            try removeAndReturnSpace(plan) { phase in
-              try record(phase)
-              recorded = true
-            }
-          } catch let error
-            where !recorded || (error as? RemovalFailure)?.nothingDeleted == true
-          {
-            let rawDetail = (error as? RemovalFailure)?.message ?? error.localizedDescription
-            let detail =
-              rawDetail == RemovalText.activeResizeRunning
-              ? RemovalText.activeResizeRunningStopped : rawDetail
-            throw RemovalFailure(
-              message:
-                "\(detail) Your Mac now starts up from macOS “\(plan.macOSName)”. Nothing was deleted.",
-              complete: true, nothingDeleted: recorded)
-          }
+        if try handleStartupSelectionBeforeRemoval(
+          plan,
+          snapshot: first,
+          authorization: authorization,
+          isActiveBusy: { disks.hasActiveResizeProcess() },
+          record: record
+        ) {
+          return
+        }
+      } else if let bareStub = plan.bareStub {
+        guard !disks.hasActiveAPFSPreparationProcess() else {
+          throw RemovalFailure(message: RemovalText.activeResizeRunning)
+        }
+        guard let live = bareStub.live(in: first),
+          try disks.bareStubEvidence(for: live, disk: first.disk) == plan.bareStubEvidence
+        else {
+          throw RemovalFailure(
+            message:
+              "The unfinished startup partition changed since you reviewed it. Close this window and review removal again."
+          )
+        }
+        guard !disks.hasActiveAPFSPreparationProcess() else {
+          throw RemovalFailure(message: RemovalText.activeResizeRunning)
+        }
+        if try handleStartupSelectionBeforeRemoval(
+          plan,
+          snapshot: first,
+          authorization: authorization,
+          isActiveBusy: { disks.hasActiveAPFSPreparationProcess() },
+          record: record
+        ) {
           return
         }
       }
       try removeAndReturnSpace(plan, record: record)
+    }
+
+    private func handleStartupSelectionBeforeRemoval(
+      _ plan: OmarchyRemovalPlan,
+      snapshot: RemovalSnapshot,
+      authorization: MachineOwnerAuthorization?,
+      isActiveBusy: () -> Bool,
+      record: (String) throws -> Void
+    ) throws -> Bool {
+      let startup = try disks.startup(snapshot)
+      guard startup != .macOS else { return false }
+      guard let reviewed = plan.startup, startup == reviewed else {
+        throw RemovalFailure(message: RemovalText.startupChanged)
+      }
+      guard let authorization else {
+        throw RemovalFailure(
+          message: "A macOS administrator account is needed to set the startup disk.")
+      }
+      guard !isActiveBusy() else {
+        throw RemovalFailure(message: RemovalText.activeResizeRunning)
+      }
+      try setMacOSStartup(plan, snapshot: snapshot, authorization: authorization)
+      var recorded = false
+      do {
+        try removeAndReturnSpace(plan) { phase in
+          try record(phase)
+          recorded = true
+        }
+      } catch let error
+        where !recorded || (error as? RemovalFailure)?.nothingDeleted == true
+      {
+        let rawDetail = (error as? RemovalFailure)?.message ?? error.localizedDescription
+        let detail =
+          rawDetail == RemovalText.activeResizeRunning
+          ? RemovalText.activeResizeRunningStopped : rawDetail
+        throw RemovalFailure(
+          message:
+            "\(detail) Your Mac now starts up from macOS “\(plan.macOSName)”. Nothing was deleted.",
+          complete: true, nothingDeleted: recorded)
+      }
+      return true
     }
 
     /// Two-step trapped-space recovery: Step 1 grows the APFS container to a
@@ -1033,6 +1184,25 @@
       )
     }
 
+    private func wrapBareStubPreDelete<T>(_ operation: () throws -> T) throws -> T {
+      do {
+        return try operation()
+      } catch let error as RemovalFailure {
+        throw RemovalFailure(
+          message: error.message,
+          complete: error.complete,
+          nothingDeleted: true,
+          refusedBeforeCommand: true
+        )
+      } catch {
+        throw RemovalFailure(
+          message: error.localizedDescription,
+          nothingDeleted: true,
+          refusedBeforeCommand: true
+        )
+      }
+    }
+
     private func removeAndReturnSpace(
       _ plan: OmarchyRemovalPlan, record: (String) throws -> Void
     ) throws {
@@ -1040,7 +1210,11 @@
       // Delete the startup container first: if a volume is busy, diskutil refuses
       // before the Linux partitions are touched. No force-unmount or -force fallback.
       for (index, member) in plan.members.enumerated() {
-        guard !disks.hasActiveResizeProcess() else {
+        let isBusy =
+          (plan.bareStub != nil && index == 0)
+          ? disks.hasActiveAPFSPreparationProcess()
+          : disks.hasActiveResizeProcess()
+        guard !isBusy else {
           throw RemovalFailure(
             message: index == 0
               ? RemovalText.activeResizeRunning
@@ -1049,21 +1223,95 @@
         }
         let current = try disks.snapshot()
         try plan.validate(current, removed: removed)
+        if index == 0, let bareStub = plan.bareStub {
+          // Revalidate bare-stub emptiness, content digest, journal proof, and
+          // absence of active APFS preparation immediately before recording and
+          // deleting (covering any delay during startup-disk selection).
+          guard let liveBareStub = bareStub.live(in: current),
+            try disks.bareStubEvidence(for: liveBareStub, disk: current.disk)
+              == plan.bareStubEvidence
+          else {
+            throw RemovalFailure(
+              message:
+                "The unfinished startup partition changed since you reviewed it. Close this window and review removal again."
+            )
+          }
+          guard !disks.hasActiveAPFSPreparationProcess() else {
+            throw RemovalFailure(message: RemovalText.activeResizeRunning)
+          }
+        }
         let target = try plan.live(member, in: current)
         try record("removing-\(member.uuid)")
         if index == 0 {
-          // Without a new name, current macOS deletes the physical store too.
-          do {
-            try disks.deleteContainer(target, disk: current.disk)
-          } catch let error as RemovalFailure where error.refusedBeforeCommand {
-            throw RemovalFailure(
-              message: error.message,
-              complete: error.complete,
-              nothingDeleted: true,
-              refusedBeforeCommand: true
-            )
-          } catch {
-            throw refusedDelete(plan, error)
+          if let bareStub = plan.bareStub {
+            // Revalidate after recording and freeze concurrent writes by
+            // unmounting any writable mount before final read-only inspection
+            // and container deletion.
+            let postRecord = try wrapBareStubPreDelete { try disks.snapshot() }
+            try wrapBareStubPreDelete { try plan.validate(postRecord, removed: removed) }
+            guard let liveBareStub = bareStub.live(in: postRecord) else {
+              throw RemovalFailure(
+                message:
+                  "The unfinished startup partition changed since you reviewed it. Close this window and review removal again.",
+                nothingDeleted: true,
+                refusedBeforeCommand: true
+              )
+            }
+            guard !disks.hasActiveAPFSPreparationProcess() else {
+              throw RemovalFailure(
+                message: RemovalText.activeResizeRunning,
+                nothingDeleted: true,
+                refusedBeforeCommand: true
+              )
+            }
+            try wrapBareStubPreDelete {
+              try disks.unmountBareStubVolume(liveBareStub, disk: postRecord.disk)
+            }
+            let finalEvidence = try wrapBareStubPreDelete {
+              try disks.bareStubEvidence(
+                for: liveBareStub, disk: postRecord.disk, requireUnmounted: true)
+            }
+            guard finalEvidence == plan.bareStubEvidence else {
+              throw RemovalFailure(
+                message:
+                  "The unfinished startup partition changed since you reviewed it. Close this window and review removal again.",
+                nothingDeleted: true,
+                refusedBeforeCommand: true
+              )
+            }
+            guard !disks.hasActiveAPFSPreparationProcess() else {
+              throw RemovalFailure(
+                message: RemovalText.activeResizeRunning,
+                nothingDeleted: true,
+                refusedBeforeCommand: true
+              )
+            }
+            do {
+              try disks.deleteBareStubContainer(liveBareStub, disk: postRecord.disk)
+            } catch let error as RemovalFailure where error.refusedBeforeCommand {
+              throw RemovalFailure(
+                message: error.message,
+                complete: error.complete,
+                nothingDeleted: true,
+                refusedBeforeCommand: true
+              )
+            } catch {
+              throw refusedDelete(plan, error)
+            }
+          } else {
+            // Without a new name, current macOS deletes the physical store too.
+            do {
+              try disks.deleteContainer(target, disk: current.disk)
+            } catch let error as RemovalFailure where error.refusedBeforeCommand {
+              throw RemovalFailure(
+                message: error.message,
+                complete: error.complete,
+                nothingDeleted: true,
+                refusedBeforeCommand: true
+              )
+            } catch {
+              throw refusedDelete(plan, error)
+            }
           }
         } else {
           do {
@@ -1157,12 +1405,23 @@
     /// diskutil refuses a busy container before deleting anything. Only a disk
     /// that still matches the approved layout and evidence counts as untouched.
     private func refusedDelete(_ plan: OmarchyRemovalPlan, _ error: Error) -> Error {
-      guard !disks.hasActiveResizeProcess(),
-        let installation = plan.installation, let now = try? disks.snapshot(),
-        !disks.hasActiveResizeProcess(),
-        (try? plan.validate(now, removed: [])) != nil, let live = installation.live(in: now),
-        (try? disks.evidence(for: live, disk: now.disk)) == plan.evidence
-      else { return error }
+      if let installation = plan.installation {
+        guard !disks.hasActiveResizeProcess(),
+          let now = try? disks.snapshot(),
+          !disks.hasActiveResizeProcess(),
+          (try? plan.validate(now, removed: [])) != nil, let live = installation.live(in: now),
+          (try? disks.evidence(for: live, disk: now.disk)) == plan.evidence
+        else { return error }
+      } else if let bareStub = plan.bareStub {
+        guard !disks.hasActiveAPFSPreparationProcess(),
+          let now = try? disks.snapshot(),
+          !disks.hasActiveAPFSPreparationProcess(),
+          (try? plan.validate(now, removed: [])) != nil, let live = bareStub.live(in: now),
+          (try? disks.bareStubEvidence(for: live, disk: now.disk)) == plan.bareStubEvidence
+        else { return error }
+      } else {
+        return error
+      }
       return RemovalFailure(
         message: (error as? RemovalFailure)?.message ?? error.localizedDescription,
         nothingDeleted: true)

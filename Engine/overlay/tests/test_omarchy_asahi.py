@@ -3688,5 +3688,329 @@ class InstalledMacosWiFiTests(unittest.TestCase):
         )
 
 
+class DiskUtilPartitionLookupHardeningTests(unittest.TestCase):
+    def test_add_partition_retries_get_list_when_disk0_transiently_absent(self):
+        import omarchy_asahi
+
+        sleeps = []
+
+        class TransientDiskUtil:
+            def __init__(self):
+                self.action_calls = 0
+                self.list_calls = 0
+                self.disk_parts = {"disk0": {"Partitions": [{"DeviceIdentifier": "disk0s2"}]}}
+
+            def get_list(self):
+                self.list_calls += 1
+                # First two post-addPartition polls omit disk0 while macOS re-reads GPT.
+                if self.list_calls <= 2:
+                    self.disk_parts = {}
+                else:
+                    self.disk_parts = {
+                        "disk0": {
+                            "Partitions": [
+                                {"DeviceIdentifier": "disk0s2"},
+                                {"DeviceIdentifier": "disk0s4"},
+                            ]
+                        }
+                    }
+
+            def get_partitions(self, dskname):
+                dsk = self.disk_parts[dskname]
+                return [SimpleNamespace(name=p["DeviceIdentifier"]) for p in dsk["Partitions"]]
+
+            def addPartition(self, after, fs, label, size):
+                self.action_calls += 1
+                disk = after.rsplit("s", 1)[0]
+                self.get_list()
+                parts = self.get_partitions(disk)
+                for idx, part in enumerate(parts):
+                    if part.name == after:
+                        return parts[idx + 1]
+                raise AssertionError("Could not find new partition")
+
+        dutil = TransientDiskUtil()
+        omarchy_asahi.harden_diskutil_partition_lookup(
+            dutil,
+            max_attempts=5,
+            retry_delay=0.25,
+            sleep=sleeps.append,
+        )
+        # Idempotent second call must not double-wrap.
+        omarchy_asahi.harden_diskutil_partition_lookup(
+            dutil,
+            max_attempts=5,
+            retry_delay=0.25,
+            sleep=sleeps.append,
+        )
+
+        new_part = dutil.addPartition("disk0s2", "apfs", "Omarchy", 2_500_000_000)
+        self.assertEqual(new_part.name, "disk0s4")
+        self.assertEqual(dutil.action_calls, 1)
+        self.assertEqual(dutil.list_calls, 3)
+        self.assertEqual(sleeps, [0.25, 0.25])
+
+    def test_get_partitions_fails_closed_after_retry_budget_exhausted(self):
+        import omarchy_asahi
+
+        sleeps = []
+
+        class MissingDiskUtil:
+            def __init__(self):
+                self.list_calls = 0
+                self.disk_parts = {}
+
+            def get_list(self):
+                self.list_calls += 1
+                self.disk_parts = {}
+
+            def get_partitions(self, dskname):
+                return self.disk_parts[dskname]
+
+        dutil = MissingDiskUtil()
+        omarchy_asahi.harden_diskutil_partition_lookup(
+            dutil,
+            max_attempts=3,
+            retry_delay=0.1,
+            sleep=sleeps.append,
+        )
+        with self.assertRaises(KeyError):
+            dutil.get_partitions("disk0")
+        self.assertEqual(dutil.list_calls, 3)
+        self.assertEqual(sleeps, [0.1, 0.1, 0.1])
+
+    def test_refresh_parts_retries_get_info_when_sys_disk_transiently_absent(self):
+        sleeps = []
+
+        class FlakyInfoDiskUtil:
+            def __init__(self):
+                self.info_calls = 0
+                self.disk_parts = {}
+                self.disks = {}
+
+            def get_info(self):
+                self.info_calls += 1
+                if self.info_calls < 3:
+                    self.disk_parts = {}
+                    self.disks = {}
+                else:
+                    self.disk_parts = {"disk0": {"Partitions": []}}
+                    self.disks = {"disk0": {"Content": "GUID_partition_scheme"}}
+
+            def get_list(self):
+                self.get_info()
+
+            def get_partitions(self, dskname):
+                _ = self.disk_parts[dskname]
+                return [SimpleNamespace(name="disk0s2")]
+
+        dutil = FlakyInfoDiskUtil()
+        installer = SimpleNamespace(dutil=dutil, sys_disk="disk0", parts=[])
+        adapter = AsahiStage1Adapter(
+            installer=installer,
+            metadata_path="unused",
+            payload_path="unused",
+            stub_size=2_499_805_184,
+            sleep=sleeps.append,
+        )
+        adapter._refresh_parts()
+        self.assertEqual(dutil.info_calls, 3)
+        self.assertEqual(len(sleeps), 2)
+        self.assertEqual([p.name for p in installer.parts], ["disk0s2"])
+
+    def test_refresh_parts_single_budget_and_fails_when_sys_disk_missing_from_disks(self):
+        sleeps = []
+
+        class MissingFromDisksDiskUtil:
+            def __init__(self):
+                self.info_calls = 0
+                self.list_calls = 0
+                self.disk_parts = {}
+                self.disks = {}
+
+            def get_info(self):
+                self.info_calls += 1
+                self.disk_parts = {"disk0": {"Partitions": []}}
+                self.disks = {}
+
+            def get_list(self):
+                self.list_calls += 1
+
+            def get_partitions(self, dskname):
+                return [SimpleNamespace(name="disk0s2")]
+
+        dutil = MissingFromDisksDiskUtil()
+        installer = SimpleNamespace(dutil=dutil, sys_disk="disk0", parts=[])
+        adapter = AsahiStage1Adapter(
+            installer=installer,
+            metadata_path="unused",
+            payload_path="unused",
+            stub_size=2_499_805_184,
+            sleep=sleeps.append,
+        )
+        with self.assertRaises(KeyError):
+            adapter._refresh_parts()
+        self.assertEqual(dutil.info_calls, 11)
+        self.assertEqual(dutil.list_calls, 0)
+        self.assertEqual(len(sleeps), 10)
+
+    def test_add_partition_never_selects_stale_free_extent_or_macos_partition(self):
+        import omarchy_asahi
+
+        sleeps = []
+
+        class StaleListingDiskUtil:
+            def __init__(self, reveal_on_poll):
+                self.reveal_on_poll = reveal_on_poll
+                self.action_calls = 0
+                self.list_calls = 0
+                self.disk_parts = {"disk0": {"Partitions": [{"DeviceIdentifier": "disk0s2"}]}}
+
+            def action(self, *args, **kwargs):
+                self.action_calls += 1
+
+            def get_list(self):
+                self.list_calls += 1
+                if self.list_calls == 1:
+                    # Poll 1: disk0 omitted completely
+                    self.disk_parts = {}
+                elif self.reveal_on_poll is not None and self.list_calls >= self.reveal_on_poll:
+                    # Poll N: new stub disk0s4 finally visible
+                    self.disk_parts = {
+                        "disk0": {
+                            "Partitions": [
+                                {"DeviceIdentifier": "disk0s2"},
+                                {"DeviceIdentifier": "disk0s4"},
+                            ]
+                        }
+                    }
+                else:
+                    # Poll 2: disk0 present, but stale pre-mutation listing (disk0s4 missing)
+                    self.disk_parts = {"disk0": {"Partitions": [{"DeviceIdentifier": "disk0s2"}]}}
+
+            def get_partitions(self, dskname):
+                entries = [p["DeviceIdentifier"] for p in self.disk_parts[dskname]["Partitions"]]
+                parts = [SimpleNamespace(name="disk0s2", free=False, type="Apple_APFS")]
+                if "disk0s4" in entries:
+                    parts.append(
+                        SimpleNamespace(
+                            name="disk0s4",
+                            free=False,
+                            type="Apple_APFS",
+                            offset=400_524_288_000,
+                            size=2_499_805_184,
+                            uuid="44444444-4444-4444-8444-444444444444",
+                        )
+                    )
+                else:
+                    # Upstream DiskUtil labels free space with the preceding partition name.
+                    parts.append(SimpleNamespace(name="disk0s2", free=True, type=None))
+                return parts
+
+            def get_partition_info(self, dev, refresh_apfs=False):
+                return SimpleNamespace(
+                    name=dev,
+                    free=False,
+                    type="Apple_APFS",
+                    offset=400_524_288_000 if dev == "disk0s4" else 524_288_000,
+                    size=2_499_805_184 if dev == "disk0s4" else 400_000_000_000,
+                    uuid=f"uuid-{dev}",
+                )
+
+            def addPartition(self, after, fs, label, size):
+                raise AssertionError("wrapped addPartition should have replaced this")
+
+        # 1. Stale poll 2 is skipped; poll 3 reveals disk0s4 with only 1 mutation call.
+        dutil = StaleListingDiskUtil(reveal_on_poll=3)
+        omarchy_asahi.harden_diskutil_partition_lookup(
+            dutil, max_attempts=4, retry_delay=0.1, sleep=sleeps.append
+        )
+        part = dutil.addPartition("disk0s2", "apfs", "Omarchy", 2_499_805_184)
+        self.assertEqual(part.name, "disk0s4")
+        self.assertEqual(dutil.action_calls, 1)
+        self.assertEqual(dutil.list_calls, 3)
+        self.assertEqual(sleeps, [0.1, 0.1])
+
+        # 2. If new partition never appears, fail closed and never return disk0s2.
+        sleeps.clear()
+        stuck = StaleListingDiskUtil(reveal_on_poll=None)
+        omarchy_asahi.harden_diskutil_partition_lookup(
+            stuck, max_attempts=3, retry_delay=0.1, sleep=sleeps.append
+        )
+        with self.assertRaisesRegex(AsahiAdapterError, "Could not find new partition"):
+            stuck.addPartition("disk0s2", "apfs", "Omarchy", 2_499_805_184)
+        self.assertEqual(stuck.action_calls, 1)
+        self.assertEqual(stuck.list_calls, 4)
+        self.assertEqual(sleeps, [0.1, 0.1, 0.1])
+
+    def test_verify_prepared_target_refuses_macos_or_mismatched_partition(self):
+        installer = SimpleNamespace(dutil=None, sys_disk="disk0", parts=[])
+        adapter = AsahiStage1Adapter(
+            installer=installer,
+            metadata_path="unused",
+            payload_path="unused",
+            stub_size=2_499_805_184,
+        )
+        plan = SimpleNamespace(offset_bytes=400_524_288_000)
+        macos_part = FakePart(
+            "disk0s2",
+            offset=524_288_000,
+            size=400_000_000_000,
+            free=False,
+        )
+        with self.assertRaisesRegex(AsahiAdapterError, "did not match the approved plan"):
+            adapter._verify_prepared_target(macos_part, plan, previous_name="disk0s2")
+
+        valid_stub = FakePart(
+            "disk0s4",
+            offset=400_524_288_000,
+            size=2_499_805_184,
+            free=False,
+        )
+        adapter._verify_prepared_target(valid_stub, plan, previous_name="disk0s2")
+
+    def test_add_partition_rejects_missing_or_none_partitions_without_partition_disk(self):
+        import omarchy_asahi
+
+        class MalformedDiskUtil:
+            def __init__(self, disk_entry):
+                self.disk_parts = {"disk0": disk_entry}
+                self.partition_disk_calls = 0
+                self.action_calls = 0
+
+            def get_list(self):
+                pass
+
+            def get_partitions(self, dskname):
+                return []
+
+            def get_partition_info(self, name, refresh_apfs=False):
+                return None
+
+            def action(self, *args, **kwargs):
+                self.action_calls += 1
+
+            def partitionDisk(self, *args, **kwargs):
+                self.partition_disk_calls += 1
+                return None
+
+            def addPartition(self, after, fs, label, size):
+                raise AssertionError("wrapped addPartition should have replaced this")
+
+        missing_key = MalformedDiskUtil({})
+        omarchy_asahi.harden_diskutil_partition_lookup(missing_key)
+        with self.assertRaises(KeyError):
+            missing_key.addPartition("disk0", "apfs", "Omarchy", 2_499_805_184)
+        self.assertEqual(missing_key.partition_disk_calls, 0)
+        self.assertEqual(missing_key.action_calls, 0)
+
+        none_value = MalformedDiskUtil({"Partitions": None})
+        omarchy_asahi.harden_diskutil_partition_lookup(none_value)
+        with self.assertRaisesRegex(AsahiAdapterError, "invalid Partitions entry"):
+            none_value.addPartition("disk0", "apfs", "Omarchy", 2_499_805_184)
+        self.assertEqual(none_value.partition_disk_calls, 0)
+        self.assertEqual(none_value.action_calls, 0)
+
+
 if __name__ == "__main__":
     unittest.main()

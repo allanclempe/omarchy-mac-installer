@@ -11,6 +11,13 @@
     case installation(
       RemovalInstallation, macOS: RemovalPartition, target: UInt64,
       trappedCeiling: UInt64? = nil)
+    /// A single bare APFS stub container (`Omarchy`, one un-roled volume) left
+    /// behind when `prepare_target` created the stub and stopped before creating
+    /// the ESP or Linux partitions. Must be corroborated by a root-owned install
+    /// journal and an empty-volume check before removal.
+    case bareStub(
+      RemovalBareStub, macOS: RemovalPartition, target: UInt64,
+      trappedCeiling: UInt64? = nil)
 
     static let minimumFreeSpace: UInt64 = 1 << 30
     /// Minimum Step 1 GPT notch delta (2x macOS APFS's empirical 16 MiB
@@ -185,6 +192,17 @@
       if !odd.isEmpty { throw refuse(RemovalText.unknownStubVolumes(odd, snapshot)) }
       let foreign = zip(middle, kinds).filter { $0.1 == .foreign }.map(\.0)
       if !foreign.isEmpty { throw refuse(RemovalText.foreign(foreign, snapshot)) }
+      if middle.count == 1, kinds[0] == .bareStub {
+        let stub = middle[0]
+        let container = snapshot.containers.first { $0.storeUUID == stub.uuid }!
+        let volume = container.volumes[0]
+        let trappedCeiling = snapshot.macOSContainerCeiling.flatMap { $0 < macOS.size ? $0 : nil }
+        return .bareStub(
+          RemovalBareStub(name: volume.name, stub: stub, volume: volume),
+          macOS: macOS, target: target, trappedCeiling: trappedCeiling)
+      }
+      let bareStubs = zip(middle, kinds).filter { $0.1 == .bareStub }.map(\.0)
+      if !bareStubs.isEmpty { throw refuse(RemovalText.foreign(bareStubs, snapshot)) }
       let stubs = zip(middle, kinds).filter { $0.1 == .stub }.map(\.0)
       if stubs.count > 1 { throw refuse(RemovalText.several(stubs, snapshot)) }
       if stubs.isEmpty { throw refuse(RemovalText.partial(middle, snapshot)) }
@@ -204,7 +222,9 @@
         macOS: macOS, target: target, trappedCeiling: trappedCeiling)
     }
 
-    enum Kind: Equatable { case stub, stubWithUnknownVolumes, esp, linux, otherSystem, foreign }
+    enum Kind: Equatable {
+      case stub, bareStub, stubWithUnknownVolumes, esp, linux, otherSystem, foreign
+    }
 
     static func classify(_ part: RemovalPartition, _ snapshot: RemovalSnapshot) -> Kind {
       switch part.type {
@@ -216,6 +236,15 @@
         let volumes = containers[0].volumes
         let systems = volumes.filter { $0.roles == ["System"] }
         let data = volumes.filter { $0.roles == ["Data"] }
+        if systems.isEmpty, data.isEmpty {
+          guard stubSizes.contains(where: { $0.contains(part.size) }),
+            volumes.count == 1,
+            volumes[0].roles.isEmpty,
+            volumes[0].group == nil,
+            volumes[0].name == "Omarchy"
+          else { return .foreign }
+          return .bareStub
+        }
         guard !systems.isEmpty, !data.isEmpty else { return .foreign }
         guard stubSizes.contains(where: { $0.contains(part.size) }), systems.count == 1,
           data.count == 1, let group = systems[0].group, data[0].group == group,
@@ -452,6 +481,262 @@
         number.int64Value == exact
       else { return nil }
       return UInt64(exact)
+    }
+  }
+
+  /// One root-owned install journal that entered `apfs_preparation_started`
+  /// (with or without `apfs-target-prepared` checkpoint) and stopped before
+  /// installing the ESP or Linux partitions, corroborating an empty bare
+  /// `Omarchy` stub container on disk.
+  struct RemovalInterruptedStub: Codable, Equatable, Hashable, Sendable {
+    let journal: SHA256Digest
+    let planDigest: String
+    let storeIdentifier: String
+    let candidateKind: String
+    let planOffset: UInt64
+    let planLength: UInt64
+    let targetEvidence: SHA256Digest?
+    let removedEvidence: SHA256Digest?
+    let stubUUID: String?
+    let stubOffset: UInt64?
+    let stubSize: UInt64?
+
+    static func parse(
+      transcript: Data,
+      target: Data? = nil,
+      removedEvidence: Data? = nil
+    ) -> RemovalInterruptedStub? {
+      guard transcript.last == 10,
+        let envelopes = try? EngineTranscriptDecoder().decode(transcript),
+        envelopes.count >= 4,
+        case .plan(let plan) = envelopes[2].message,
+        ["free", "resize", "replace"].contains(plan.candidateKind)
+      else { return nil }
+
+      let trailing = Array(envelopes.dropFirst(3))
+      let cursor: Int
+      let removedEvidenceDigest: SHA256Digest?
+      if plan.candidateKind == "replace" {
+        guard trailing.count >= 3,
+          case .event(let removalStart) = trailing[0].message,
+          removalStart.name == "existing_removal_started",
+          case .checkpoint(let removalDone) = trailing[1].message,
+          removalDone.identifier == "existing-install-removed",
+          removalDone.phase == "existing_removal",
+          let removedEvidence
+        else { return nil }
+        let digest = SHA256Digest(hashing: removedEvidence)
+        guard digest.rawValue == removalDone.evidenceDigest else { return nil }
+        removedEvidenceDigest = digest
+        cursor = 2
+      } else {
+        guard removedEvidence == nil else { return nil }
+        removedEvidenceDigest = nil
+        cursor = 0
+      }
+
+      let stageRecords = Array(trailing.dropFirst(cursor))
+      guard !stageRecords.isEmpty, stageRecords.count <= 3,
+        case .event(let apfsStart) = stageRecords[0].message,
+        apfsStart.name == "apfs_preparation_started"
+      else { return nil }
+
+      var targetCheckpointDigest: String?
+      if stageRecords.count >= 2 {
+        guard case .checkpoint(let prepared) = stageRecords[1].message,
+          prepared.identifier == "apfs-target-prepared",
+          prepared.phase == "apfs_preparation"
+        else { return nil }
+        targetCheckpointDigest = prepared.evidenceDigest
+      }
+      if stageRecords.count == 3 {
+        guard case .event(let stubStart) = stageRecords[2].message,
+          stubStart.name == "stub_and_esp_started"
+        else { return nil }
+      }
+
+      func parseTargetEvidence(_ data: Data) -> (uuid: String, offset: UInt64, size: UInt64)? {
+        guard let evidence = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+          Set(evidence.keys)
+            == ["plan_digest", "partition_identifier", "offset_bytes", "size_bytes", "uuid"],
+          evidence["plan_digest"] as? String == plan.planDigest,
+          let raw = evidence["uuid"] as? String, let uuid = UUID(uuidString: raw),
+          let offset = uint64(evidence["offset_bytes"]),
+          offset == plan.offsetBytes,
+          let size = uint64(evidence["size_bytes"]),
+          size > 0, size <= plan.lengthBytes,
+          !offset.addingReportingOverflow(size).overflow
+        else { return nil }
+        return (uuid.uuidString, offset, size)
+      }
+
+      if let expectedDigest = targetCheckpointDigest {
+        guard let target,
+          SHA256Digest(hashing: target).rawValue == expectedDigest,
+          let targetDigest = SHA256Digest(rawValue: expectedDigest),
+          let parsed = parseTargetEvidence(target)
+        else { return nil }
+        return RemovalInterruptedStub(
+          journal: SHA256Digest(hashing: transcript),
+          planDigest: plan.planDigest,
+          storeIdentifier: plan.storeIdentifier,
+          candidateKind: plan.candidateKind,
+          planOffset: plan.offsetBytes,
+          planLength: plan.lengthBytes,
+          targetEvidence: targetDigest,
+          removedEvidence: removedEvidenceDigest,
+          stubUUID: parsed.uuid,
+          stubOffset: parsed.offset,
+          stubSize: parsed.size
+        )
+      }
+
+      if let target {
+        guard let parsed = parseTargetEvidence(target) else { return nil }
+        return RemovalInterruptedStub(
+          journal: SHA256Digest(hashing: transcript),
+          planDigest: plan.planDigest,
+          storeIdentifier: plan.storeIdentifier,
+          candidateKind: plan.candidateKind,
+          planOffset: plan.offsetBytes,
+          planLength: plan.lengthBytes,
+          targetEvidence: SHA256Digest(hashing: target),
+          removedEvidence: removedEvidenceDigest,
+          stubUUID: parsed.uuid,
+          stubOffset: parsed.offset,
+          stubSize: parsed.size
+        )
+      }
+      return RemovalInterruptedStub(
+        journal: SHA256Digest(hashing: transcript),
+        planDigest: plan.planDigest,
+        storeIdentifier: plan.storeIdentifier,
+        candidateKind: plan.candidateKind,
+        planOffset: plan.offsetBytes,
+        planLength: plan.lengthBytes,
+        targetEvidence: nil,
+        removedEvidence: removedEvidenceDigest,
+        stubUUID: nil,
+        stubOffset: nil,
+        stubSize: nil
+      )
+    }
+
+    func matches(
+      stub: RemovalPartition,
+      macOS: RemovalPartition,
+      recovery: RemovalPartition,
+      disk: String
+    ) -> Bool {
+      guard storeIdentifier == disk else { return false }
+      guard stub.offset >= macOS.end, stub.end <= recovery.offset else { return false }
+      let planEnd = planOffset.addingReportingOverflow(planLength)
+      guard !planEnd.overflow else { return false }
+      guard stub.offset == planOffset, stub.end <= planEnd.partialValue else { return false }
+      if let stubUUID, let stubOffset, let stubSize {
+        return UUID(uuidString: stub.uuid)?.uuidString == stubUUID
+          && stub.offset == stubOffset
+          && stub.size == stubSize
+      }
+      return true
+    }
+
+    private static func uint64(_ value: Any?) -> UInt64? {
+      guard let number = value as? NSNumber,
+        CFGetTypeID(number as CFTypeRef) != CFBooleanGetTypeID(),
+        let exact = Int64(exactly: number.doubleValue), exact >= 0,
+        number.int64Value == exact
+      else { return nil }
+      return UInt64(exact)
+    }
+  }
+
+  /// Result of reading the helper's execution-journal directory for bare-stub
+  /// corroboration: valid interrupted-stub records plus any conflict signal
+  /// (for example a `.partitions.receipt` or an unreadable companion/journal).
+  struct RemovalInterruptedStubScan: Equatable, Sendable {
+    let records: [RemovalInterruptedStub]
+    let hasConflictingJournal: Bool
+
+    init(records: [RemovalInterruptedStub], hasConflictingJournal: Bool = false) {
+      self.records = records
+      self.hasConflictingJournal = hasConflictingJournal
+    }
+  }
+
+  /// Live verification evidence for a single bare `Omarchy` APFS stub container
+  /// left behind by an interrupted `prepare_target` run.
+  struct RemovalBareStubEvidence: Codable, Equatable, Sendable {
+    let unexpectedEntries: [String]
+    let contentDigest: SHA256Digest
+    let interruptedStubs: [RemovalInterruptedStub]
+    let hasConflictingJournal: Bool
+
+    /// Directories macOS may create empty on a newly formatted APFS volume.
+    /// Any file or entry inside them makes the volume non-empty and refuses.
+    static let emptyOnlyMetadataDirectories: Set<String> = [
+      ".Spotlight-V100",
+      ".TemporaryItems",
+      ".Trashes",
+      ".DocumentRevisions-V100",
+    ]
+
+    init(
+      unexpectedEntries: [String],
+      contentDigest: SHA256Digest = SHA256Digest(hashing: Data()),
+      interruptedStubs: [RemovalInterruptedStub],
+      hasConflictingJournal: Bool = false
+    ) {
+      self.unexpectedEntries = unexpectedEntries.sorted()
+      self.contentDigest = contentDigest
+      self.interruptedStubs = interruptedStubs.sorted {
+        $0.journal.rawValue < $1.journal.rawValue
+      }
+      self.hasConflictingJournal = hasConflictingJournal
+    }
+
+    func problem(
+      for bareStub: RemovalBareStub,
+      macOS: RemovalPartition,
+      recovery: RemovalPartition,
+      disk: String
+    ) -> String? {
+      guard unexpectedEntries.isEmpty else {
+        let sample = unexpectedEntries.prefix(3).map { "“\($0)”" }.joined(separator: ", ")
+        return
+          "its volume isn’t empty (contains \(sample)), so it can’t be confirmed as an unfinished Omarchy startup partition"
+      }
+      guard !hasConflictingJournal else {
+        return
+          "the installer’s records contain conflicting or unreadable installation journals"
+      }
+      let stubUUID = UUID(uuidString: bareStub.stub.uuid)?.uuidString
+      // Any journal on this disk bearing a startup-container UUID must agree
+      // with both the live partition's UUID and its exact geometry (offset and
+      // size), and its plan offset must match the stub's offset. Otherwise
+      // fail closed so a weaker intent-only journal cannot override
+      // contradictory checkpoint evidence.
+      let conflicting = interruptedStubs.contains { record in
+        guard record.storeIdentifier == disk, let recordUUID = record.stubUUID else {
+          return false
+        }
+        return recordUUID != stubUUID
+          || record.stubOffset != bareStub.stub.offset
+          || record.stubSize != bareStub.stub.size
+          || record.planOffset != bareStub.stub.offset
+      }
+      if conflicting {
+        return
+          "the installer’s record of an unfinished installation conflicts with this startup partition"
+      }
+      let matches = interruptedStubs.filter {
+        $0.matches(stub: bareStub.stub, macOS: macOS, recovery: recovery, disk: disk)
+      }
+      guard !matches.isEmpty else {
+        return
+          "no installer record confirms this partition came from an unfinished Omarchy installation"
+      }
+      return nil
     }
   }
 
@@ -916,6 +1201,14 @@
 
     static func unreadable(_ installation: RemovalInstallation, detail: String) -> String {
       "Found the installation “\(installation.name)” (\(members(installation))), but its files couldn’t be checked: \(detail) Nothing was changed."
+    }
+
+    static func unconfirmedBareStub(_ bareStub: RemovalBareStub, reason: String) -> String {
+      "Found an APFS partition “\(bareStub.name)” (\(bareStub.stub.identifier)), but \(reason). Nothing was changed."
+    }
+
+    static func unreadableBareStub(_ bareStub: RemovalBareStub, detail: String) -> String {
+      "Found an APFS partition “\(bareStub.name)” (\(bareStub.stub.identifier)), but its volume couldn’t be checked: \(detail) Nothing was changed."
     }
 
     static func growthLimited(free: UInt64, limit: UInt64) -> String {

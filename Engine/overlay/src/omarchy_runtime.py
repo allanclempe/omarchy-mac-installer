@@ -143,6 +143,9 @@ class EngineRuntime:
             self.device_identifier = inspection["device_identifier"]
         if self.journal.inspection_payload["support"] != "supported":
             raise EngineRuntimeError("unsupported device has no layout")
+        omarchy_asahi.harden_diskutil_partition_lookup(
+            getattr(installer, "dutil", None)
+        )
 
         repair_manifest = None
         repair_manifest_path = self.values.get(

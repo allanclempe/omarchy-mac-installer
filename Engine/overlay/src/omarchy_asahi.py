@@ -16,6 +16,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import time
 import zipfile
 import zlib
 from pathlib import PurePosixPath
@@ -54,6 +55,130 @@ RESTORE_BUNDLE_PATH = "./Restore"
 # From macOS 15 the recovery image in a restore image is an Apple Encrypted
 # Archive, which hdiutil cannot attach without Apple's key.
 AEA_MAGIC = b"AEA1"
+# Bounded retry window when macOS transiently omits the mutated disk from
+# `diskutil list -plist` immediately after `addPartition` or `resizeContainer`.
+DISKUTIL_LIST_RETRY_ATTEMPTS = 10
+DISKUTIL_LIST_RETRY_DELAY_SECONDS = 0.5
+
+
+def harden_diskutil_partition_lookup(
+    dutil,
+    *,
+    max_attempts=DISKUTIL_LIST_RETRY_ATTEMPTS,
+    retry_delay=DISKUTIL_LIST_RETRY_DELAY_SECONDS,
+    sleep=time.sleep,
+):
+    """Retry read-only partition discovery briefly after `diskutil` mutations.
+
+    Upstream `asahi-installer` `diskutil.py` calls `get_list()` and immediately
+    indexes `self.disk_parts[dskname]` inside `get_partitions()` right after
+    `diskutil addPartition`, and then selects `parts[i + 1].name`. macOS can
+    transiently omit `disk0` from `AllDisksAndPartitions` (raising `KeyError:
+    'disk0'`) or return a stale pre-mutation listing where `parts[i + 1]` is
+    still the free extent carrying `after`'s name (e.g. `disk0s2`, the macOS
+    partition!).
+
+    Wrapping `get_partitions` and `addPartition` on the `DiskUtil` instance
+    retries only read-only `get_list()` discovery within a single bounded
+    budget without ever re-running the mutating `diskutil addPartition`
+    command, and refuses to select a free extent or `after` itself.
+    """
+    if dutil is None or getattr(dutil, "_omarchy_partition_lookup_hardened", False):
+        return dutil
+    original_get_partitions = getattr(dutil, "get_partitions", None)
+    if not callable(original_get_partitions):
+        return dutil
+
+    def get_partitions_with_retry(dskname):
+        get_list = getattr(dutil, "get_list", None)
+        disk_parts = getattr(dutil, "disk_parts", None)
+        if callable(get_list) and isinstance(disk_parts, dict) and dskname not in disk_parts:
+            for attempt in range(1, max_attempts + 1):
+                logging.warning(
+                    "diskutil list omitted %r in AllDisksAndPartitions; retrying (%d/%d)...",
+                    dskname,
+                    attempt,
+                    max_attempts,
+                )
+                sleep(retry_delay)
+                get_list()
+                disk_parts = getattr(dutil, "disk_parts", None)
+                if not isinstance(disk_parts, dict) or dskname in disk_parts:
+                    break
+        return original_get_partitions(dskname)
+
+    dutil.get_partitions = get_partitions_with_retry
+
+    # When `dutil` exposes the upstream `DiskUtil` primitives (`action`,
+    # `get_list`, `get_partition_info`, `disk_parts`), wrap `addPartition` so
+    # post-mutation discovery never stacks retry budgets and never selects a
+    # stale free-space entry (`candidate.free` or `candidate.name == after`).
+    original_add_partition = getattr(dutil, "addPartition", None)
+    if (
+        callable(original_add_partition)
+        and callable(getattr(dutil, "action", None))
+        and callable(getattr(dutil, "get_list", None))
+        and callable(getattr(dutil, "get_partition_info", None))
+        and isinstance(getattr(dutil, "disk_parts", None), dict)
+    ):
+        def add_partition_with_retry(after, fs, label, size):
+            logging.info("DiskUtil.addPartition(%s, %s, %s, %s)", after, fs, label, size)
+            size_str = str(size)
+            if after in dutil.disk_parts:
+                disk_entry = dutil.disk_parts[after]
+                if not isinstance(disk_entry, dict) or "Partitions" not in disk_entry:
+                    raise KeyError("Partitions")
+                partitions = disk_entry["Partitions"]
+                if not isinstance(partitions, list):
+                    raise AsahiAdapterError(
+                        f"diskutil metadata for {after} has invalid Partitions entry"
+                    )
+                if (
+                    not partitions
+                    and fs.lower() == "apfs"
+                    and callable(getattr(dutil, "partitionDisk", None))
+                ):
+                    return dutil.partitionDisk(after, fs, label, size_str)
+
+            # Run the mutating diskutil command exactly once.
+            dutil.action("addPartition", after, fs, label, size_str, verbose=True)
+            disk = after.rsplit("s", 1)[0]
+
+            for attempt in range(max_attempts + 1):
+                dutil.get_list()
+                disk_parts = getattr(dutil, "disk_parts", None)
+                if isinstance(disk_parts, dict) and disk in disk_parts:
+                    parts = original_get_partitions(disk)
+                    for idx, part in enumerate(parts):
+                        if not getattr(part, "free", False) and part.name == after:
+                            if idx + 1 < len(parts):
+                                candidate = parts[idx + 1]
+                                if (
+                                    not getattr(candidate, "free", False)
+                                    and candidate.name != after
+                                ):
+                                    return dutil.get_partition_info(
+                                        candidate.name,
+                                        refresh_apfs=(fs == "apfs"),
+                                    )
+                            break
+                if attempt < max_attempts:
+                    logging.warning(
+                        "diskutil list has not yet reported new partition after %r on %r; retrying (%d/%d)...",
+                        after,
+                        disk,
+                        attempt + 1,
+                        max_attempts,
+                    )
+                    sleep(retry_delay)
+            raise AsahiAdapterError(
+                f"Could not find new partition after {after} on {disk}"
+            )
+
+        dutil.addPartition = add_partition_with_retry
+
+    dutil._omarchy_partition_lookup_hardened = True
+    return dutil
 
 
 class AsahiAdapterError(RuntimeError):
@@ -1144,6 +1269,7 @@ class AsahiInPlaceRepairAdapter:
         self.boot_policy_authorizer = (
             boot_policy_authorizer or self._authorize_boot_policy
         )
+        harden_diskutil_partition_lookup(getattr(installer, "dutil", None))
 
     def validate_existing_install(self, plan):
         return self._content_evidence(
@@ -1397,6 +1523,7 @@ class AsahiStage1Adapter:
         recovery_manifest=None,
         recovery_requirement=None,
         authorized_owner=None,
+        sleep=time.sleep,
     ):
         self.installer = installer
         self.metadata_path = metadata_path
@@ -1412,6 +1539,11 @@ class AsahiStage1Adapter:
         self.recovery_manifest = recovery_manifest
         self.recovery_requirement = recovery_requirement
         self.authorized_owner = authorized_owner
+        self._sleep = sleep
+        harden_diskutil_partition_lookup(
+            getattr(installer, "dutil", None),
+            sleep=sleep,
+        )
         self.source_bootstrap = None
         self.template = None
         self.osins = None
@@ -1841,12 +1973,14 @@ class AsahiStage1Adapter:
                 self._refresh_parts()
             free = self._find_free_extent(plan)
             mutation_attempted = True
-            self.target_part = self.installer.dutil.addPartition(
+            target_part = self.installer.dutil.addPartition(
                 free.name,
                 "apfs",
                 self.osins.name,
                 self.stub_size,
             )
+            self._verify_prepared_target(target_part, plan, previous_name=free.name)
+            self.target_part = target_part
             self.installer.part = self.target_part
             return self._target_evidence(plan)
         except Exception as exc:
@@ -2186,11 +2320,44 @@ class AsahiStage1Adapter:
             raise AsahiAdapterError("installed checkpoint is invalid")
         return payload
 
+    def _verify_prepared_target(self, target_part, plan, *, previous_name):
+        minimum = int(self.stub_size * 0.95)
+        maximum = int(self.stub_size * 1.05)
+        if (
+            target_part is None
+            or getattr(target_part, "free", False)
+            or getattr(target_part, "name", None) in (None, "", previous_name)
+            or getattr(target_part, "type", None) != "Apple_APFS"
+            or getattr(target_part, "offset", None) != plan.offset_bytes
+            or not (minimum <= getattr(target_part, "size", -1) <= maximum)
+            or not getattr(target_part, "uuid", None)
+        ):
+            raise AsahiAdapterError(
+                "prepared APFS target partition did not match the approved plan"
+            )
+
     def _refresh_parts(self):
-        self.installer.dutil.get_info()
-        self.installer.parts = self.installer.dutil.get_partitions(
-            self.installer.sys_disk
-        )
+        dutil = self.installer.dutil
+        sys_disk = self.installer.sys_disk
+        for attempt in range(DISKUTIL_LIST_RETRY_ATTEMPTS + 1):
+            dutil.get_info()
+            disk_parts = getattr(dutil, "disk_parts", None)
+            disks = getattr(dutil, "disks", None)
+            missing_parts = isinstance(disk_parts, dict) and sys_disk not in disk_parts
+            missing_disk = isinstance(disks, dict) and sys_disk not in disks
+            if not missing_parts and not missing_disk:
+                break
+            if attempt < DISKUTIL_LIST_RETRY_ATTEMPTS:
+                logging.warning(
+                    "diskutil get_info omitted %r; retrying (%d/%d)...",
+                    sys_disk,
+                    attempt + 1,
+                    DISKUTIL_LIST_RETRY_ATTEMPTS,
+                )
+                self._sleep(DISKUTIL_LIST_RETRY_DELAY_SECONDS)
+            else:
+                raise KeyError(sys_disk)
+        self.installer.parts = dutil.get_partitions(sys_disk)
 
     def _find_partition(self, *, name, free):
         matches = [
