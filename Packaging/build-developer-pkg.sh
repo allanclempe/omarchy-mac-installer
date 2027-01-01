@@ -18,10 +18,23 @@ output="$2"
 version="$(/usr/bin/plutil -extract CFBundleShortVersionString raw -o - "$app/Contents/Info.plist")"
 work="$(mktemp -d "${TMPDIR:-/tmp}/omarchy-developer-pkg.XXXXXX")"
 trap 'rm -rf "$work"' EXIT
-mkdir -p "$work/root/Applications" "$work/root/Library/LaunchDaemons"
+mkdir -p "$work/root/Applications" "$work/root/Library/LaunchDaemons" \
+  "$work/root/Library/PrivilegedHelperTools"
+chmod 0755 "$work/root/Library/PrivilegedHelperTools"
 /usr/bin/ditto "$app" "$work/root/Applications/$INSTALLER_APP_NAME.app"
+helper_source="$app/Contents/Library/LaunchServices/$INSTALLER_HELPER_IDENTIFIER"
+helper_installed_path="/Library/PrivilegedHelperTools/$INSTALLER_HELPER_IDENTIFIER"
+[[ -f $helper_source ]] || fail "app is missing bundled helper"
+/usr/bin/install -m 0544 "$helper_source" "$work/root$helper_installed_path"
+/usr/bin/codesign --verify --strict "$work/root$helper_installed_path"
 plist="$work/root/Library/LaunchDaemons/$INSTALLER_HELPER_IDENTIFIER.plist"
 "$directory/pkg/derive-daemon-plist" "$app" "$plist" /Applications >/dev/null
+# Install the developer helper in /Library/PrivilegedHelperTools instead of
+# pointing Program into /Applications: dragging a newer signed .dmg into
+# /Applications then leaves the older developer binary at Program so SMJobBless
+# sees a lower build and replaces both the binary and this LaunchDaemon plist
+# once the developer daemon is stopped (for example after a restart).
+/usr/bin/plutil -replace Program -string "$helper_installed_path" "$plist"
 requirement="$(/usr/bin/plutil -extract EnvironmentVariables.OMARCHY_CLIENT_CODE_SIGNING_REQUIREMENT raw -o - "$plist")"
 [[ -n $requirement && $requirement != *REPLACED_DURING_PACKAGING* ]] \
   || fail "app has no completed client requirement"
@@ -42,6 +55,11 @@ decoder_requirement="identifier \"$INSTALLER_RESTORE_IMAGE_IDENTIFIER\" and cdha
 /usr/bin/codesign --verify --strict -R="$decoder_requirement" "$decoder"
 /usr/bin/plutil -replace EnvironmentVariables.OMARCHY_RESTORE_IMAGE_REQUIREMENT \
   -string "$decoder_requirement" "$plist"
+# Mark the LaunchDaemon job as package-installed so team-signed developer
+# packages keep their helper (and pinned decoder requirement) registered after
+# a removal instead of self-uninstalling like an SMJobBless-installed helper.
+/usr/bin/plutil -replace EnvironmentVariables.OMARCHY_HELPER_INSTALLED_BY_PACKAGE \
+  -string "1" "$plist"
 chmod 0644 "$plist"
 /usr/bin/ditto "$directory/pkg/scripts" "$work/scripts"
 install -m 0644 "$directory/identity.conf" "$work/scripts/identity.conf"

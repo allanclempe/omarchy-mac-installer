@@ -186,6 +186,8 @@
           "The removal service is switched off. In System Settings, open General → Login Items & Extensions, switch it on under Allow in the Background, then try again. No disk changes were made."
       case .unavailable:
         return removalServiceMissing
+      case .incompatibleInstalledHelper:
+        return removalIncompatibleHelperService
       case .busy:
         return removalServiceBusy
       case .notAdministrator:

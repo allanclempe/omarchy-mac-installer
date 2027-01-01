@@ -96,6 +96,8 @@ enum InstallerHelperSetup {
       throw InstallerHelperSetupError.busy
     case .unavailable:
       throw InstallerHelperSetupError.unavailable
+    case .incompatibleInstalledHelper:
+      throw InstallerHelperSetupError.incompatibleInstalledHelper
     case .failed(let message):
       logger.error("Helper setup failed: \(message, privacy: .public)")
       throw InstallerHelperSetupError.failed(message)

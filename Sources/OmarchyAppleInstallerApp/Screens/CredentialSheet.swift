@@ -109,7 +109,9 @@ struct CredentialSheet: View {
                   ? PlainLanguage.authorizeStillWorking : PlainLanguage.authorizeChecking)
             } else if let message = errorMessage {
               Image(systemName: "exclamationmark.triangle")
-              Text(message).foregroundStyle(OmarchyTheme.danger)
+              Text(message)
+                .foregroundStyle(OmarchyTheme.danger)
+                .textSelection(.enabled)
             }
           }
           .font(OmarchyTheme.detail)
@@ -194,6 +196,7 @@ struct CredentialSheet: View {
     case .helperSetupCancelled: PlainLanguage.authorizeHelperCancelled
     case .helperSwitchedOff: PlainLanguage.authorizeHelperSwitchedOff
     case .helperSetupFailed: PlainLanguage.authorizeHelperFailed
+    case .incompatibleHelperService: PlainLanguage.authorizeHelperIncompatible
     case .helperBusy: PlainLanguage.authorizeHelperBusy
     case .notAdministrator: PlainLanguage.authorizeNotAdministrator
     case nil: nil

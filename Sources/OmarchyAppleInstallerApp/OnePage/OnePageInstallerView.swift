@@ -523,6 +523,7 @@ struct OnePageInstallerView: View {
             .font(OmarchyTheme.body)
             .foregroundStyle(OmarchyTheme.text)
             .fixedSize(horizontal: false, vertical: true)
+            .textSelection(.enabled)
             .padding(.top, Space.xxs)
         }
         if let technical {

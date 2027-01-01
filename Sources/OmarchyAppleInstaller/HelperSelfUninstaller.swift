@@ -39,19 +39,30 @@
   /// The app's unprivileged view of the same rule: whether the registered
   /// helper is one that stays after a completed removal.
   public enum HelperRemovalFate {
+    /// Launchd environment marker written by `Packaging/build-developer-pkg.sh`
+    /// so team-signed developer packages running from PrivilegedHelperTools
+    /// stay registered after a removal (preserving their pinned
+    /// `OMARCHY_RESTORE_IMAGE_REQUIREMENT`) instead of self-uninstalling like
+    /// an `SMJobBless`-installed helper.
+    public static let packageInstalledEnvironmentVariable =
+      "OMARCHY_HELPER_INSTALLED_BY_PACKAGE"
+
     /// - Parameters:
     ///   - jobProgram: the `Program` of the helper's job file, nil when there
     ///     is no job file or it can't be read.
     ///   - appCanInstallHelper: whether this app declares its helper for
     ///     `SMJobBless`; the helper of the same build then declares
     ///     `SMAuthorizedClients`.
+    ///   - installedByPackage: whether the launchd job file carries the
+    ///     developer-package installation marker.
     public static func staysAfterRemoval(
       jobProgram: String?, appCanInstallHelper: Bool,
+      installedByPackage: Bool = false,
       blessedBinary: String = "/Library/PrivilegedHelperTools/"
         + InstallerProductIdentity.helperIdentifier
     ) -> Bool {
       guard let jobProgram else { return false }
-      return !appCanInstallHelper
+      return installedByPackage || !appCanInstallHelper
         || HelperBinaryPath.normalized(jobProgram) != HelperBinaryPath.normalized(blessedBinary)
     }
 
@@ -60,9 +71,22 @@
     public static func jobProgram(
       atPath path: String = InstallerProductIdentity.systemLaunchDaemonPath
     ) -> String? {
+      launchdJobPlist(atPath: path)?["Program"] as? String
+    }
+
+    /// Whether a launchd job file carries the developer-package installation
+    /// marker (`OMARCHY_HELPER_INSTALLED_BY_PACKAGE = "1"`).
+    public static func isInstalledByPackage(
+      atPath path: String = InstallerProductIdentity.systemLaunchDaemonPath
+    ) -> Bool {
+      let environment = launchdJobPlist(atPath: path)?["EnvironmentVariables"] as? [String: Any]
+      return (environment?[packageInstalledEnvironmentVariable] as? String) == "1"
+    }
+
+    private static func launchdJobPlist(atPath path: String) -> [String: Any]? {
       (try? Data(contentsOf: URL(fileURLWithPath: path))).flatMap {
         try? PropertyListSerialization.propertyList(from: $0, format: nil) as? [String: Any]
-      }?["Program"] as? String
+      }
     }
   }
 
@@ -89,6 +113,8 @@
     ///     names the app allowed to install it (`SMAuthorizedClients`). Only
     ///     builds that can install their helper themselves carry it; ad hoc
     ///     builds leave it out and rely on the installer package.
+    ///   - installedByPackage: whether the launchd environment carries the
+    ///     developer-package marker (`OMARCHY_HELPER_INSTALLED_BY_PACKAGE=1`).
     public init(
       label: String = InstallerProductIdentity.helperIdentifier,
       jobFile: URL = URL(fileURLWithPath: InstallerProductIdentity.systemLaunchDaemonPath),
@@ -102,7 +128,10 @@
       exitProcess: @escaping @Sendable () -> Void = { exit(0) },
       executable: URL = URL(fileURLWithPath: CommandLine.arguments[0]),
       declaresAuthorizedClients: Bool = LaunchdHelperSelfUninstaller.declaresAuthorizedClients(
-        Bundle.main.infoDictionary)
+        Bundle.main.infoDictionary),
+      installedByPackage: Bool =
+        ProcessInfo.processInfo.environment[HelperRemovalFate.packageInstalledEnvironmentVariable]
+        == "1"
     ) {
       self.label = label
       self.jobFile = jobFile
@@ -113,19 +142,22 @@
       self.exitProcess = exitProcess
       uninstallsAfterRemoval = Self.installedBySMJobBless(
         executable: executable, binary: binary,
-        declaresAuthorizedClients: declaresAuthorizedClients)
+        declaresAuthorizedClients: declaresAuthorizedClients,
+        installedByPackage: installedByPackage)
     }
 
     /// `SMJobBless` copies the helper of a build that declares its authorized
     /// clients to the fixed binary path in PrivilegedHelperTools, and that
-    /// build's app can bless it again. Both are needed: the installer package
-    /// runs the helper from inside the app in /Applications, and the private
-    /// ad hoc package copies a helper without `SMAuthorizedClients` to
-    /// PrivilegedHelperTools; neither app can set its helper up again.
+    /// build's app can bless it again. Package-installed helpers stay instead:
+    /// `pkg/build-pkg.sh` runs the helper from inside `/Applications`, the
+    /// private ad hoc package omits `SMAuthorizedClients`, and
+    /// `build-developer-pkg.sh` sets `OMARCHY_HELPER_INSTALLED_BY_PACKAGE=1`
+    /// so its pinned `OMARCHY_RESTORE_IMAGE_REQUIREMENT` survives removal.
     static func installedBySMJobBless(
-      executable: URL, binary: URL, declaresAuthorizedClients: Bool
+      executable: URL, binary: URL, declaresAuthorizedClients: Bool,
+      installedByPackage: Bool = false
     ) -> Bool {
-      guard declaresAuthorizedClients else { return false }
+      guard declaresAuthorizedClients, !installedByPackage else { return false }
       return HelperBinaryPath.normalized(executable.path)
         == HelperBinaryPath.normalized(binary.path)
     }

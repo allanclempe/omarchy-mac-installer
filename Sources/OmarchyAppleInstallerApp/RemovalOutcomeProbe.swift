@@ -26,7 +26,9 @@ enum RemovalOutcomeProbe {
   /// stays after a completed removal rather than retiring.
   static func helperStaysAfterRemoval(appCanInstallHelper: Bool) -> Bool {
     HelperRemovalFate.staysAfterRemoval(
-      jobProgram: HelperRemovalFate.jobProgram(), appCanInstallHelper: appCanInstallHelper)
+      jobProgram: HelperRemovalFate.jobProgram(),
+      appCanInstallHelper: appCanInstallHelper,
+      installedByPackage: HelperRemovalFate.isInstalledByPackage())
   }
 
   /// What the helper's records say about this removal, from `ask`. While

@@ -77,3 +77,16 @@ grep -Fq 'exit 1' "$pkg_dir/scripts/postinstall" || fail "postinstall fails the 
 grep -Fq 'derive-daemon-plist' "$pkg_dir/build-pkg.sh" || fail "build-pkg.sh derives the daemon plist"
 grep -Fq 'daemon Program must be an absolute path' "$pkg_dir/build-pkg.sh" || fail "build-pkg.sh fails on a non-absolute daemon Program"
 pass "the package builder and postinstall fail closed on an unloadable daemon"
+
+dev_pkg=$ROOT/Packaging/build-developer-pkg.sh
+grep -Fq '/Library/PrivilegedHelperTools/$INSTALLER_HELPER_IDENTIFIER' "$dev_pkg" ||
+  fail "build-developer-pkg.sh installs the developer helper under /Library/PrivilegedHelperTools"
+grep -Fq 'chmod 0755 "$work/root/Library/PrivilegedHelperTools"' "$dev_pkg" ||
+  fail "build-developer-pkg.sh sets 0755 on /Library/PrivilegedHelperTools"
+grep -Fq '/usr/bin/install -m 0544 "$helper_source" "$work/root$helper_installed_path"' "$dev_pkg" ||
+  fail "build-developer-pkg.sh copies the bundled helper with 0544 permissions"
+grep -Fq '/usr/bin/plutil -replace Program -string "$helper_installed_path" "$plist"' "$dev_pkg" ||
+  fail "build-developer-pkg.sh points the developer daemon Program at /Library/PrivilegedHelperTools"
+grep -Fq 'EnvironmentVariables.OMARCHY_HELPER_INSTALLED_BY_PACKAGE' "$dev_pkg" ||
+  fail "build-developer-pkg.sh marks the LaunchDaemon job as package-installed"
+pass "build-developer-pkg.sh isolates the developer helper binary from /Applications"

@@ -340,6 +340,29 @@
       XCTAssertTrue(session.canInspect)
       XCTAssertFalse(session.canOpenRemoval)
 
+      // Incompatible client-requirement helper shows exact cleanup guidance with
+      // ZERO post-update restart advice (restarting cannot remove a stale plist).
+      environment.host = HostDisplay(
+        chipAndSpace: "",
+        supported: false,
+        workStateUnknown: true,
+        workStateUnknownReason: .incompatibleHelperService
+      )
+      await session.inspect()
+      guard case .unsupported(let incompatibleFailure) = session.phase else {
+        return XCTFail("Expected .unsupported for incompatible helper service")
+      }
+      XCTAssertEqual(
+        incompatibleFailure.headline,
+        PlainLanguage.incompatibleHelperService.headline
+      )
+      XCTAssertTrue(
+        incompatibleFailure.remedy?.contains(PlainLanguage.helperCleanupCommand) == true
+      )
+      XCTAssertFalse(incompatibleFailure.remedy?.lowercased().contains("restart") == true)
+      XCTAssertTrue(session.canInspect)
+      XCTAssertFalse(session.canOpenRemoval)
+
       // Failed resize probe shows dedicated copy with ZERO post-update restart advice.
       environment.host = HostDisplay(
         chipAndSpace: "",
@@ -1364,6 +1387,7 @@
         (.switchedOff, .helperSwitchedOff),
         (.busy, .helperBusy),
         (.notAdministrator, .notAdministrator),
+        (.incompatibleInstalledHelper, .incompatibleHelperService),
         (.failed("launchd"), .helperSetupFailed),
         (.unavailable, .helperSetupFailed),
       ]

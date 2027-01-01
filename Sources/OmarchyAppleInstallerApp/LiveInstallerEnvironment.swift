@@ -113,8 +113,8 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
     }
     let capturedState = CapturedInspectionState()
     let gate = HostInspectionGate.native(
-      observeHelperWork: {
-        await StartupHelperWorkProbe(submitter: InstallerHelperSetup.submitter).observeWork()
+      observeHelperWorkDetailed: {
+        await StartupHelperWorkProbe(submitter: InstallerHelperSetup.submitter).observeDetailed()
       },
       detectActiveResize: {
         await Task.detached(priority: .userInitiated) {

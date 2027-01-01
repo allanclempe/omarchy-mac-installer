@@ -209,6 +209,10 @@
       "The installation service is busy with another request, so nothing was changed. Try again when it finishes. If it stays busy, an installation or removal may still be running, perhaps in another user’s session: let it finish, and don’t restart or shut down this Mac while it runs."
     public static let authorizeHelperFailed =
       "The installation service couldn’t be set up, so nothing was changed. Try again."
+    public static let helperCleanupCommand =
+      "sudo sh -c 'launchctl bootout system/\(InstallerProductIdentity.helperIdentifier) 2>/dev/null || true; rm -f \(InstallerProductIdentity.systemLaunchDaemonPath) /Library/PrivilegedHelperTools/\(InstallerProductIdentity.helperIdentifier)'"
+    public static let authorizeHelperIncompatible =
+      "An incompatible installation service (such as a newer developer build) is still installed and rejects this copy of \(windowTitle), so nothing was changed. Remove it in Terminal with `\(helperCleanupCommand)`, then try again."
 
     // MARK: Confirmation dialogs (preserved verbatim)
 
@@ -612,6 +616,14 @@
         "Wait for any earlier installation or removal to finish and choose Check again. If you recently updated \(windowTitle) and this message persists, restart your Mac so the previous service stops cleanly, then reopen \(windowTitle)."
     )
 
+    public static let incompatibleHelperService = FailureDisplay(
+      headline: "An incompatible installation service is installed",
+      plainDetail:
+        "The installed helper service’s code-signing requirement rejects this copy of \(windowTitle) (for example, a leftover developer package or different signing identity), so disk checks paused safely.",
+      remedy:
+        "Confirm no installation or removal is running, remove the incompatible service in Terminal with `\(helperCleanupCommand)`, then choose Check again."
+    )
+
     public static let resizeStatusUnknown = FailureDisplay(
       headline: "Couldn’t confirm whether a macOS disk resize is running",
       plainDetail:
@@ -621,6 +633,9 @@
 
     public static let removalWorkStateUnknown =
       "Couldn’t confirm whether the installation service is currently active. Wait for any earlier installation or removal to finish and try again. If you recently updated \(windowTitle) and this persists, restart your Mac so the previous service stops cleanly, then reopen \(windowTitle)."
+
+    public static let removalIncompatibleHelperService =
+      "An incompatible installation service (such as a leftover developer package) is installed and rejects this copy of \(windowTitle). Confirm no installation or removal is running, remove it in Terminal with `\(helperCleanupCommand)`, then try again. No disk changes were made."
 
     public static let removalResizeStatusUnknown =
       "Couldn’t confirm whether macOS is currently resizing a disk. Wait for any disk operation to finish and try again."

@@ -512,6 +512,189 @@
         finalizationQuery: { .unknown }
       ).observeWork()
       XCTAssertEqual(childObs, .working)
+
+      // A live childless helper whose LaunchDaemon client requirement rejects
+      // this app fails closed as incompatibleClientRequirement without sending
+      // XPC — unless the durable active-job marker reports .working or .unknown.
+      let mismatchedDetailed = await StartupHelperWorkProbe(
+        processObserver: { aliveWithoutChild },
+        finalizationQuery: {
+          XCTFail("finalizationQuery must not run when client requirement rejects this app")
+          return nil
+        },
+        clientRequirementMatchesApp: { false },
+        activeJobMarkerObserver: { _ in .idle }
+      ).observeDetailed()
+      XCTAssertEqual(
+        mismatchedDetailed,
+        StartupHelperWorkProbe.DetailedObservation(
+          work: .unknown,
+          helperLoadedButStopped: false,
+          incompatibleClientRequirement: true
+        )
+      )
+
+      let busyMismatched = await StartupHelperWorkProbe(
+        processObserver: { aliveWithoutChild },
+        finalizationQuery: { nil },
+        clientRequirementMatchesApp: { false },
+        activeJobMarkerObserver: { _ in .working }
+      ).observeDetailed()
+      XCTAssertEqual(
+        busyMismatched,
+        StartupHelperWorkProbe.DetailedObservation(
+          work: .working,
+          helperLoadedButStopped: false,
+          incompatibleClientRequirement: false
+        )
+      )
+
+      let unreadableMarkerMismatched = await StartupHelperWorkProbe(
+        processObserver: { aliveWithoutChild },
+        finalizationQuery: {
+          XCTFail("finalizationQuery must not run when durable marker is unreadable")
+          return nil
+        },
+        clientRequirementMatchesApp: { false },
+        activeJobMarkerObserver: { _ in .unknown }
+      ).observeDetailed()
+      XCTAssertEqual(
+        unreadableMarkerMismatched,
+        StartupHelperWorkProbe.DetailedObservation(
+          work: .unknown,
+          helperLoadedButStopped: false,
+          incompatibleClientRequirement: false
+        )
+      )
+
+      // An unreadable durable marker MUST fail closed even when the helper's
+      // client requirement matches this app and XPC would answer non-busy.
+      let unreadableMarkerMatching = await StartupHelperWorkProbe(
+        processObserver: { aliveWithoutChild },
+        finalizationQuery: {
+          XCTFail("finalizationQuery must not override an unreadable durable marker")
+          return .unknown
+        },
+        clientRequirementMatchesApp: { true },
+        activeJobMarkerObserver: { _ in .unknown }
+      ).observeDetailed()
+      XCTAssertEqual(
+        unreadableMarkerMatching,
+        StartupHelperWorkProbe.DetailedObservation(
+          work: .unknown,
+          helperLoadedButStopped: false,
+          incompatibleClientRequirement: false
+        )
+      )
+
+      // HostInspectionGate surfaces incompatibleHelperService without touching diskutil.
+      let counts = CallCounter()
+      let mismatchGate = HostInspectionGate(
+        observeHelperWorkDetailed: { mismatchedDetailed },
+        detectActiveResize: { .none },
+        inspectHost: {
+          counts.recordHost()
+          return Self.sampleHost()
+        },
+        inspectTrappedTopology: { _ in .directToRecovery(trailingFreeBytes: 0) },
+        inspectEngine: { _ in throw ValidationEngineArtifactError.unavailable }
+      )
+      let mismatchOutcome = try? await mismatchGate.run(
+        engineUnavailableMessage: "unavailable",
+        engineIdentityMismatchMessage: "mismatch"
+      )
+      XCTAssertEqual(
+        mismatchOutcome,
+        .helperWorkUnknown(reason: .incompatibleHelperService)
+      )
+      XCTAssertEqual(counts.hostCalls, 0)
+
+      // RemovalSheetStartGate routes incompatible client requirements distinctly.
+      XCTAssertEqual(
+        RemovalSheetStartGate.evaluate(
+          helperObservation: mismatchedDetailed,
+          resizeState: .none,
+          canInstall: true,
+          installedMatchesCurrentApp: { false }
+        ),
+        .incompatibleHelperService
+      )
+    }
+
+    func testInstalledClientRequirementMatchChecksDaemonPlistPassively() throws {
+      let tmp = FileManager.default.temporaryDirectory
+        .appendingPathComponent("client-req-match-\(UUID().uuidString)", isDirectory: true)
+      try FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
+      defer { try? FileManager.default.removeItem(at: tmp) }
+      let appURL = tmp.appendingPathComponent(
+        "\(InstallerProductIdentity.appName).app",
+        isDirectory: true
+      )
+      let plistURL = tmp.appendingPathComponent(InstallerProductIdentity.helperDaemonPlistName)
+
+      // Missing plist returns nil.
+      XCTAssertNil(
+        StartupHelperWorkProbe.installedClientRequirementMatch(
+          bundleURL: appURL,
+          launchDaemonPath: plistURL.path
+        )
+      )
+
+      // TOCTOU unlink between fileExists and Data(contentsOf:) returns nil
+      // instead of falsely flagging a code-signing mismatch.
+      XCTAssertNil(
+        StartupHelperWorkProbe.installedClientRequirementMatch(
+          bundleURL: appURL,
+          launchDaemonPath: plistURL.path,
+          fileExists: { _ in true }
+        )
+      )
+
+      // Plist without OMARCHY_CLIENT_CODE_SIGNING_REQUIREMENT returns false.
+      let emptyData = try PropertyListSerialization.data(
+        fromPropertyList: ["Label": InstallerProductIdentity.helperIdentifier],
+        format: .xml,
+        options: 0
+      )
+      try emptyData.write(to: plistURL)
+      XCTAssertEqual(
+        StartupHelperWorkProbe.installedClientRequirementMatch(
+          bundleURL: appURL,
+          launchDaemonPath: plistURL.path,
+          satisfiesClientRequirement: { _, _ in true }
+        ),
+        false
+      )
+
+      // Plist with a client requirement delegates to satisfiesClientRequirement.
+      let reqData = try PropertyListSerialization.data(
+        fromPropertyList: [
+          "Label": InstallerProductIdentity.helperIdentifier,
+          "EnvironmentVariables": [
+            InstallerProductIdentity.clientRequirementEnvironmentVariable:
+              "identifier \"\(InstallerProductIdentity.appIdentifier)\" and cdhash H\"deadbeef\""
+          ],
+        ],
+        format: .xml,
+        options: 0
+      )
+      try reqData.write(to: plistURL)
+      XCTAssertEqual(
+        StartupHelperWorkProbe.installedClientRequirementMatch(
+          bundleURL: appURL,
+          launchDaemonPath: plistURL.path,
+          satisfiesClientRequirement: { _, _ in true }
+        ),
+        true
+      )
+      XCTAssertEqual(
+        StartupHelperWorkProbe.installedClientRequirementMatch(
+          bundleURL: appURL,
+          launchDaemonPath: plistURL.path,
+          satisfiesClientRequirement: { _, _ in false }
+        ),
+        false
+      )
     }
 
     func testRemovalSheetStartGateBlocksUnverifiedLiveHelperAndAvoidsWakingStoppedOutdatedHelper()

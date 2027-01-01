@@ -132,6 +132,7 @@
         InstallerHelperSetupError.switchedOff,
         InstallerHelperSetupError.unavailable,
         InstallerHelperSetupError.notAdministrator,
+        InstallerHelperSetupError.incompatibleInstalledHelper,
         InstallerHelperSetupError.failed("launchd"),
         CocoaError(.fileNoSuchFile),
       ]
@@ -140,6 +141,18 @@
           PlainLanguage.removalHelperSetupMessage(for: error).hasSuffix(
             "No disk changes were made."), "\(error)")
       }
+      XCTAssertTrue(
+        PlainLanguage.removalHelperSetupMessage(
+          for: InstallerHelperSetupError.incompatibleInstalledHelper
+        ).contains(PlainLanguage.helperCleanupCommand))
+      XCTAssertFalse(
+        PlainLanguage.helperCleanupCommand.contains("&&"),
+        "Cleanup command must still remove files when launchctl bootout sees an unloaded job"
+      )
+      XCTAssertFalse(
+        PlainLanguage.removalHelperSetupMessage(
+          for: InstallerHelperSetupError.incompatibleInstalledHelper
+        ).lowercased().contains("restart"))
       XCTAssertTrue(
         PlainLanguage.removalHelperSetupMessage(
           for: EngineXPCSubmissionError.machineOwnerCredentialsRejected

@@ -16,25 +16,45 @@
       /// True only when `launchctl print` confirmed the helper job is loaded
       /// and currently stopped (`state = not running`, zero PID).
       let helperLoadedButStopped: Bool
+      /// The live helper's PID when `launchctl print` reported one.
+      let helperPID: pid_t?
 
       init(
         observation: InstallerHelperWorkObservation,
         helperAliveWithoutChild: Bool,
-        helperLoadedButStopped: Bool = false
+        helperLoadedButStopped: Bool = false,
+        helperPID: pid_t? = nil
       ) {
         self.observation = observation
         self.helperAliveWithoutChild = helperAliveWithoutChild
         self.helperLoadedButStopped = helperLoadedButStopped
+        self.helperPID = helperPID
       }
     }
 
     public struct DetailedObservation: Sendable, Equatable {
       public let work: InstallerHelperWorkObservation
       public let helperLoadedButStopped: Bool
+      /// True when `work == .unknown` because a live childless helper is
+      /// running under a `/Library/LaunchDaemons` plist whose client
+      /// code-signing requirement rejects this app bundle.
+      public let incompatibleClientRequirement: Bool
+
+      public init(
+        work: InstallerHelperWorkObservation,
+        helperLoadedButStopped: Bool,
+        incompatibleClientRequirement: Bool = false
+      ) {
+        self.work = work
+        self.helperLoadedButStopped = helperLoadedButStopped
+        self.incompatibleClientRequirement = incompatibleClientRequirement
+      }
     }
 
     private let processObserver: @Sendable () async -> ProcessSnapshot
     private let finalizationQuery: @Sendable () async -> RemovalFinalization?
+    private let clientRequirementMatchesApp: @Sendable () -> Bool
+    private let activeJobMarkerObserver: @Sendable (pid_t?) -> InstallerHelperWorkObservation
 
     public init(
       submitter: @escaping @Sendable () throws -> AuthenticatedEngineXPCSubmitter
@@ -44,14 +64,32 @@
         guard let client = try? submitter() else { return nil }
         return await client.removalFinalization(ticket: UUID())
       }
+      self.clientRequirementMatchesApp = {
+        Self.installedClientRequirementMatch() ?? true
+      }
+      self.activeJobMarkerObserver = { pid in
+        HelperActiveJobMarker.observeWork(
+          in: URL(
+            fileURLWithPath: InstallerProductIdentity.helperWorkingDirectory,
+            isDirectory: true
+          ),
+          helperPID: pid
+        )
+      }
     }
 
     init(
       processObserver: @escaping @Sendable () async -> ProcessSnapshot,
-      finalizationQuery: @escaping @Sendable () async -> RemovalFinalization?
+      finalizationQuery: @escaping @Sendable () async -> RemovalFinalization?,
+      clientRequirementMatchesApp: @escaping @Sendable () -> Bool = { true },
+      activeJobMarkerObserver: @escaping @Sendable (pid_t?) -> InstallerHelperWorkObservation = {
+        _ in .idle
+      }
     ) {
       self.processObserver = processObserver
       self.finalizationQuery = finalizationQuery
+      self.clientRequirementMatchesApp = clientRequirementMatchesApp
+      self.activeJobMarkerObserver = activeJobMarkerObserver
     }
 
     public func observeWork() async -> InstallerHelperWorkObservation {
@@ -66,6 +104,30 @@
           helperLoadedButStopped: snapshot.helperLoadedButStopped
         )
       }
+      // Check the root-owned durable active-job marker before classifying a
+      // client-requirement mismatch or querying XPC: an active or unreadable
+      // marker fails closed immediately without trusting XPC or claiming a
+      // signing mismatch.
+      switch activeJobMarkerObserver(snapshot.helperPID) {
+      case .working:
+        return DetailedObservation(work: .working, helperLoadedButStopped: false)
+      case .unknown:
+        return DetailedObservation(work: .unknown, helperLoadedButStopped: false)
+      case .idle:
+        break
+      }
+      // When the registered LaunchDaemon plist's client requirement rejects
+      // this app, XPC will deterministically fail with errSecCSReqFailed
+      // (-67050). Keep failing closed (never run disk checks while an
+      // unverified live helper exists), and report the client-requirement
+      // mismatch distinctly now that the durable marker is confirmed idle.
+      if !clientRequirementMatchesApp() {
+        return DetailedObservation(
+          work: .unknown,
+          helperLoadedButStopped: false,
+          incompatibleClientRequirement: true
+        )
+      }
       // Strictly fail closed unless the running helper confirms via XPC that no
       // in-process job (credential validation, package import, install, or
       // removal) is active. Never bypass an unverified running daemon into host
@@ -77,6 +139,48 @@
         work: reply == .busy ? .working : .idle,
         helperLoadedButStopped: false
       )
+    }
+
+    /// Checks locally (zero XPC, never waking a stopped launchd helper) whether
+    /// the installed LaunchDaemon plist's `OMARCHY_CLIENT_CODE_SIGNING_REQUIREMENT`
+    /// accepts `bundleURL`.
+    ///
+    /// Returns `nil` when no LaunchDaemon plist exists on disk or cannot be
+    /// read (avoiding false mismatch claims during a TOCTOU unlink), `true`
+    /// when the plist carries a non-empty client requirement satisfied by the
+    /// app, and `false` when the readable plist lacks a client requirement or
+    /// rejects the app.
+    public static func installedClientRequirementMatch(
+      bundleURL: URL = Bundle.main.bundleURL,
+      launchDaemonPath: String = InstallerProductIdentity.systemLaunchDaemonPath,
+      fileExists: (String) -> Bool = { FileManager.default.fileExists(atPath: $0) },
+      satisfiesClientRequirement: ((URL, String) -> Bool)? = nil
+    ) -> Bool? {
+      guard fileExists(launchDaemonPath) else {
+        return nil
+      }
+      let plistData: Data
+      do {
+        plistData = try Data(contentsOf: URL(fileURLWithPath: launchDaemonPath))
+      } catch {
+        return nil
+      }
+      guard
+        let plist = try? PropertyListSerialization.propertyList(from: plistData, format: nil)
+          as? [String: Any],
+        let env = plist["EnvironmentVariables"] as? [String: String],
+        let requirement = env[InstallerProductIdentity.clientRequirementEnvironmentVariable],
+        !requirement.isEmpty
+      else {
+        return false
+      }
+      if let check = satisfiesClientRequirement {
+        return check(bundleURL, requirement)
+      }
+      if bundleURL.standardizedFileURL == Bundle.main.bundleURL.standardizedFileURL {
+        return Self.runningCodeSatisfiesRequirement(requirement)
+      }
+      return Self.codeSatisfiesRequirement(bundleURL: bundleURL, requirementText: requirement)
     }
 
     /// Checks locally (zero XPC, never waking a stopped launchd helper) whether
@@ -219,6 +323,22 @@
       return digest.map { String(format: "%02x", $0) }.joined()
     }
 
+    private static func runningCodeSatisfiesRequirement(_ requirementText: String) -> Bool {
+      var requirement: SecRequirement?
+      guard
+        SecRequirementCreateWithString(requirementText as CFString, [], &requirement)
+          == errSecSuccess,
+        let requirement
+      else {
+        return false
+      }
+      var code: SecCode?
+      guard SecCodeCopySelf([], &code) == errSecSuccess, let code else {
+        return false
+      }
+      return SecCodeCheckValidity(code, [], requirement) == errSecSuccess
+    }
+
     private static func codeSatisfiesRequirement(bundleURL: URL, requirementText: String) -> Bool {
       var requirement: SecRequirement?
       guard
@@ -269,7 +389,7 @@
           )
         }
         let pidText = line.split(separator: "=").last?.trimmingCharacters(in: .whitespaces)
-        guard let pid = Int(pidText ?? ""), pid > 0 else {
+        guard let pid = Int32(pidText ?? ""), pid > 0 else {
           return ProcessSnapshot(observation: .unknown, helperAliveWithoutChild: false)
         }
         let table = Self.runWithStatus("/bin/ps", ["-axo", "ppid="])
@@ -277,11 +397,12 @@
           return ProcessSnapshot(observation: .unknown, helperAliveWithoutChild: false)
         }
         let hasChild = table.output.split(separator: "\n").contains {
-          Int($0.trimmingCharacters(in: .whitespaces)) == pid
+          Int32($0.trimmingCharacters(in: .whitespaces)) == pid
         }
         return ProcessSnapshot(
           observation: hasChild ? .working : .idle,
-          helperAliveWithoutChild: !hasChild
+          helperAliveWithoutChild: !hasChild,
+          helperPID: pid
         )
       }.value
     }
@@ -308,6 +429,11 @@
   public enum HostWorkUnknownReason: Equatable, Sendable {
     /// Helper state could not be verified (while the resize process probe was clear).
     case helperUnverifiable
+    /// The registered `/Library/LaunchDaemons` helper plist has a client
+    /// code-signing requirement that rejects this app bundle (for example a
+    /// leftover developer `.pkg` or ad-hoc `cdhash`-pinned daemon), so XPC
+    /// verification cannot succeed and restarting alone will not clear it.
+    case incompatibleHelperService
     /// The `diskutil apfs resizeContainer` process probe failed or saw an
     /// unreadable `(diskutil)` process. Never displays post-update restart advice.
     case resizeProbeFailed
@@ -326,6 +452,9 @@
     case busy
     /// A live helper could not confirm inactivity via XPC (never unload it).
     case helperWorkUnknown
+    /// A live helper is running under a LaunchDaemon plist whose client
+    /// code-signing requirement rejects this app bundle.
+    case incompatibleHelperService
     /// Active APFS resize status could not be verified.
     case resizeStatusUnknown
   }
@@ -349,7 +478,8 @@
         return .resizeStatusUnknown
       }
       if helperObservation.work == .unknown {
-        return .helperWorkUnknown
+        return helperObservation.incompatibleClientRequirement
+          ? .incompatibleHelperService : .helperWorkUnknown
       }
       // Helper is verifiably idle and resizeState == .none.
       // For self-installing builds (`canInstall == true`), when the helper is
@@ -423,7 +553,8 @@
       }
     }
 
-    private let observeHelperWork: @Sendable () async -> InstallerHelperWorkObservation
+    private let observeHelperWorkDetailed:
+      @Sendable () async -> StartupHelperWorkProbe.DetailedObservation
     private let detectActiveResize: @Sendable () async -> ActiveAPFSResizeDetectionResult
     private let inspectHost: @Sendable () async throws -> AppleSiliconHostInspection
     private let inspectTrappedTopology:
@@ -440,7 +571,29 @@
       inspectEngine:
         @escaping @Sendable (AppleSiliconHostInspection) async throws -> EngineInspectionOutput
     ) {
-      self.observeHelperWork = observeHelperWork
+      self.observeHelperWorkDetailed = {
+        StartupHelperWorkProbe.DetailedObservation(
+          work: await observeHelperWork(),
+          helperLoadedButStopped: false
+        )
+      }
+      self.detectActiveResize = detectActiveResize
+      self.inspectHost = inspectHost
+      self.inspectTrappedTopology = inspectTrappedTopology
+      self.inspectEngine = inspectEngine
+    }
+
+    public init(
+      observeHelperWorkDetailed:
+        @escaping @Sendable () async -> StartupHelperWorkProbe.DetailedObservation,
+      detectActiveResize: @escaping @Sendable () async -> ActiveAPFSResizeDetectionResult,
+      inspectHost: @escaping @Sendable () async throws -> AppleSiliconHostInspection,
+      inspectTrappedTopology:
+        @escaping @Sendable (AppleSiliconHostInspection) async -> MacOSTrappedTopology,
+      inspectEngine:
+        @escaping @Sendable (AppleSiliconHostInspection) async throws -> EngineInspectionOutput
+    ) {
+      self.observeHelperWorkDetailed = observeHelperWorkDetailed
       self.detectActiveResize = detectActiveResize
       self.inspectHost = inspectHost
       self.inspectTrappedTopology = inspectTrappedTopology
@@ -452,6 +605,56 @@
     /// bundled-engine tarball unpack and duplicate `diskutil` probes on Welcome.
     public static func native(
       observeHelperWork: @escaping @Sendable () async -> InstallerHelperWorkObservation,
+      detectActiveResize: @escaping @Sendable () async -> ActiveAPFSResizeDetectionResult,
+      probeTopology: @escaping @Sendable () async throws -> StorageTopology = {
+        try await Task.detached(priority: .userInitiated) {
+          try StorageTopologyProbe().probe()
+        }.value
+      },
+      inspectHost:
+        @escaping @Sendable (StorageTopology) async throws -> AppleSiliconHostInspection =
+        { topology in
+          try await Task.detached(priority: .userInitiated) {
+            try AppleSiliconHostInspector().inspect(using: topology)
+          }.value
+        },
+      readFirmware: @escaping @Sendable () async throws -> HostFirmwareProfile = {
+        try await Task.detached(priority: .userInitiated) {
+          try IOKitHostFirmwareReader().read()
+        }.value
+      },
+      planner: NativeInstallPlanner = NativeInstallPlanner(),
+      metadata: InstallerPayloadMetadata = .bundledDefault,
+      onTopologyCaptured: (@Sendable (StorageTopology) -> Void)? = nil,
+      onRecognitionCaptured: (@Sendable (StorageInstallRecognition) -> Void)? = nil,
+      fallbackInspectEngine:
+        (@Sendable (AppleSiliconHostInspection) async throws -> EngineInspectionOutput)? = nil
+    ) -> HostInspectionGate {
+      native(
+        observeHelperWorkDetailed: {
+          StartupHelperWorkProbe.DetailedObservation(
+            work: await observeHelperWork(),
+            helperLoadedButStopped: false
+          )
+        },
+        detectActiveResize: detectActiveResize,
+        probeTopology: probeTopology,
+        inspectHost: inspectHost,
+        readFirmware: readFirmware,
+        planner: planner,
+        metadata: metadata,
+        onTopologyCaptured: onTopologyCaptured,
+        onRecognitionCaptured: onRecognitionCaptured,
+        fallbackInspectEngine: fallbackInspectEngine
+      )
+    }
+
+    /// Constructs a `HostInspectionGate` backed by a single native
+    /// `StorageTopology` probe and `NativeInstallPlanner`, preserving detailed
+    /// helper work-probe diagnostics (such as client-requirement mismatches).
+    public static func native(
+      observeHelperWorkDetailed:
+        @escaping @Sendable () async -> StartupHelperWorkProbe.DetailedObservation,
       detectActiveResize: @escaping @Sendable () async -> ActiveAPFSResizeDetectionResult,
       probeTopology: @escaping @Sendable () async throws -> StorageTopology = {
         try await Task.detached(priority: .userInitiated) {
@@ -492,7 +695,7 @@
 
       let box = CapturedTopologyBox()
       return HostInspectionGate(
-        observeHelperWork: observeHelperWork,
+        observeHelperWorkDetailed: observeHelperWorkDetailed,
         detectActiveResize: detectActiveResize,
         inspectHost: {
           let topology = try await probeTopology()
@@ -575,10 +778,10 @@
       engineUnavailableMessage: String,
       engineIdentityMismatchMessage: String
     ) async throws -> HostInspectionGateOutcome {
-      let workState = await observeHelperWork()
+      let helperObservation = await observeHelperWorkDetailed()
       let resizeState = await detectActiveResize()
 
-      switch workState {
+      switch helperObservation.work {
       case .working:
         return .activeWork(
           helperWorking: true,
@@ -588,9 +791,15 @@
         if let active = resizeState.firstActiveProcess {
           return .activeWork(helperWorking: false, activeResize: active)
         }
-        return .helperWorkUnknown(
-          reason: resizeState == .probeFailed ? .resizeProbeFailed : .helperUnverifiable
-        )
+        let reason: HostWorkUnknownReason
+        if resizeState == .probeFailed {
+          reason = .resizeProbeFailed
+        } else if helperObservation.incompatibleClientRequirement {
+          reason = .incompatibleHelperService
+        } else {
+          reason = .helperUnverifiable
+        }
+        return .helperWorkUnknown(reason: reason)
       case .idle:
         switch resizeState {
         case .active(let processes, _):

@@ -50,6 +50,10 @@
     case busy
     /// This build cannot install the helper itself.
     case unavailable
+    /// A registered helper plist whose client code-signing requirement rejects
+    /// this app remained in place after `SMJobBless` (for example a higher-build
+    /// developer `.pkg` helper that `SMJobBless` cannot downgrade).
+    case incompatibleInstalledHelper
     /// Installation reported success but the helper does not answer, or the
     /// installation failed outright. The message is for diagnostics only.
     case failed(String)
@@ -61,6 +65,13 @@
     /// Cheap and synchronous, safe on the main actor: whether launchd has the
     /// helper's job file.
     var isRegistered: Bool { get }
+    /// Whether the registered LaunchDaemon plist's client code-signing
+    /// requirement accepts this app bundle.
+    ///
+    /// Checked locally without XPC so a stopped incompatible daemon is never
+    /// woken just to reject this app. Returns `true` when no plist is
+    /// registered.
+    var installedClientRequirementMatchesApp: Bool { get }
     /// How the helper answered a ping: yes, refused quickly, or not in time.
     func ping() async -> AuthenticatedEngineXPCSubmitter.PingResult
     /// True if the installed helper agrees to be replaced by this token (no
@@ -79,6 +90,10 @@
     func isLoaded() async -> Bool
     /// The build the running helper reports, or nil when it reports none.
     func reportedVersion() async -> String?
+  }
+
+  extension InstallerHelperProbing {
+    public var installedClientRequirementMatchesApp: Bool { true }
   }
 
   public enum InstallerHelperWorkObservation: Equatable, Sendable {
@@ -213,6 +228,12 @@
       guard probe.isRegistered else {
         return .missing
       }
+      // A registered plist whose client code-signing requirement rejects this
+      // app can never answer an XPC ping: avoid waking a stopped incompatible
+      // daemon over Mach IPC.
+      guard probe.installedClientRequirementMatchesApp else {
+        return await probe.isLoaded() ? .outdated : .disabled
+      }
       switch await probe.ping() {
       case .answered:
         break
@@ -281,18 +302,26 @@
       let clearance: Clearance
       switch status {
       case .outdated:
-        switch await probe.prepareForReplacement(token: token) {
-        case true?:
-          clearance = .held
-        case false?:
-          return .busy
-        case nil:
-          // The reply may have been lost after a hold was granted; release
-          // it, which only the holder's token can, so the helper doesn't
-          // refuse work until it lapses.
-          await probe.cancelReplacement(token: token)
+        if !probe.installedClientRequirementMatchesApp {
+          // The installed daemon's client requirement rejects this app, so
+          // asking it over XPC would only wake a stopped incompatible daemon
+          // to get rejected. Verify idle passively instead.
           guard await probe.observeWork() == .idle else { return .busy }
           clearance = .unaskable
+        } else {
+          switch await probe.prepareForReplacement(token: token) {
+          case true?:
+            clearance = .held
+          case false?:
+            return .busy
+          case nil:
+            // The reply may have been lost after a hold was granted; release
+            // it, which only the holder's token can, so the helper doesn't
+            // refuse work until it lapses.
+            await probe.cancelReplacement(token: token)
+            guard await probe.observeWork() == .idle else { return .busy }
+            clearance = .unaskable
+          }
         }
       default:
         // Even when launchd has no plist registered (.missing) or the job is
@@ -303,7 +332,9 @@
         clearance = .nothingInstalled
       }
       guard !Task.isCancelled else {
-        await probe.cancelReplacement(token: token)
+        if probe.installedClientRequirementMatchesApp {
+          await probe.cancelReplacement(token: token)
+        }
         return .cancelled
       }
       let confirm: @Sendable () async -> Bool = {
@@ -312,7 +343,7 @@
         return clear && !Task.isCancelled
       }
       let outcome = await bless(authorization, confirm: confirm)
-      if !outcome.installed {
+      if !outcome.installed, probe.installedClientRequirementMatchesApp {
         await probe.cancelReplacement(token: token)
       }
       return outcome
@@ -342,6 +373,9 @@
           // Even without a LaunchDaemon plist, re-verify the durable work-state
           // marker and process list right before blessing so an orphaned active
           // helper cannot be interrupted.
+          return await probe.observeWork() == .idle
+        }
+        if !probe.installedClientRequirementMatchesApp {
           return await probe.observeWork() == .idle
         }
         // Whatever is installed now is asked first: a newer helper another
@@ -396,6 +430,9 @@
     private func confirmCurrent(
       _ outcome: InstallerHelperProvisioningOutcome
     ) async -> InstallerHelperProvisioningOutcome {
+      guard probe.installedClientRequirementMatchesApp else {
+        return .incompatibleInstalledHelper
+      }
       switch await probeStatus() {
       case .current:
         let housekeeping = housekeeping
@@ -459,6 +496,10 @@
       FileManager.default.fileExists(
         atPath: InstallerProductIdentity.systemLaunchDaemonPath
       )
+    }
+
+    public var installedClientRequirementMatchesApp: Bool {
+      StartupHelperWorkProbe.installedClientRequirementMatch() ?? true
     }
 
     /// `launchctl print` needs no privileges for a system job and fails when

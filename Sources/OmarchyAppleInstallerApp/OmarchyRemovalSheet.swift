@@ -204,6 +204,7 @@ struct OmarchyRemovalSheet: View {
             .font(OmarchyTheme.detail)
             .foregroundStyle(OmarchyTheme.secondaryText)
             .fixedSize(horizontal: false, vertical: true)
+            .textSelection(.enabled)
             .accessibilityIdentifier("removal-message")
             .reportsFrame("removal-message", to: onControlFrame)
         }
@@ -449,6 +450,9 @@ struct OmarchyRemovalSheet: View {
       case .helperWorkUnknown:
         message = PlainLanguage.removalWorkStateUnknown
         return
+      case .incompatibleHelperService:
+        message = PlainLanguage.removalIncompatibleHelperService
+        return
       case .resizeStatusUnknown:
         message = PlainLanguage.removalResizeStatusUnknown
         return
@@ -566,6 +570,13 @@ struct OmarchyRemovalSheet: View {
       accountVerifiedForSession = false
       message = PlainLanguage.removalWorkStateUnknown
       return
+    case .incompatibleHelperService:
+      password = ""
+      accountVerifiedForSession = false
+      needsAccountFirst = false
+      reenablingHelper = false
+      message = PlainLanguage.removalIncompatibleHelperService
+      return
     case .resizeStatusUnknown:
       password = ""
       accountVerifiedForSession = false
@@ -586,6 +597,10 @@ struct OmarchyRemovalSheet: View {
         reenablingHelper = true
         message = PlainLanguage.removalSwitchedOff
       } else {
+        if error as? InstallerHelperSetupError == .incompatibleInstalledHelper {
+          needsAccountFirst = false
+          reenablingHelper = false
+        }
         message = PlainLanguage.removalHelperSetupMessage(for: error)
       }
       return
@@ -699,6 +714,14 @@ struct OmarchyRemovalSheet: View {
       accountVerifiedForSession = false
       message = PlainLanguage.removalWorkStateUnknown
       return
+    case .incompatibleHelperService:
+      busy = false
+      password = ""
+      accountVerifiedForSession = false
+      needsAccountFirst = false
+      reenablingHelper = false
+      message = PlainLanguage.removalIncompatibleHelperService
+      return
     case .resizeStatusUnknown:
       busy = false
       password = ""
@@ -719,6 +742,10 @@ struct OmarchyRemovalSheet: View {
       busy = false
       password = ""
       accountVerifiedForSession = false
+      if error as? InstallerHelperSetupError == .incompatibleInstalledHelper {
+        needsAccountFirst = false
+        reenablingHelper = false
+      }
       message = PlainLanguage.removalHelperSetupMessage(for: error)
       return
     }
@@ -840,7 +867,7 @@ struct OmarchyRemovalSheet: View {
     } catch {
       let helperRetired = await RemovalOutcomeProbe.helperRetired()
       let helperStays = RemovalOutcomeProbe.helperStaysAfterRemoval(
-        appCanInstallHelper: InstallerHelperSetup.canInstall)
+        appCanInstallHelper: InstallerHelperSetup.declared)
       // A helper that stays is asked: only its records show the removal
       // completed and set aside the earlier installation's journals.
       let keptHelper =

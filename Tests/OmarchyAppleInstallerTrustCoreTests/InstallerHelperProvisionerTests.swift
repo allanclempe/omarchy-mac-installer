@@ -810,6 +810,80 @@
         XCTAssertEqual(outcome, .busy)
         XCTAssertEqual(blesser.calls, [])
       }
+      // 5. Incompatible client signing requirement (e.g. leftover dev .pkg cdhash plist):
+      //    never wakes the stopped daemon over XPC before blessing, replaces cleanly when
+      //    SMJobBless installs a matching build, and fails distinctly without waking the
+      //    daemon if SMJobBless leaves the incompatible plist in place (e.g. downgrade).
+      do {
+        let upgradeProbe = FakeProbe(
+          registered: true, answering: false, loaded: true, installsVersion: "28",
+          work: .idle, clientRequirementMatches: false, installsMatchingClientRequirement: true)
+        let statusBefore = await provisioner(upgradeProbe, bundled: "28").probeStatus()
+        XCTAssertEqual(statusBefore, .outdated)
+        XCTAssertEqual(upgradeProbe.pings, 0)
+
+        let upgradeBlesser = FakeBlesser(silent: .blessed, installing: upgradeProbe)
+        let upgraded = await provisioner(
+          upgradeProbe,
+          blesser: upgradeBlesser,
+          bundled: "28"
+        ).ensureCurrent(owner)
+        XCTAssertEqual(upgraded, .installedSilently)
+        XCTAssertEqual(upgradeBlesser.calls, [.silent("owner")])
+        XCTAssertEqual(upgradeProbe.replacementCallCount, 0)
+        XCTAssertEqual(upgradeProbe.cancels, 0)
+        XCTAssertEqual(upgradeProbe.pings, 1, "Only confirmCurrent after bless may ping")
+
+        let downgradeProbe = FakeProbe(
+          registered: true, answering: false, loaded: true, installsVersion: nil,
+          work: .idle, clientRequirementMatches: false, installsMatchingClientRequirement: false)
+        let downgradeBlesser = FakeBlesser(silent: .blessed, installing: downgradeProbe)
+        let downgraded = await provisioner(
+          downgradeProbe,
+          blesser: downgradeBlesser,
+          bundled: "27"
+        ).ensureCurrent(owner)
+        XCTAssertEqual(downgraded, .incompatibleInstalledHelper)
+        XCTAssertEqual(downgradeBlesser.calls, [.silent("owner")])
+        XCTAssertEqual(downgradeProbe.pings, 0)
+        XCTAssertEqual(downgradeProbe.replacementCallCount, 0)
+        XCTAssertEqual(downgradeProbe.cancels, 0)
+
+        let busyProbe = FakeProbe(
+          registered: true, answering: false, loaded: true, installsVersion: "28",
+          work: .working, clientRequirementMatches: false, installsMatchingClientRequirement: true)
+        let busyBlesser = FakeBlesser(silent: .blessed, installing: busyProbe)
+        let busyOutcome = await provisioner(
+          busyProbe,
+          blesser: busyBlesser,
+          bundled: "28"
+        ).ensureCurrent(owner)
+        XCTAssertEqual(busyOutcome, .busy)
+        XCTAssertEqual(busyBlesser.calls, [])
+        XCTAssertEqual(busyProbe.pings, 0)
+        XCTAssertEqual(busyProbe.replacementCallCount, 0)
+
+        // If another installer replaces the incompatible plist with a matching
+        // one before `confirm` runs, `stillClear()` acquires a replacement hold
+        // and must release it when `observeWork()` declines the bless.
+        let flippedProbe = FakeProbe(
+          registered: true, answering: false, loaded: true, installsVersion: "28",
+          replacement: true, work: .idle, laterWork: .working,
+          clientRequirementMatches: false, installsMatchingClientRequirement: true)
+        let flippedBlesser = FakeBlesser(
+          silent: .blessed,
+          installing: flippedProbe,
+          beforeConfirm: { flippedProbe.setClientRequirementMatches(true) }
+        )
+        let flippedOutcome = await provisioner(
+          flippedProbe,
+          blesser: flippedBlesser,
+          bundled: "28"
+        ).ensureCurrent(owner)
+        XCTAssertEqual(flippedOutcome, .busy)
+        XCTAssertEqual(flippedProbe.replacementCallCount, 1)
+        XCTAssertEqual(flippedProbe.cancels, 1)
+      }
     }
 
     func testMissingOrUnregisteredHelperChecksObserveWorkBeforeAndDuringBless() async {
@@ -1136,6 +1210,8 @@
     private var answering: Bool
     private let loaded: Bool
     private let slow: Bool
+    private var clientRequirementMatches: Bool
+    private let installsMatchingClientRequirement: Bool
     private var replacement: [Bool?]
     private var workObservations: [InstallerHelperWorkObservation]
     private var cancelled = 0
@@ -1156,6 +1232,8 @@
       version: String? = nil, installsVersion: String? = nil, replacement: Bool? = nil,
       laterReplacement: Bool?? = nil, work: InstallerHelperWorkObservation = .idle,
       laterWork: InstallerHelperWorkObservation? = nil,
+      clientRequirementMatches: Bool = true,
+      installsMatchingClientRequirement: Bool = true,
       onLaterReplacement: (@Sendable () -> Void)? = nil
     ) {
       // The first answer is for the request; the next, if given, for the
@@ -1165,6 +1243,8 @@
       self.registered = registered
       self.loaded = loaded || slow
       self.slow = slow
+      self.clientRequirementMatches = clientRequirementMatches
+      self.installsMatchingClientRequirement = installsMatchingClientRequirement
       self.answering = answering && registered
       self.version = version
       self.installsVersion = installsVersion
@@ -1172,8 +1252,12 @@
     }
 
     var pings: Int { lock.withLock { pingCount } }
+    var replacementCallCount: Int { lock.withLock { replacementCalls } }
 
     var isRegistered: Bool { lock.withLock { registered } }
+    var installedClientRequirementMatchesApp: Bool {
+      lock.withLock { !registered || clientRequirementMatches }
+    }
 
     func ping() async -> AuthenticatedEngineXPCSubmitter.PingResult {
       lock.withLock {
@@ -1215,10 +1299,15 @@
       lock.withLock { answering ? version : nil }
     }
 
+    func setClientRequirementMatches(_ matches: Bool) {
+      lock.withLock { clientRequirementMatches = matches }
+    }
+
     func installBundledHelper() {
       lock.withLock {
         registered = true
-        answering = installsVersion != nil
+        clientRequirementMatches = installsMatchingClientRequirement
+        answering = installsVersion != nil && installsMatchingClientRequirement
         version = installsVersion
       }
     }
@@ -1235,16 +1324,19 @@
     private let silent: InstallerHelperBlessResult
     private let dialog: InstallerHelperBlessResult
     private weak var installing: FakeProbe?
+    private let beforeConfirm: (@Sendable () -> Void)?
     private var recorded: [Call] = []
 
     init(
       silent: InstallerHelperBlessResult = .failed("unexpected"),
       dialog: InstallerHelperBlessResult = .failed("unexpected"),
-      installing: FakeProbe? = nil
+      installing: FakeProbe? = nil,
+      beforeConfirm: (@Sendable () -> Void)? = nil
     ) {
       self.silent = silent
       self.dialog = dialog
       self.installing = installing
+      self.beforeConfirm = beforeConfirm
     }
 
     var calls: [Call] { lock.withLock { recorded } }
@@ -1270,6 +1362,7 @@
       _ result: InstallerHelperBlessResult, _ confirm: @Sendable () async -> Bool
     ) async -> InstallerHelperBlessResult {
       guard result == .blessed else { return result }
+      beforeConfirm?()
       guard await confirm() else {
         lock.withLock { recorded.append(.declined) }
         return .declined

@@ -264,6 +264,8 @@
           phase = .unsupported(PlainLanguage.activeWork(activeWork).on(host))
         } else if host.workStateUnknownReason == .resizeProbeFailed {
           phase = .unsupported(PlainLanguage.resizeStatusUnknown.on(host))
+        } else if host.workStateUnknownReason == .incompatibleHelperService {
+          phase = .unsupported(PlainLanguage.incompatibleHelperService.on(host))
         } else if host.workStateUnknown {
           phase = .unsupported(PlainLanguage.workStateUnknown.on(host))
         } else if let trapped = host.trappedContainer {
@@ -748,6 +750,7 @@
           case .switchedOff: .helperSwitchedOff
           case .busy: .helperBusy
           case .notAdministrator: .notAdministrator
+          case .incompatibleInstalledHelper: .incompatibleHelperService
           case .unavailable, .failed: .helperSetupFailed
           }
         let reopened = context.failed(sheetError)

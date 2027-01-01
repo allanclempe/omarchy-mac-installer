@@ -64,21 +64,41 @@
       XCTAssertEqual(recorder.events, [])
     }
 
+    func testADeveloperPackageMarkedHelperStaysInPlaceEvenWithAuthorizedClients() throws {
+      // A team-signed developer package copies its helper to
+      // PrivilegedHelperTools with SMAuthorizedClients, and marks its launchd
+      // job as package-installed so its pinned decoder requirement survives a
+      // removal.
+      let paths = try makeInstalledHelper()
+      let recorder = Recorder()
+
+      let helper = uninstaller(
+        paths, recorder, declaresAuthorizedClients: true, installedByPackage: true)
+      XCTAssertFalse(helper.uninstallsAfterRemoval)
+      helper.uninstallNow()
+
+      assertStillInstalled(paths)
+      XCTAssertEqual(recorder.events, [])
+    }
+
     func testOnlyABlessedHelperRunningFromItsFixedBinaryUninstalls() throws {
       let binary = root.appendingPathComponent("PrivilegedHelperTools/probe.helper")
-      let cases: [(URL, Bool, Bool)] = [
-        (binary, true, true),
-        (root.appendingPathComponent("PrivilegedHelperTools/./probe.helper"), true, true),
-        (binary, false, false),
+      let cases: [(URL, Bool, Bool, Bool)] = [
+        (binary, true, false, true),
+        (root.appendingPathComponent("PrivilegedHelperTools/./probe.helper"), true, false, true),
+        (binary, false, false, false),
+        (binary, true, true, false),
         (
-          root.appendingPathComponent("Applications/A.app/Contents/MacOS/probe.helper"), true, false
+          root.appendingPathComponent("Applications/A.app/Contents/MacOS/probe.helper"), true,
+          false, false
         ),
       ]
-      for (executable, declares, expected) in cases {
+      for (executable, declares, packaged, expected) in cases {
         XCTAssertEqual(
           LaunchdHelperSelfUninstaller.installedBySMJobBless(
-            executable: executable, binary: binary, declaresAuthorizedClients: declares),
-          expected, "\(executable.path) declares \(declares)")
+            executable: executable, binary: binary, declaresAuthorizedClients: declares,
+            installedByPackage: packaged),
+          expected, "\(executable.path) declares \(declares) packaged \(packaged)")
       }
     }
 
@@ -108,23 +128,46 @@
       XCTAssertEqual(recorder.events, [], "unloading waits for the reply to reach the app")
     }
 
-    func testTheAppTellsWhichRegisteredHelperStaysAfterRemoval() {
+    func testTheAppTellsWhichRegisteredHelperStaysAfterRemoval() throws {
       let blessed = "/Library/PrivilegedHelperTools/probe.helper"
-      let cases: [(String?, Bool, Bool)] = [
-        (nil, true, false),
-        (nil, false, false),
-        (blessed, true, false),
-        ("/Library/PrivilegedHelperTools/./probe.helper", true, false),
-        (blessed, false, true),
-        ("/Applications/Probe.app/Contents/Library/LaunchServices/probe.helper", true, true),
-        ("/Applications/Probe.app/Contents/Library/LaunchServices/probe.helper", false, true),
+      let cases: [(String?, Bool, Bool, Bool)] = [
+        (nil, true, false, false),
+        (nil, false, false, false),
+        (nil, true, true, false),
+        (blessed, true, false, false),
+        ("/Library/PrivilegedHelperTools/./probe.helper", true, false, false),
+        (blessed, true, true, true),
+        (blessed, false, false, true),
+        ("/Applications/Probe.app/Contents/Library/LaunchServices/probe.helper", true, false, true),
+        (
+          "/Applications/Probe.app/Contents/Library/LaunchServices/probe.helper", false, false, true
+        ),
       ]
-      for (program, canInstall, stays) in cases {
+      for (program, canInstall, packaged, stays) in cases {
         XCTAssertEqual(
           HelperRemovalFate.staysAfterRemoval(
-            jobProgram: program, appCanInstallHelper: canInstall, blessedBinary: blessed),
-          stays, "\(program ?? "no job") canInstall \(canInstall)")
+            jobProgram: program, appCanInstallHelper: canInstall,
+            installedByPackage: packaged, blessedBinary: blessed),
+          stays, "\(program ?? "no job") canInstall \(canInstall) packaged \(packaged)")
       }
+
+      let markedPlist = root.appendingPathComponent("marked.plist")
+      try PropertyListSerialization.data(
+        fromPropertyList: [
+          "Program": blessed,
+          "EnvironmentVariables": [HelperRemovalFate.packageInstalledEnvironmentVariable: "1"],
+        ], format: .xml, options: 0
+      ).write(to: markedPlist)
+      let unmarkedPlist = root.appendingPathComponent("unmarked.plist")
+      try PropertyListSerialization.data(
+        fromPropertyList: ["Program": blessed, "EnvironmentVariables": [:]], format: .xml,
+        options: 0
+      ).write(to: unmarkedPlist)
+      XCTAssertTrue(HelperRemovalFate.isInstalledByPackage(atPath: markedPlist.path))
+      XCTAssertFalse(HelperRemovalFate.isInstalledByPackage(atPath: unmarkedPlist.path))
+      XCTAssertFalse(
+        HelperRemovalFate.isInstalledByPackage(
+          atPath: root.appendingPathComponent("missing.plist").path))
     }
 
     func testTheHelperAndTheAppNormalizeSymlinkedPathsTheSameWay() throws {
@@ -255,7 +298,8 @@
     /// the app that may install it: the `SMJobBless` case.
     private func uninstaller(
       _ paths: Paths, _ recorder: Recorder, delay: Duration = .zero,
-      executable: URL? = nil, declaresAuthorizedClients: Bool = true
+      executable: URL? = nil, declaresAuthorizedClients: Bool = true,
+      installedByPackage: Bool = false
     ) -> LaunchdHelperSelfUninstaller {
       LaunchdHelperSelfUninstaller(
         label: "probe.helper", jobFile: paths.jobFile, binary: paths.binary,
@@ -263,7 +307,8 @@
         unload: { recorder.record("unload:\($0)") },
         exitProcess: { recorder.record("exit") },
         executable: executable ?? paths.binary,
-        declaresAuthorizedClients: declaresAuthorizedClients)
+        declaresAuthorizedClients: declaresAuthorizedClients,
+        installedByPackage: installedByPackage)
     }
   }
 #endif
