@@ -4,6 +4,7 @@ import hashlib
 import importlib.machinery
 import importlib.util
 import json
+import os
 from pathlib import Path
 import shutil
 import struct
@@ -816,16 +817,124 @@ class BuildDirectoryTest(unittest.TestCase):
 
 class SubvolumeTest(unittest.TestCase):
     def test_the_five_subvolumes_and_snappers(self):
-        check.check_subvolumes(["@", "@home", "@log", "@pkg", "@factory"])
-        check.check_subvolumes(["@", "@home", "@log", "@pkg", "@factory", "@/.snapshots"])
+        self.assertFalse(check.check_subvolumes(["@", "@home", "@log", "@pkg", "@factory"]))
+        self.assertFalse(check.check_subvolumes(["@", "@home", "@log", "@pkg", "@factory", "@/.snapshots"]))
+
+    def test_optional_tmp_subvolume_and_coupling(self):
+        self.assertTrue(check.check_subvolumes(["@", "@home", "@log", "@pkg", "@factory", "@tmp"]))
+        self.assertTrue(check.check_subvolumes(["@", "@home", "@log", "@pkg", "@factory", "@tmp", "@/.snapshots"]))
+        self.assertTrue(check.check_subvolumes(["@", "@home", "@log", "@pkg", "@factory", "@tmp"], expect_tmp=True))
+        self.assertFalse(check.check_subvolumes(["@", "@home", "@log", "@pkg", "@factory"], expect_tmp=False))
+        with self.assertRaisesRegex(check.CheckError, "subvolumes"):
+            check.check_subvolumes(["@", "@home", "@log", "@pkg", "@factory"], expect_tmp=True)
+        with self.assertRaisesRegex(check.CheckError, "subvolumes"):
+            check.check_subvolumes(["@", "@home", "@log", "@pkg", "@factory", "@tmp"], expect_tmp=False)
 
     def test_a_missing_extra_or_other_nested_subvolume(self):
         for listed in (["@", "@home", "@log", "@factory"],
                        ["@", "@home", "@log", "@pkg", "@factory", "@swap"],
+                       ["@", "@home", "@log", "@pkg", "@factory", "@tmp", "@swap"],
                        ["@", "@home", "@log", "@pkg", "@factory", "@/.snapshots", "@/.snapshots/1/snapshot"],
                        ["@", "@home", "@log", "@pkg", "@factory", "@factory/.snapshots"]):
             with self.subTest(listed), self.assertRaisesRegex(check.CheckError, "subvolumes"):
                 check.check_subvolumes(listed)
+
+
+class FstabTest(unittest.TestCase):
+    """fstab accepts the base six lines (rc/stable) and optionally the exact /tmp subvol=/@tmp line (#24521)."""
+
+    BASE = [
+        f"UUID={check.ROOT_UUID}  /                      btrfs  noatime,compress=zstd,x-systemd.growfs,subvol=@       0 0",
+        f"UUID={check.ROOT_UUID}  /home                  btrfs  noatime,compress=zstd,subvol=@home   0 0",
+        f"UUID={check.ROOT_UUID}  /var/log               btrfs  noatime,compress=zstd,subvol=@log    0 0",
+        f"UUID={check.ROOT_UUID}  /var/cache/pacman/pkg  btrfs  noatime,compress=zstd,subvol=@pkg    0 0",
+        f"UUID={check.BOOT_UUID}  /boot                  ext4   defaults,noatime                     0 2",
+        f"UUID={check.ESP_UUID}                             /boot/efi              vfat   umask=0077                           0 2",
+    ]
+    TMP = (
+        f"UUID={check.ROOT_UUID}\t/tmp\tbtrfs\t"
+        "compress=zstd,relatime,nosuid,nodev,subvol=/@tmp\t0\t0"
+    )
+
+    def setUp(self):
+        self.root = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.root)
+        (self.root / "etc").mkdir()
+
+    def write_fstab(self, lines: list[str]) -> None:
+        (self.root / "etc/fstab").write_text("# /etc/fstab\n" + "\n".join(lines) + "\n")
+
+    def test_without_tmp_line_passes(self):
+        self.write_fstab(self.BASE)
+        self.assertFalse(check.check_fstab(self.root))
+
+    def test_with_exact_tmp_line_passes(self):
+        self.write_fstab([*self.BASE, "# Temporary files on disk (omarchy-apply-tmp)", self.TMP])
+        self.assertTrue(check.check_fstab(self.root))
+
+    def test_wrong_tmp_subvolume_or_options_rejected(self):
+        bad_lines = {
+            "wrong subvolume": f"UUID={check.ROOT_UUID} /tmp btrfs compress=zstd,relatime,nosuid,nodev,subvol=/@temp 0 0",
+            "root subvolume": f"UUID={check.ROOT_UUID} /tmp btrfs compress=zstd,relatime,nosuid,nodev,subvol=/@ 0 0",
+            "missing leading slash": f"UUID={check.ROOT_UUID} /tmp btrfs compress=zstd,relatime,nosuid,nodev,subvol=@tmp 0 0",
+            "wrong uuid": f"UUID={check.BOOT_UUID} /tmp btrfs compress=zstd,relatime,nosuid,nodev,subvol=/@tmp 0 0",
+            "growfs kept": f"UUID={check.ROOT_UUID} /tmp btrfs compress=zstd,x-systemd.growfs,relatime,nosuid,nodev,subvol=/@tmp 0 0",
+            "noatime kept": f"UUID={check.ROOT_UUID} /tmp btrfs noatime,compress=zstd,nosuid,nodev,subvol=/@tmp 0 0",
+            "missing nosuid": f"UUID={check.ROOT_UUID} /tmp btrfs compress=zstd,relatime,nodev,subvol=/@tmp 0 0",
+            "wrong fs_passno": f"UUID={check.ROOT_UUID} /tmp btrfs compress=zstd,relatime,nosuid,nodev,subvol=/@tmp 0 2",
+        }
+        for label, line in bad_lines.items():
+            with self.subTest(label):
+                self.write_fstab([*self.BASE, line])
+                with self.assertRaisesRegex(check.CheckError, "fstab"):
+                    check.check_fstab(self.root)
+
+    def test_foreign_extra_line_rejected(self):
+        foreign = {
+            "extra mount": [*self.BASE, f"UUID={check.ROOT_UUID} /mnt/extra btrfs subvol=@extra 0 0"],
+            "extra mount after tmp": [*self.BASE, self.TMP, "tmpfs /mnt/ram tmpfs defaults 0 0"],
+            "duplicate tmp": [*self.BASE, self.TMP, self.TMP],
+            "tmp in wrong order": [*self.BASE[:4], self.TMP, *self.BASE[4:]],
+        }
+        for label, lines in foreign.items():
+            with self.subTest(label):
+                self.write_fstab(lines)
+                with self.assertRaisesRegex(check.CheckError, "fstab"):
+                    check.check_fstab(self.root)
+
+
+class TmpSubvolumeTest(unittest.TestCase):
+    """@tmp in root.img must be an empty mode-1777 directory tagged user.omarchy.tmp=1."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp)
+        self.subvol = self.tmp / "@tmp"
+        self.subvol.mkdir()
+        self.subvol.chmod(0o1777)
+
+    def test_valid_tagged_empty_tmp_subvolume(self):
+        os.setxattr(self.subvol, "user.omarchy.tmp", b"1")
+        check.check_tmp_subvolume(self.subvol)
+
+    def test_untagged_wrong_tag_wrong_mode_nonempty_or_symlink_rejected(self):
+        with self.assertRaisesRegex(check.CheckError, "user.omarchy.tmp"):
+            check.check_tmp_subvolume(self.subvol)
+        os.setxattr(self.subvol, "user.omarchy.tmp", b"0")
+        with self.assertRaisesRegex(check.CheckError, "user.omarchy.tmp"):
+            check.check_tmp_subvolume(self.subvol)
+        os.setxattr(self.subvol, "user.omarchy.tmp", b"1")
+        self.subvol.chmod(0o755)
+        with self.assertRaisesRegex(check.CheckError, "1777"):
+            check.check_tmp_subvolume(self.subvol)
+        self.subvol.chmod(0o1777)
+        (self.subvol / "leftover").write_text("x")
+        with self.assertRaisesRegex(check.CheckError, "not empty"):
+            check.check_tmp_subvolume(self.subvol)
+        link = self.tmp / "@tmp-link"
+        link.symlink_to(self.subvol)
+        with self.assertRaisesRegex(check.CheckError, "not a directory"):
+            check.check_tmp_subvolume(link)
 
 
 

@@ -463,6 +463,57 @@ fi
 unset -f btrfs carry
 pass "snapper's empty /.snapshots subvolume is carried into the sealed @; a plain or non-empty one stops the build"
 
+# ── @tmp subvolume (omacom/omarchy#24521) ──────────────────────────────────
+: >"$scratch/subvolumes"
+btrfs() {
+  case "$1 $2" in
+    "subvolume show") grep -Fxq "$3" "$scratch/subvolumes" ;;
+    "subvolume create") mkdir "$3" && printf '%s\n' "$3" >>"$scratch/created" ;;
+    *) return 1 ;;
+  esac
+}
+# This test also runs on macOS, whose Python has no os.getxattr or os.setxattr.
+# There the tag lives in a file beside @tmp, which carry_tmp clears each time.
+if ! python3 -c 'import os; os.getxattr, os.setxattr' 2>/dev/null; then
+  python3() {
+    command python3 -c 'import os
+def setxattr(path, name, value):
+    with open(f"{path}.{name}", "wb") as tag:
+        tag.write(value)
+def getxattr(path, name):
+    with open(f"{path}.{name}", "rb") as tag:
+        return tag.read()
+os.getxattr, os.setxattr = getxattr, setxattr
+'"$2" "${@:3}"
+  }
+fi
+carry_tmp() {
+  rm -rf "$scratch/build" "$scratch/sealed" "$scratch/created"
+  mkdir -p "$scratch/build" "$scratch/sealed"
+  : >"$scratch/created"
+  "$@"
+  (fail() { builder_fail "$@"; }; carry_tmp_subvolume "$scratch/build" "$scratch/sealed") >/dev/null 2>&1
+}
+carry_tmp true || fail "a build root without @tmp seals"
+[[ ! -s $scratch/created ]] || fail "no @tmp is made when the runtime made none"
+carry_tmp eval 'mkdir -m 1777 "$scratch/build/@tmp"; echo "$scratch/build/@tmp" >"$scratch/subvolumes"; python3 -c "import os, sys; os.setxattr(sys.argv[1], \"user.omarchy.tmp\", b\"1\")" "$scratch/build/@tmp"' ||
+  fail "a tagged empty @tmp subvolume is carried"
+[[ $(<"$scratch/created") == "$scratch/sealed/@tmp" ]] || fail "the sealed root gets its own @tmp subvolume"
+[[ $(python3 -c 'import os, sys; print(os.getxattr(sys.argv[1], "user.omarchy.tmp").decode())' "$scratch/sealed/@tmp") == "1" ]] ||
+  fail "the sealed @tmp keeps user.omarchy.tmp=1"
+[[ $(stat -c %a "$scratch/sealed/@tmp" 2>/dev/null || stat -f %Mp%Lp "$scratch/sealed/@tmp") == 1777 ]] || fail "the sealed @tmp keeps mode 1777"
+if carry_tmp eval 'mkdir -m 1777 "$scratch/build/@tmp"; : >"$scratch/subvolumes"; python3 -c "import os, sys; os.setxattr(sys.argv[1], \"user.omarchy.tmp\", b\"1\")" "$scratch/build/@tmp"'; then
+  fail "a plain directory @tmp is carried"
+fi
+if carry_tmp eval 'mkdir -m 1777 "$scratch/build/@tmp"; echo "$scratch/build/@tmp" >"$scratch/subvolumes"'; then
+  fail "an untagged @tmp is carried"
+fi
+if carry_tmp eval 'mkdir -m 1777 "$scratch/build/@tmp"; touch "$scratch/build/@tmp/junk"; echo "$scratch/build/@tmp" >"$scratch/subvolumes"; python3 -c "import os, sys; os.setxattr(sys.argv[1], \"user.omarchy.tmp\", b\"1\")" "$scratch/build/@tmp"'; then
+  fail "a non-empty @tmp is carried"
+fi
+unset -f btrfs carry_tmp python3
+pass "tagged empty @tmp subvolume is carried into the sealed root; plain, untagged, or non-empty @tmp stops the build"
+
 # ── desktop automounters ───────────────────────────────────────────────────
 if ((EUID != 0)); then
   sudo() { return 1; }

@@ -1754,6 +1754,7 @@ seal_images() {
     [[ $subvolume != @ ]] || carry_snapshots_subvolume "$build_top/@" "$work/final-root/@"
     cp -a "$build_top/$subvolume/." "$work/final-root/$subvolume/"
   done
+  carry_tmp_subvolume "$build_top" "$work/final-root"
   seal_factory "$work/final-root"
   btrfs filesystem sync "$work/final-root"
   free=$(btrfs filesystem usage -b "$work/final-root" 2>/dev/null | awk '/Free \(estimated\)/ { print $3; exit }')
@@ -1784,6 +1785,28 @@ carry_snapshots_subvolume() {
     fail "/.snapshots in the build root is not a btrfs subvolume"
   [[ -z $(ls -A "$from") ]] || fail "/.snapshots in the build root holds snapshots"
   btrfs subvolume create "$to" >/dev/null || fail "could not create /.snapshots in the sealed root"
+}
+
+# omarchy-apply-tmp (omacom/omarchy#24521) moves /tmp onto a tagged @tmp
+# subvolume in the build root. Carry an empty tagged @tmp subvolume into the
+# sealed image so fstab's subvol=/@tmp mounts on first boot and factory reset's
+# retire_tmp accepts it. Images without #24521 (rc/stable) have no @tmp.
+carry_tmp_subvolume() {
+  local from=$1/@tmp to=$2/@tmp tag
+  [[ -e $from || -L $from ]] || return 0
+  [[ -d $from && ! -L $from ]] && btrfs subvolume show "$from" >/dev/null 2>&1 ||
+    fail "@tmp in the build root is not a btrfs subvolume"
+  tag=$(python3 -c 'import os, sys
+try:
+    sys.stdout.write(os.getxattr(sys.argv[1], "user.omarchy.tmp").decode())
+except OSError:
+    pass' "$from")
+  [[ $tag == "1" ]] || fail "@tmp in the build root lacks user.omarchy.tmp=1"
+  [[ -z $(ls -A "$from") ]] || fail "@tmp in the build root is not empty"
+  btrfs subvolume create "$to" >/dev/null || fail "could not create @tmp in the sealed root"
+  python3 -c 'import os, sys; os.setxattr(sys.argv[1], "user.omarchy.tmp", b"1")' "$to" ||
+    fail "could not tag @tmp in the sealed root"
+  chmod 1777 "$to" || fail "could not set mode 1777 on @tmp in the sealed root"
 }
 
 # Keeps the boot and ESP trees, then unmounts the build root's subvolumes,

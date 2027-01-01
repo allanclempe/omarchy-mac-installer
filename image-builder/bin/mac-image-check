@@ -78,6 +78,7 @@ ROOT_SIZE = 34359738368
 ICON = "omarchy-volume.icns"
 ICON_SHA256 = "cf26ed5d2831db99c00d62ca046040e01a18e08e63363d629340d04ac6ec8c23"
 SUBVOLUMES = ("@", "@factory", "@home", "@log", "@pkg")
+OPTIONAL_SUBVOLUMES = ("@tmp",)
 # Snapper's, nested in @, when the runtime's setup made it during the build.
 NESTED_SUBVOLUMES = ("@/.snapshots",)
 KERNEL = "linux-aurora"
@@ -450,7 +451,7 @@ def check_boot(root: Path) -> None:
     require(not leftovers, f"/boot/omarchy is not empty: {leftovers}")
 
 
-def check_fstab(root: Path) -> None:
+def check_fstab(root: Path) -> bool:
     expected = [
         f"UUID={ROOT_UUID} / btrfs noatime,compress=zstd,x-systemd.growfs,subvol=@ 0 0",
         f"UUID={ROOT_UUID} /home btrfs noatime,compress=zstd,subvol=@home 0 0",
@@ -459,8 +460,13 @@ def check_fstab(root: Path) -> None:
         f"UUID={BOOT_UUID} /boot ext4 defaults,noatime 0 2",
         f"UUID={ESP_UUID} /boot/efi vfat umask=0077 0 2",
     ]
+    tmp_entry = f"UUID={ROOT_UUID} /tmp btrfs compress=zstd,relatime,nosuid,nodev,subvol=/@tmp 0 0"
     actual = [" ".join(line.split()) for line in config_lines(root / "etc/fstab")]
-    require(actual == expected, "fstab does not mount the fixed UUIDs and four subvolumes")
+    if actual == expected:
+        return False
+    if actual == [*expected, tmp_entry]:
+        return True
+    raise CheckError("fstab does not mount the fixed UUIDs and expected subvolumes")
 
 
 ESP_GENERATOR = "usr/local/lib/systemd/system-generators/omarchy-esp-generator"
@@ -704,11 +710,30 @@ def run(*command: str) -> str:
     return result.stdout
 
 
-def check_subvolumes(listed: list[str]) -> None:
+def check_subvolumes(listed: list[str], *, expect_tmp: bool | None = None) -> bool:
     top = sorted(path for path in listed if "/" not in path)
     nested = sorted(path for path in listed if "/" in path)
-    require(top == sorted(SUBVOLUMES) and set(nested) <= set(NESTED_SUBVOLUMES),
-            f"root.img holds subvolumes {sorted(listed)}, not {list(SUBVOLUMES)} and optionally {list(NESTED_SUBVOLUMES)}")
+    if expect_tmp is False:
+        allowed_tops = [sorted(SUBVOLUMES)]
+    elif expect_tmp is True:
+        allowed_tops = [sorted((*SUBVOLUMES, *OPTIONAL_SUBVOLUMES))]
+    else:
+        allowed_tops = [sorted(SUBVOLUMES), sorted((*SUBVOLUMES, *OPTIONAL_SUBVOLUMES))]
+    require(top in allowed_tops and set(nested) <= set(NESTED_SUBVOLUMES),
+            f"root.img holds subvolumes {sorted(listed)}, not {list(SUBVOLUMES)} "
+            f"(optionally {list(OPTIONAL_SUBVOLUMES)}) and optionally {list(NESTED_SUBVOLUMES)}")
+    return "@tmp" in top
+
+
+def check_tmp_subvolume(path: Path) -> None:
+    require(path.is_dir() and not path.is_symlink(), "@tmp is not a directory")
+    try:
+        tag = os.getxattr(path, "user.omarchy.tmp")
+    except OSError:
+        tag = b""
+    require(tag == b"1", "@tmp lacks user.omarchy.tmp=1")
+    require(stat.S_IMODE(path.stat().st_mode) == 0o1777, "@tmp is not mode 1777")
+    require(not any(path.iterdir()), "@tmp is not empty")
 
 
 def check_image(lane: str, root_image: Path, boot_image: Path, esp: Path, candidates: Path, report: Path | None,
@@ -730,14 +755,20 @@ def check_image(lane: str, root_image: Path, boot_image: Path, esp: Path, candid
             run("mount", "-o", "loop,ro", str(root_image), str(top))
             mounts.append(str(top))
             root_loop = run("findmnt", "-n", "-o", "SOURCE", str(top)).strip().split("[")[0]
-            check_subvolumes([line.split(" path ", 1)[1] for line in run("btrfs", "subvolume", "list", str(top)).splitlines()])
+            has_tmp = check_subvolumes([line.split(" path ", 1)[1] for line in run("btrfs", "subvolume", "list", str(top)).splitlines()])
             props = run("btrfs", "property", "get", "-ts", str(top / "@factory"))
             require("ro=true" in props, "@factory is not a read-only snapshot")
             tree = Path(scratch, "tree")
             tree.mkdir()
             run("mount", "-o", "ro,subvol=@", root_loop, str(tree))
             mounts.append(str(tree))
-            for subvolume, point in (("@home", "home"), ("@log", "var/log"), ("@pkg", "var/cache/pacman/pkg")):
+            has_tmp_fstab = check_fstab(tree)
+            require(has_tmp_fstab == has_tmp, "fstab /tmp mount and @tmp subvolume do not match")
+            subvol_mounts = [("@home", "home"), ("@log", "var/log"), ("@pkg", "var/cache/pacman/pkg")]
+            if has_tmp:
+                check_tmp_subvolume(top / "@tmp")
+                subvol_mounts.append(("@tmp", "tmp"))
+            for subvolume, point in subvol_mounts:
                 run("mount", "-o", f"ro,subvol={subvolume}", root_loop, str(tree / point))
                 mounts.append(str(tree / point))
             run("mount", "-o", "loop,ro", str(boot_image), str(tree / "boot"))
@@ -749,12 +780,13 @@ def check_image(lane: str, root_image: Path, boot_image: Path, esp: Path, candid
             run("mount", "-o", "ro,subvol=@factory", root_loop, str(factory))
             mounts.append(str(factory))
             digest = check_tree(tree, factory, profile, runtime_providers(candidates))
-            for subvolume, point in (("@", tree), ("@home", tree / "home"), ("@log", tree / "var/log"),
-                                     ("@pkg", tree / "var/cache/pacman/pkg"), ("@factory", factory)):
+            secret_targets = [("@", tree), *[(s, tree / p) for s, p in subvol_mounts], ("@factory", factory)]
+            for subvolume, point in secret_targets:
                 check_secret_material(point, subvolume)
             # Each subvolume unmounted too, so nothing hides under a mount point.
             # The lab overlay lives in @ (and @factory); the others carry none.
-            for subvolume in ("@", "@home", "@log", "@pkg"):
+            unmounted = ("@", "@home", "@log", "@pkg", "@tmp") if has_tmp else ("@", "@home", "@log", "@pkg")
+            for subvolume in unmounted:
                 check_lab_access(top / subvolume, f"{subvolume} (unmounted)", profile if subvolume == "@" else "release")
             inspect_tree(lane, tree, factory, candidates, report, digest, profile)
         finally:
