@@ -92,10 +92,6 @@
     func reportedVersion() async -> String?
   }
 
-  extension InstallerHelperProbing {
-    public var installedClientRequirementMatchesApp: Bool { true }
-  }
-
   public enum InstallerHelperWorkObservation: Equatable, Sendable {
     case idle
     case working
@@ -299,6 +295,7 @@
       // only while no engine process runs under it.
       let token = UUID().uuidString
       let probe = probe
+      let holdTracker = ReplacementHoldTracker()
       let clearance: Clearance
       switch status {
       case .outdated:
@@ -311,6 +308,7 @@
         } else {
           switch await probe.prepareForReplacement(token: token) {
           case true?:
+            holdTracker.markHeld()
             clearance = .held
           case false?:
             return .busy
@@ -332,21 +330,35 @@
         clearance = .nothingInstalled
       }
       guard !Task.isCancelled else {
-        if probe.installedClientRequirementMatchesApp {
+        if holdTracker.shouldCancel {
           await probe.cancelReplacement(token: token)
         }
         return .cancelled
       }
       let confirm: @Sendable () async -> Bool = {
         guard !Task.isCancelled else { return false }
-        let clear = await Self.stillClear(clearance, probe: probe, token: token)
+        let clear = await Self.stillClear(
+          clearance, probe: probe, token: token, holdTracker: holdTracker)
         return clear && !Task.isCancelled
       }
       let outcome = await bless(authorization, confirm: confirm)
-      if !outcome.installed, probe.installedClientRequirementMatchesApp {
+      if !outcome.installed, holdTracker.shouldCancel {
         await probe.cancelReplacement(token: token)
       }
       return outcome
+    }
+
+    private final class ReplacementHoldTracker: @unchecked Sendable {
+      private let lock = NSLock()
+      private var mayHold = false
+
+      func markHeld() {
+        lock.withLock { mayHold = true }
+      }
+
+      var shouldCancel: Bool {
+        lock.withLock { mayHold }
+      }
     }
 
     private enum Clearance: Sendable, Equatable {
@@ -363,7 +375,8 @@
     /// older helper has no way to refuse work, so that window is a documented
     /// migration limitation.
     private static func stillClear(
-      _ clearance: Clearance, probe: any InstallerHelperProbing, token: String
+      _ clearance: Clearance, probe: any InstallerHelperProbing, token: String,
+      holdTracker: ReplacementHoldTracker
     ) async -> Bool {
       switch clearance {
       case .held:
@@ -384,9 +397,14 @@
         // `observeWork() == .idle` so an orphaned active helper holding the
         // durable marker cannot be interrupted.
         switch await probe.prepareForReplacement(token: token) {
-        case true?: return await probe.observeWork() == .idle
-        case false?: return false
-        case nil: return await probe.observeWork() == .idle
+        case true?:
+          holdTracker.markHeld()
+          return await probe.observeWork() == .idle
+        case false?:
+          return false
+        case nil:
+          holdTracker.markHeld()
+          return await probe.observeWork() == .idle
         }
       }
     }

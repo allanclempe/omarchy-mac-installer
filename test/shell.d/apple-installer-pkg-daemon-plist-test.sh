@@ -89,4 +89,86 @@ grep -Fq '/usr/bin/plutil -replace Program -string "$helper_installed_path" "$pl
   fail "build-developer-pkg.sh points the developer daemon Program at /Library/PrivilegedHelperTools"
 grep -Fq 'EnvironmentVariables.OMARCHY_HELPER_INSTALLED_BY_PACKAGE' "$dev_pkg" ||
   fail "build-developer-pkg.sh marks the LaunchDaemon job as package-installed"
-pass "build-developer-pkg.sh isolates the developer helper binary from /Applications"
+grep -Fq 'grep -aFq OMARCHY_HELPER_INSTALLED_BY_PACKAGE "$helper_source"' "$dev_pkg" ||
+  fail "build-developer-pkg.sh rejects older helpers that predate the package-installed marker"
+verify_line=$(grep -n 'verified_decoder_req=' "$dev_pkg" | head -n 1 | cut -d: -f1)
+pkgbuild_line=$(grep -n '/usr/bin/pkgbuild ' "$dev_pkg" | head -n 1 | cut -d: -f1)
+[[ -n $verify_line && -n $pkgbuild_line ]] && (( verify_line < pkgbuild_line )) ||
+  fail "build-developer-pkg.sh verifies the finished plist before invoking pkgbuild"
+grep -Fq 'verified_program == "$helper_installed_path"' "$dev_pkg" ||
+  fail "build-developer-pkg.sh verifies finished plist Program"
+grep -Fq 'verified_pkg_marker == "1"' "$dev_pkg" ||
+  fail "build-developer-pkg.sh verifies finished plist package-installed marker"
+grep -Fq 'verified_client_req == "$requirement"' "$dev_pkg" ||
+  fail "build-developer-pkg.sh verifies finished plist client requirement"
+grep -Fq 'verified_decoder_req == "$decoder_requirement"' "$dev_pkg" ||
+  fail "build-developer-pkg.sh verifies finished plist decoder requirement"
+pass "build-developer-pkg.sh source checks cover helper isolation, marker guard, and finished-plist verification"
+
+# Exercise the documented manual cleanup command with a stub launchctl so
+# deletions only happen when launchctl print confirms the job is absent (113),
+# and verify PlainLanguage.helperCleanupCommand matches Packaging/README.md.
+readme_cmd=$(python3 - "$ROOT/Packaging/README.md" "$ROOT/Sources/OmarchyInstallerUXCore/PlainLanguage.swift" "$helper_id" <<'PY'
+import re, sys
+readme = open(sys.argv[1], encoding="utf-8").read()
+m = re.search(r"`sudo sh -c '([^']+)'`", readme)
+assert m, "cleanup command not found in Packaging/README.md"
+readme_cmd = m.group(1)
+
+swift = open(sys.argv[2], encoding="utf-8").read()
+sm = re.search(r'public static let helperCleanupCommand =\s*\n\s*"((?:[^"\\]|\\.)*)"', swift)
+assert sm, "helperCleanupCommand not found in PlainLanguage.swift"
+helper_id = sys.argv[3]
+swift_cmd = sm.group(1)
+swift_cmd = swift_cmd.replace(r'\(InstallerProductIdentity.helperIdentifier)', helper_id)
+swift_cmd = swift_cmd.replace(
+    r'\(InstallerProductIdentity.systemLaunchDaemonPath)',
+    f'/Library/LaunchDaemons/{helper_id}.plist',
+)
+swift_cmd = swift_cmd.replace(r'\"', '"')
+expected = f"sudo sh -c '{readme_cmd}'"
+assert swift_cmd == expected, f"Swift/README cleanup command drift:\n  swift:  {swift_cmd}\n  readme: {expected}"
+print(readme_cmd)
+PY
+)
+
+run_cleanup_case() {
+  local mode=$1 expect_rc=$2 expect_removed=$3
+  local case_dir="$test_tmp/cleanup-$mode"
+  mkdir -p "$case_dir/bin" "$case_dir/Library/LaunchDaemons" "$case_dir/Library/PrivilegedHelperTools"
+  local plist_file="$case_dir/Library/LaunchDaemons/$helper_id.plist"
+  local bin_file="$case_dir/Library/PrivilegedHelperTools/$helper_id"
+  printf 'plist\n' >"$plist_file"
+  printf 'bin\n' >"$bin_file"
+  cat >"$case_dir/bin/launchctl" <<EOF
+#!/bin/sh
+if [ "\$1" = "bootout" ]; then
+  case "$mode" in
+    unloaded) exit 0 ;;
+    absent) exit 113 ;;
+    still_loaded) exit 1 ;;
+  esac
+elif [ "\$1" = "print" ]; then
+  case "$mode" in
+    unloaded|absent) exit 113 ;;
+    still_loaded) exit 0 ;;
+  esac
+fi
+exit 2
+EOF
+  chmod +x "$case_dir/bin/launchctl"
+  local rewritten="${readme_cmd//\/Library\//$case_dir/Library/}"
+  local rc=0
+  PATH="$case_dir/bin:$PATH" sh -c "$rewritten" >/dev/null 2>&1 || rc=$?
+  [[ $rc == "$expect_rc" ]] || fail "cleanup ($mode) exited $rc, expected $expect_rc"
+  if [[ $expect_removed == "yes" ]]; then
+    [[ ! -e $plist_file && ! -e $bin_file ]] || fail "cleanup ($mode) left files behind"
+  else
+    [[ -e $plist_file && -e $bin_file ]] || fail "cleanup ($mode) deleted files while service remained loaded"
+  fi
+}
+
+run_cleanup_case unloaded 0 yes
+run_cleanup_case absent 0 yes
+run_cleanup_case still_loaded 1 no
+pass "manual cleanup command deletes service files only after launchctl print confirms exit 113"

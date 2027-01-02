@@ -693,7 +693,8 @@
       CredentialSheetContext(
         kind: kind, bindingDigest: bindingDigest, error: error, isVerifying: false,
         mentionsBackgroundItem: mentionsBackgroundItem,
-        helperSwitchedOff: helperSwitchedOff || error == .helperSwitchedOff)
+        helperSwitchedOff: error != .incompatibleHelperService
+          && (helperSwitchedOff || error == .helperSwitchedOff))
     }
 
     /// The same sheet, now knowing the helper is switched off.

@@ -54,6 +54,7 @@
     private let processObserver: @Sendable () async -> ProcessSnapshot
     private let finalizationQuery: @Sendable () async -> RemovalFinalization?
     private let clientRequirementMatchesApp: @Sendable () -> Bool
+    private let helperRefusedConnection: @Sendable () async -> Bool
     private let activeJobMarkerObserver: @Sendable (pid_t?) -> InstallerHelperWorkObservation
 
     public init(
@@ -66,6 +67,10 @@
       }
       self.clientRequirementMatchesApp = {
         Self.installedClientRequirementMatch() ?? true
+      }
+      self.helperRefusedConnection = {
+        guard let client = try? submitter() else { return false }
+        return await client.pingResult() == .refused
       }
       self.activeJobMarkerObserver = { pid in
         HelperActiveJobMarker.observeWork(
@@ -82,6 +87,7 @@
       processObserver: @escaping @Sendable () async -> ProcessSnapshot,
       finalizationQuery: @escaping @Sendable () async -> RemovalFinalization?,
       clientRequirementMatchesApp: @escaping @Sendable () -> Bool = { true },
+      helperRefusedConnection: @escaping @Sendable () async -> Bool = { false },
       activeJobMarkerObserver: @escaping @Sendable (pid_t?) -> InstallerHelperWorkObservation = {
         _ in .idle
       }
@@ -89,6 +95,7 @@
       self.processObserver = processObserver
       self.finalizationQuery = finalizationQuery
       self.clientRequirementMatchesApp = clientRequirementMatchesApp
+      self.helperRefusedConnection = helperRefusedConnection
       self.activeJobMarkerObserver = activeJobMarkerObserver
     }
 
@@ -116,45 +123,45 @@
       case .idle:
         break
       }
-      // When the registered LaunchDaemon plist's client requirement rejects
-      // this app, XPC will deterministically fail with errSecCSReqFailed
-      // (-67050). Keep failing closed (never run disk checks while an
-      // unverified live helper exists), and report the client-requirement
-      // mismatch distinctly now that the durable marker is confirmed idle.
-      if !clientRequirementMatchesApp() {
+      // Strictly fail closed unless the running helper confirms via XPC that no
+      // in-process job (credential validation, package import, install, or
+      // removal) is active. Because the helper is already alive here, query it
+      // over XPC before trusting the plist on disk: PackageKit can write a
+      // replacement plist before postinstall unloads the running job.
+      if let reply = await finalizationQuery() {
+        return DetailedObservation(
+          work: reply == .busy ? .working : .idle,
+          helperLoadedButStopped: false
+        )
+      }
+      // Only classify a live helper as incompatible when XPC got no reply, the
+      // installed LaunchDaemon plist rejects this app, and the helper actively
+      // refused the connection (not a timeout while possibly busy).
+      if !clientRequirementMatchesApp(), await helperRefusedConnection() {
         return DetailedObservation(
           work: .unknown,
           helperLoadedButStopped: false,
           incompatibleClientRequirement: true
         )
       }
-      // Strictly fail closed unless the running helper confirms via XPC that no
-      // in-process job (credential validation, package import, install, or
-      // removal) is active. Never bypass an unverified running daemon into host
-      // disk inspection or unload it while an in-process job may still be running.
-      guard let reply = await finalizationQuery() else {
-        return DetailedObservation(work: .unknown, helperLoadedButStopped: false)
-      }
-      return DetailedObservation(
-        work: reply == .busy ? .working : .idle,
-        helperLoadedButStopped: false
-      )
+      return DetailedObservation(work: .unknown, helperLoadedButStopped: false)
     }
 
     /// Checks locally (zero XPC, never waking a stopped launchd helper) whether
     /// the installed LaunchDaemon plist's `OMARCHY_CLIENT_CODE_SIGNING_REQUIREMENT`
     /// accepts `bundleURL`.
     ///
-    /// Returns `nil` when no LaunchDaemon plist exists on disk or cannot be
-    /// read (avoiding false mismatch claims during a TOCTOU unlink), `true`
-    /// when the plist carries a non-empty client requirement satisfied by the
-    /// app, and `false` when the readable plist lacks a client requirement or
-    /// rejects the app.
+    /// Returns `nil` when no LaunchDaemon plist exists on disk, cannot be read
+    /// or parsed, or code-signing evaluation fails for a reason other than a
+    /// requirement mismatch (avoiding false mismatch claims); `true` when the
+    /// plist carries a non-empty client requirement satisfied by the app; and
+    /// `false` when the parsed plist lacks a client requirement, carries an
+    /// uncompilable requirement, or rejects the app (`errSecCSReqFailed`).
     public static func installedClientRequirementMatch(
       bundleURL: URL = Bundle.main.bundleURL,
       launchDaemonPath: String = InstallerProductIdentity.systemLaunchDaemonPath,
       fileExists: (String) -> Bool = { FileManager.default.fileExists(atPath: $0) },
-      satisfiesClientRequirement: ((URL, String) -> Bool)? = nil
+      satisfiesClientRequirement: ((URL, String) -> Bool?)? = nil
     ) -> Bool? {
       guard fileExists(launchDaemonPath) else {
         return nil
@@ -167,7 +174,11 @@
       }
       guard
         let plist = try? PropertyListSerialization.propertyList(from: plistData, format: nil)
-          as? [String: Any],
+          as? [String: Any]
+      else {
+        return nil
+      }
+      guard
         let env = plist["EnvironmentVariables"] as? [String: String],
         let requirement = env[InstallerProductIdentity.clientRequirementEnvironmentVariable],
         !requirement.isEmpty
@@ -226,7 +237,10 @@
       else {
         return false
       }
-      let check = satisfiesClientRequirement ?? Self.codeSatisfiesRequirement
+      let check =
+        satisfiesClientRequirement ?? {
+          Self.codeSatisfiesRequirement(bundleURL: $0, requirementText: $1) ?? false
+        }
       return check(bundleURL, requirement)
     }
 
@@ -323,7 +337,18 @@
       return digest.map { String(format: "%02x", $0) }.joined()
     }
 
-    private static func runningCodeSatisfiesRequirement(_ requirementText: String) -> Bool {
+    static func requirementMatch(for status: OSStatus) -> Bool? {
+      switch status {
+      case errSecSuccess:
+        return true
+      case errSecCSReqFailed:
+        return false
+      default:
+        return nil
+      }
+    }
+
+    private static func runningCodeSatisfiesRequirement(_ requirementText: String) -> Bool? {
       var requirement: SecRequirement?
       guard
         SecRequirementCreateWithString(requirementText as CFString, [], &requirement)
@@ -334,12 +359,12 @@
       }
       var code: SecCode?
       guard SecCodeCopySelf([], &code) == errSecSuccess, let code else {
-        return false
+        return nil
       }
-      return SecCodeCheckValidity(code, [], requirement) == errSecSuccess
+      return requirementMatch(for: SecCodeCheckValidity(code, [], requirement))
     }
 
-    private static func codeSatisfiesRequirement(bundleURL: URL, requirementText: String) -> Bool {
+    private static func codeSatisfiesRequirement(bundleURL: URL, requirementText: String) -> Bool? {
       var requirement: SecRequirement?
       guard
         SecRequirementCreateWithString(requirementText as CFString, [], &requirement)
@@ -352,9 +377,9 @@
       guard SecStaticCodeCreateWithPath(bundleURL as CFURL, [], &code) == errSecSuccess,
         let code
       else {
-        return false
+        return nil
       }
-      return SecStaticCodeCheckValidity(code, [], requirement) == errSecSuccess
+      return requirementMatch(for: SecStaticCodeCheckValidity(code, [], requirement))
     }
 
     private static func liveProcessSnapshot() async -> ProcessSnapshot {

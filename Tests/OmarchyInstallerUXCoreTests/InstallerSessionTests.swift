@@ -1410,6 +1410,24 @@
       }
     }
 
+    func testIncompatibleHelperClearsSwitchedOffSheetState() async throws {
+      let environment = MockInstallerEnvironment()
+      environment.helper = HelperDisplay(status: .missing, canInstall: true)
+      environment.ensureHelperError = InstallerHelperSetupError.switchedOff
+      let session = try await approvedSession(environment)
+      session.presentInstallCredentials()
+
+      await session.submit(try authorization())
+      XCTAssertEqual(session.credentialSheet.context?.error, .helperSwitchedOff)
+      XCTAssertEqual(session.credentialSheet.context?.helperSwitchedOff, true)
+
+      environment.ensureHelperError = InstallerHelperSetupError.incompatibleInstalledHelper
+      await session.submit(try authorization())
+      XCTAssertEqual(session.credentialSheet.context?.error, .incompatibleHelperService)
+      XCTAssertEqual(session.credentialSheet.context?.helperSwitchedOff, false)
+      XCTAssertEqual(environment.executeCount, 0)
+    }
+
     func testRecoveryRetrySetsUpTheHelperOnceForItsOwnPassword() async throws {
       let environment = MockInstallerEnvironment()
       environment.executeResults = [

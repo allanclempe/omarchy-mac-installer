@@ -513,16 +513,71 @@
       ).observeWork()
       XCTAssertEqual(childObs, .working)
 
-      // A live childless helper whose LaunchDaemon client requirement rejects
-      // this app fails closed as incompatibleClientRequirement without sending
-      // XPC — unless the durable active-job marker reports .working or .unknown.
+      // A live childless helper whose LaunchDaemon plist mismatches this app
+      // STILL gets queried over XPC (the daemon is already alive, and
+      // PackageKit may have written a replacement plist before unloading the
+      // running job): if it answers, report its live work state instead of a
+      // mismatch; if XPC fails, report incompatibleClientRequirement only when
+      // the helper actively refused the connection (not on a timeout).
+      let mismatchedLiveIdle = await StartupHelperWorkProbe(
+        processObserver: { aliveWithoutChild },
+        finalizationQuery: { .unknown },
+        clientRequirementMatchesApp: { false },
+        helperRefusedConnection: {
+          XCTFail("helperRefusedConnection must not run when finalizationQuery answered")
+          return true
+        },
+        activeJobMarkerObserver: { _ in .idle }
+      ).observeDetailed()
+      XCTAssertEqual(
+        mismatchedLiveIdle,
+        StartupHelperWorkProbe.DetailedObservation(
+          work: .idle,
+          helperLoadedButStopped: false,
+          incompatibleClientRequirement: false
+        )
+      )
+
+      let mismatchedLiveBusy = await StartupHelperWorkProbe(
+        processObserver: { aliveWithoutChild },
+        finalizationQuery: { .busy },
+        clientRequirementMatchesApp: { false },
+        helperRefusedConnection: {
+          XCTFail("helperRefusedConnection must not run when finalizationQuery answered")
+          return true
+        },
+        activeJobMarkerObserver: { _ in .idle }
+      ).observeDetailed()
+      XCTAssertEqual(
+        mismatchedLiveBusy,
+        StartupHelperWorkProbe.DetailedObservation(
+          work: .working,
+          helperLoadedButStopped: false,
+          incompatibleClientRequirement: false
+        )
+      )
+
+      let mismatchedTimedOut = await StartupHelperWorkProbe(
+        processObserver: { aliveWithoutChild },
+        finalizationQuery: { nil },
+        clientRequirementMatchesApp: { false },
+        helperRefusedConnection: { false },
+        activeJobMarkerObserver: { _ in .idle }
+      ).observeDetailed()
+      XCTAssertEqual(
+        mismatchedTimedOut,
+        StartupHelperWorkProbe.DetailedObservation(
+          work: .unknown,
+          helperLoadedButStopped: false,
+          incompatibleClientRequirement: false
+        )
+      )
+
       let mismatchedDetailed = await StartupHelperWorkProbe(
         processObserver: { aliveWithoutChild },
-        finalizationQuery: {
-          XCTFail("finalizationQuery must not run when client requirement rejects this app")
-          return nil
-        },
+        finalizationQuery: { nil },
         clientRequirementMatchesApp: { false },
+        helperRefusedConnection: { true },
         activeJobMarkerObserver: { _ in .idle }
       ).observeDetailed()
       XCTAssertEqual(
@@ -536,8 +591,12 @@
 
       let busyMismatched = await StartupHelperWorkProbe(
         processObserver: { aliveWithoutChild },
-        finalizationQuery: { nil },
+        finalizationQuery: {
+          XCTFail("finalizationQuery must not run when durable marker is .working")
+          return nil
+        },
         clientRequirementMatchesApp: { false },
+        helperRefusedConnection: { true },
         activeJobMarkerObserver: { _ in .working }
       ).observeDetailed()
       XCTAssertEqual(
@@ -556,6 +615,7 @@
           return nil
         },
         clientRequirementMatchesApp: { false },
+        helperRefusedConnection: { true },
         activeJobMarkerObserver: { _ in .unknown }
       ).observeDetailed()
       XCTAssertEqual(
@@ -650,6 +710,31 @@
         )
       )
 
+      // Unparseable plist bytes and non-dictionary plists return nil so callers
+      // fall back to XPC instead of falsely flagging a code-signing mismatch.
+      try Data("not a valid plist <<<".utf8).write(to: plistURL)
+      XCTAssertNil(
+        StartupHelperWorkProbe.installedClientRequirementMatch(
+          bundleURL: appURL,
+          launchDaemonPath: plistURL.path,
+          satisfiesClientRequirement: { _, _ in true }
+        )
+      )
+
+      let arrayPlistData = try PropertyListSerialization.data(
+        fromPropertyList: ["not-a-dictionary"],
+        format: .xml,
+        options: 0
+      )
+      try arrayPlistData.write(to: plistURL)
+      XCTAssertNil(
+        StartupHelperWorkProbe.installedClientRequirementMatch(
+          bundleURL: appURL,
+          launchDaemonPath: plistURL.path,
+          satisfiesClientRequirement: { _, _ in true }
+        )
+      )
+
       // Plist without OMARCHY_CLIENT_CODE_SIGNING_REQUIREMENT returns false.
       let emptyData = try PropertyListSerialization.data(
         fromPropertyList: ["Label": InstallerProductIdentity.helperIdentifier],
@@ -666,7 +751,30 @@
         false
       )
 
-      // Plist with a client requirement delegates to satisfiesClientRequirement.
+      // Uncompilable requirement syntax returns false (the helper itself cannot
+      // start with an invalid requirement string).
+      let invalidReqData = try PropertyListSerialization.data(
+        fromPropertyList: [
+          "Label": InstallerProductIdentity.helperIdentifier,
+          "EnvironmentVariables": [
+            InstallerProductIdentity.clientRequirementEnvironmentVariable:
+              "not a valid requirement ((("
+          ],
+        ],
+        format: .xml,
+        options: 0
+      )
+      try invalidReqData.write(to: plistURL)
+      XCTAssertEqual(
+        StartupHelperWorkProbe.installedClientRequirementMatch(
+          bundleURL: appURL,
+          launchDaemonPath: plistURL.path
+        ),
+        false
+      )
+
+      // Plist with a client requirement delegates to satisfiesClientRequirement,
+      // preserving tri-state (true / false / nil) outcomes.
       let reqData = try PropertyListSerialization.data(
         fromPropertyList: [
           "Label": InstallerProductIdentity.helperIdentifier,
@@ -695,6 +803,20 @@
         ),
         false
       )
+      XCTAssertNil(
+        StartupHelperWorkProbe.installedClientRequirementMatch(
+          bundleURL: appURL,
+          launchDaemonPath: plistURL.path,
+          satisfiesClientRequirement: { _, _ in nil }
+        )
+      )
+
+      // Security status mapper returns true only for errSecSuccess, false only
+      // for errSecCSReqFailed, and nil for any other signing/validity error.
+      XCTAssertEqual(StartupHelperWorkProbe.requirementMatch(for: errSecSuccess), true)
+      XCTAssertEqual(StartupHelperWorkProbe.requirementMatch(for: errSecCSReqFailed), false)
+      XCTAssertNil(StartupHelperWorkProbe.requirementMatch(for: errSecCSUnsigned))
+      XCTAssertNil(StartupHelperWorkProbe.requirementMatch(for: errSecCSStaticCodeChanged))
     }
 
     func testRemovalSheetStartGateBlocksUnverifiedLiveHelperAndAvoidsWakingStoppedOutdatedHelper()

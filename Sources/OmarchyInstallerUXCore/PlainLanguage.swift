@@ -210,9 +210,9 @@
     public static let authorizeHelperFailed =
       "The installation service couldn’t be set up, so nothing was changed. Try again."
     public static let helperCleanupCommand =
-      "sudo sh -c 'launchctl bootout system/\(InstallerProductIdentity.helperIdentifier) 2>/dev/null || true; rm -f \(InstallerProductIdentity.systemLaunchDaemonPath) /Library/PrivilegedHelperTools/\(InstallerProductIdentity.helperIdentifier)'"
+      "sudo sh -c 'launchctl bootout system/\(InstallerProductIdentity.helperIdentifier) 2>/dev/null; launchctl print system/\(InstallerProductIdentity.helperIdentifier) >/dev/null 2>&1; if [ $? -eq 113 ]; then rm -f \(InstallerProductIdentity.systemLaunchDaemonPath) /Library/PrivilegedHelperTools/\(InstallerProductIdentity.helperIdentifier); else echo \"The service is still loaded. Nothing was deleted; run this again.\" >&2; exit 1; fi'"
     public static let authorizeHelperIncompatible =
-      "An incompatible installation service (such as a newer developer build) is still installed and rejects this copy of \(windowTitle), so nothing was changed. Remove it in Terminal with `\(helperCleanupCommand)`, then try again."
+      "An incompatible installation service (such as a newer developer build) is still installed and rejects this copy of \(windowTitle), so nothing was changed. Confirm no installation or removal is running, then remove it in Terminal with `\(helperCleanupCommand)`, then try again."
 
     // MARK: Confirmation dialogs (preserved verbatim)
 
@@ -635,7 +635,7 @@
       "Couldn’t confirm whether the installation service is currently active. Wait for any earlier installation or removal to finish and try again. If you recently updated \(windowTitle) and this persists, restart your Mac so the previous service stops cleanly, then reopen \(windowTitle)."
 
     public static let removalIncompatibleHelperService =
-      "An incompatible installation service (such as a leftover developer package) is installed and rejects this copy of \(windowTitle). Confirm no installation or removal is running, remove it in Terminal with `\(helperCleanupCommand)`, then try again. No disk changes were made."
+      "An incompatible installation service (such as a leftover developer package) is installed and rejects this copy of \(windowTitle). Confirm no installation or removal is running, remove it in Terminal with `\(helperCleanupCommand)`, then close and reopen this window. No disk changes were made."
 
     public static let removalResizeStatusUnknown =
       "Couldn’t confirm whether macOS is currently resizing a disk. Wait for any disk operation to finish and try again."

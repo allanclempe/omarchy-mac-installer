@@ -25,6 +25,11 @@ chmod 0755 "$work/root/Library/PrivilegedHelperTools"
 helper_source="$app/Contents/Library/LaunchServices/$INSTALLER_HELPER_IDENTIFIER"
 helper_installed_path="/Library/PrivilegedHelperTools/$INSTALLER_HELPER_IDENTIFIER"
 [[ -f $helper_source ]] || fail "app is missing bundled helper"
+# Older team-signed helpers ignore OMARCHY_HELPER_INSTALLED_BY_PACKAGE and
+# would self-uninstall from /Library/PrivilegedHelperTools after a removal,
+# deleting their pinned decoder requirement.
+LC_ALL=C /usr/bin/grep -aFq OMARCHY_HELPER_INSTALLED_BY_PACKAGE "$helper_source" \
+  || fail "bundled helper does not support OMARCHY_HELPER_INSTALLED_BY_PACKAGE; rebuild the app from this checkout"
 /usr/bin/install -m 0544 "$helper_source" "$work/root$helper_installed_path"
 /usr/bin/codesign --verify --strict "$work/root$helper_installed_path"
 plist="$work/root/Library/LaunchDaemons/$INSTALLER_HELPER_IDENTIFIER.plist"
@@ -61,6 +66,19 @@ decoder_requirement="identifier \"$INSTALLER_RESTORE_IMAGE_IDENTIFIER\" and cdha
 /usr/bin/plutil -replace EnvironmentVariables.OMARCHY_HELPER_INSTALLED_BY_PACKAGE \
   -string "1" "$plist"
 chmod 0644 "$plist"
+# Verify the finished LaunchDaemon plist before packaging.
+verified_program="$(/usr/bin/plutil -extract Program raw -o - "$plist")"
+[[ $verified_program == "$helper_installed_path" ]] \
+  || fail "finished daemon plist Program mismatch: $verified_program"
+verified_pkg_marker="$(/usr/bin/plutil -extract EnvironmentVariables.OMARCHY_HELPER_INSTALLED_BY_PACKAGE raw -o - "$plist")"
+[[ $verified_pkg_marker == "1" ]] \
+  || fail "finished daemon plist missing package-installed marker"
+verified_client_req="$(/usr/bin/plutil -extract EnvironmentVariables.OMARCHY_CLIENT_CODE_SIGNING_REQUIREMENT raw -o - "$plist")"
+[[ $verified_client_req == "$requirement" && $verified_client_req == *"cdhash H\"$client_hash\""* ]] \
+  || fail "finished daemon plist client requirement missing cdhash pin"
+verified_decoder_req="$(/usr/bin/plutil -extract EnvironmentVariables.OMARCHY_RESTORE_IMAGE_REQUIREMENT raw -o - "$plist")"
+[[ $verified_decoder_req == "$decoder_requirement" && $verified_decoder_req == *"cdhash H\"$decoder_hash\""* ]] \
+  || fail "finished daemon plist decoder requirement missing cdhash pin"
 /usr/bin/ditto "$directory/pkg/scripts" "$work/scripts"
 install -m 0644 "$directory/identity.conf" "$work/scripts/identity.conf"
 /usr/bin/pkgbuild --analyze --root "$work/root" "$work/components.plist"

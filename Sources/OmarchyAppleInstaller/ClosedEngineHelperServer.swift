@@ -1187,8 +1187,10 @@
     ///   carries none.
     /// - Parameter clientRequirement: the requirement a caller must still
     ///   meet for its bundle to supply the Recovery template at a handoff.
-    /// - Parameter mayRetirePackageApps: only a helper SMJobBless installed,
-    ///   running from PrivilegedHelperTools, removes the package's app. An
+    /// - Parameter mayRetirePackageApps: helpers running from
+    ///   PrivilegedHelperTools (installed by SMJobBless or the local developer
+    ///   package) may retire the package's app; the app only requests
+    ///   retirement after it has installed a helper itself via SMJobBless. An
     ///   ad hoc build's helper runs from inside that app and accepts any
     ///   client with the app's identifier, so it leaves it alone.
     /// - Parameter directEndpoint: process-scoped anonymous listener endpoint

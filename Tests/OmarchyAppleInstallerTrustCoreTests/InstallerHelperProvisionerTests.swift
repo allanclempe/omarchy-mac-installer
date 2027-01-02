@@ -883,6 +883,27 @@
         XCTAssertEqual(flippedOutcome, .busy)
         XCTAssertEqual(flippedProbe.replacementCallCount, 1)
         XCTAssertEqual(flippedProbe.cancels, 1)
+
+        // Conversely, if a matching helper granted a replacement hold and
+        // another build replaces the plist with an incompatible one before
+        // blessing is cancelled, ensureCurrent must still release the hold
+        // it acquired so the original helper does not refuse work for 2 min.
+        let heldThenIncompatibleProbe = FakeProbe(
+          registered: true, version: "27", installsVersion: "28",
+          replacement: true, clientRequirementMatches: true)
+        let heldThenIncompatibleBlesser = FakeBlesser(
+          silent: .cancelled,
+          installing: heldThenIncompatibleProbe,
+          beforeConfirm: { heldThenIncompatibleProbe.setClientRequirementMatches(false) }
+        )
+        let heldThenIncompatibleOutcome = await provisioner(
+          heldThenIncompatibleProbe,
+          blesser: heldThenIncompatibleBlesser,
+          bundled: "28"
+        ).ensureCurrent(owner)
+        XCTAssertEqual(heldThenIncompatibleOutcome, .cancelled)
+        XCTAssertEqual(heldThenIncompatibleProbe.replacementCallCount, 1)
+        XCTAssertEqual(heldThenIncompatibleProbe.cancels, 1)
       }
     }
 
@@ -1361,8 +1382,8 @@
     private func finish(
       _ result: InstallerHelperBlessResult, _ confirm: @Sendable () async -> Bool
     ) async -> InstallerHelperBlessResult {
-      guard result == .blessed else { return result }
       beforeConfirm?()
+      guard result == .blessed else { return result }
       guard await confirm() else {
         lock.withLock { recorded.append(.declined) }
         return .declined
