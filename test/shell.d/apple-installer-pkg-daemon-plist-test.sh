@@ -134,7 +134,7 @@ PY
 
 run_cleanup_case() {
   local mode=$1 expect_rc=$2 expect_removed=$3
-  local case_dir="$test_tmp/cleanup-$mode"
+  local case_dir="$test_tmp/cleanup $mode"
   mkdir -p "$case_dir/bin" "$case_dir/Library/LaunchDaemons" "$case_dir/Library/PrivilegedHelperTools"
   local plist_file="$case_dir/Library/LaunchDaemons/$helper_id.plist"
   local bin_file="$case_dir/Library/PrivilegedHelperTools/$helper_id"
@@ -157,9 +157,9 @@ fi
 exit 2
 EOF
   chmod +x "$case_dir/bin/launchctl"
-  local rewritten="${readme_cmd//\/Library\//$case_dir/Library/}"
+  local rewritten="${readme_cmd//\/Library\//./Library/}"
   local rc=0
-  PATH="$case_dir/bin:$PATH" sh -c "$rewritten" >/dev/null 2>&1 || rc=$?
+  (cd "$case_dir" && PATH="./bin:$PATH" sh -c "$rewritten") >/dev/null 2>&1 || rc=$?
   [[ $rc == "$expect_rc" ]] || fail "cleanup ($mode) exited $rc, expected $expect_rc"
   if [[ $expect_removed == "yes" ]]; then
     [[ ! -e $plist_file && ! -e $bin_file ]] || fail "cleanup ($mode) left files behind"
